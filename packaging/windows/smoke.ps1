@@ -1,0 +1,141 @@
+# PowerShell 7. Test the installer without registering a second copy of the app.
+param([Parameter(Mandatory)][string]$Installer)
+$ErrorActionPreference='Stop'
+$Installer=(Resolve-Path -LiteralPath $Installer).Path
+$manifest=Get-Content -Raw -LiteralPath "$Installer.files.json" | ConvertFrom-Json
+$work=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('aa-test-'+[guid]::NewGuid())
+$dest=Join-Path $work '安装 test'
+New-Item -ItemType Directory -Path $work | Out-Null
+function Invoke-CheckedProcess([string]$exe,[string]$arguments) {
+    $process=Start-Process -FilePath $exe -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+    if ($process.ExitCode -ne 0) { throw "$exe 返回 $($process.ExitCode)" }
+}
+$local=$env:LOCALAPPDATA
+$smoke=$env:ANIMATION_AGENT_SMOKE
+try {
+    Invoke-CheckedProcess $Installer "/S /NOINTEGRATION /D=$dest"
+    foreach ($item in $manifest) {
+        $path=Join-Path $dest $item.path
+        if ((Get-FileHash -LiteralPath $path).Hash -ne $item.sha256) { throw "文件校验失败 $path" }
+    }
+    $bundled = [IO.Path]::GetFileName($Installer) -notlike '*-no-ffmpeg-setup.exe'
+    foreach ($rel in 'tools\ffmpeg.exe','licenses\COPYING.GPLv3','licenses\ffmpeg-license.txt','licenses\ffmpeg-build.txt') {
+        if ((Test-Path -LiteralPath (Join-Path $dest $rel)) -ne $bundled) { throw "安装包与预期不符 $rel" }
+    }
+    $decoder = if ($bundled) { "$dest\tools\ffmpeg.exe" } else { (Get-Command ffmpeg.exe -CommandType Application).Source }
+    Write-Host "验证编码器 $decoder"
+    Write-Host "文件一致 $($manifest.Count)"
+    $env:LOCALAPPDATA=Join-Path $work 'user'
+    $env:ANIMATION_AGENT_SMOKE='1'
+    $app=Join-Path $dest 'animation-agent.exe'
+    foreach ($module in 'editor','agent','project','audio','typography','import') {
+        if (!(Test-Path -LiteralPath "$dest\aa_$module.dll" -PathType Leaf)) { throw "模块缺失 $module" }
+    }
+    if (Test-Path -LiteralPath "$dest\aa_render.dll") { throw "安装包包含旧渲染 DLL" }
+    $fixture=Join-Path $dest 'examples\animate-advanced'
+    $report=& $app import-info $fixture | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $report.scenes -ne 1 -or $report.items -ne 1) { throw 'XFL 导入失败' }
+    $import=Join-Path $dest 'aa_import.dll'
+    $held=Join-Path $work 'aa_import.dll'
+    Move-Item -LiteralPath $import -Destination $held
+    try {
+        $missing=Start-Process -FilePath $app -ArgumentList ('import-info "'+$fixture+'"') -WorkingDirectory $work -Wait -PassThru -WindowStyle Hidden -RedirectStandardError "$work\missing-import.log"
+        if ($missing.ExitCode -eq 0 -or !(Select-String -LiteralPath "$work\missing-import.log" -SimpleMatch 'aa_import.dll' -Quiet)) {
+            throw '导入模块缺失时应报错，且不能从工作目录加载'
+        }
+        Invoke-CheckedProcess $app ('estimate "'+$dest+'\examples\stage.aaproj"')
+    } finally {
+        Move-Item -LiteralPath $held -Destination $import
+    }
+    $audio=Join-Path $dest 'aa_audio.dll'
+    $voice=Join-Path $work '测试 音频.wav'
+    Copy-Item -LiteralPath "$dest\examples\chimes.wav" -Destination $voice
+    $info=& $app audio-info $voice | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $info.audioDurationMs -ne 5600 -or $info.pauseSegments.Count -ne 2) {
+        throw '音频 DLL 解码或停顿分析失败'
+    }
+    $held=Join-Path $work 'aa_audio.dll'
+    Move-Item -LiteralPath $audio -Destination $held
+    try {
+        $missing=Start-Process -FilePath $app -ArgumentList ('audio-info "'+$voice+'"') -WorkingDirectory $work -Wait -PassThru -WindowStyle Hidden -RedirectStandardError "$work\missing-audio.log"
+        if ($missing.ExitCode -eq 0 -or !(Select-String -LiteralPath "$work\missing-audio.log" -SimpleMatch 'aa_audio.dll' -Quiet)) {
+            throw '缺少同目录音频 DLL 时应报告文件名，不应从工作目录加载'
+        }
+        Invoke-CheckedProcess $app ('estimate "'+$dest+'\examples\stage.aaproj"')
+    } finally {
+        Move-Item -LiteralPath $held -Destination $audio
+    }
+    Write-Host '音频 DLL、中文路径和缺失模块处理通过'
+    Invoke-CheckedProcess $app ('desktop "' + $dest + '\examples\group-effects.aaproj"')
+    $env:ANIMATION_AGENT_SMOKE='feedback'
+    $example=Join-Path $dest 'examples\post-feedback.aaproj'
+    $before=(Get-FileHash -LiteralPath $example).Hash
+    Invoke-CheckedProcess $app ('desktop "' + $example + '"')
+    $feedback=Join-Path $env:LOCALAPPDATA 'AnimationAgent\cache\feedback-v1'
+    if (!(Get-ChildItem -LiteralPath $feedback -Filter '*.aafb' -File)) { throw '未生成反馈检查点' }
+    Invoke-CheckedProcess $app ('desktop "' + $example + '"')
+    if ((Get-FileHash -LiteralPath $example).Hash -ne $before) { throw '预览修改了工程' }
+    Write-Host '反馈定位、窗口缩放、磁盘检查点和重开通过'
+    $env:ANIMATION_AGENT_SMOKE='1'
+    $dir=Join-Path $env:LOCALAPPDATA 'AnimationAgent\effects\sepia'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    Copy-Item -Path "$dest\effects\sepia\*" -Destination $dir
+    $sha=[Security.Cryptography.IncrementalHash]::CreateHash('SHA256')
+    foreach ($file in 'effect.xml','effect.wgsl') {
+        $text=[IO.File]::ReadAllText((Join-Path $dir $file)).Replace([string][char]13+[char]10,[string][char]10)
+        $bytes=[Text.Encoding]::UTF8.GetBytes($text)
+        $sha.AppendData([BitConverter]::GetBytes([uint64]$bytes.Length))
+        $sha.AppendData($bytes)
+    }
+    $digest=[Convert]::ToHexString($sha.GetHashAndReset()).ToLowerInvariant()
+    $sha.Dispose()
+    $project=Join-Path $work 'plugin.anime'
+    $out=Join-Path $work 'plugin.mp4'
+    @"
+{"meta":{"name":"test","version":"2.0.0","fps":25,"resolution":{"w":64,"h":64}},
+"episodes":[{"id":"ep","scenes":[{"id":"s","script":[{"type":"action","duration":200}],
+"setup":{"camera":{"x":0,"y":0,"width":64,"height":64},"objects":[
+{"type":"prop","id":"p","color":"#ff0000","width":64,"height":64,"animations":{"a":{"tracks":[
+{"trackType":"effect","effectParams":{"type":"aa_plugin","pluginId":"org.animationagent.example.sepia","pluginVersion":"1.0.0","api":1,"digest":"$digest","values":{"amount":1}}}
+]}},"initialAnimations":[{"name":"a"}]}]}}]}]}
+"@ | Set-Content -Encoding utf8 -LiteralPath $project
+    $native=Join-Path $work 'plugin.aaproj'
+    $shared=Join-Path $work 'plugin.aapack'
+    $extract=Join-Path $work '解包'
+    Invoke-CheckedProcess $app ('pack "'+$project+'" "'+$native+'"')
+    Invoke-CheckedProcess $app ('share "'+$native+'" "'+$shared+'"')
+    Invoke-CheckedProcess $app ('extract "'+$shared+'" "'+$extract+'"')
+    $restored=Join-Path $extract 'project.aaproj'
+    if (!(Test-Path -LiteralPath $restored)) { throw '未解出工程文件' }
+    $marker=Join-Path $dir 'disabled'
+    New-Item -ItemType File -Path $marker | Out-Null
+    $argsExport='export "'+$restored+'" "'+$out+'"'
+    $blocked=Start-Process -FilePath $app -ArgumentList $argsExport -Wait -PassThru -WindowStyle Hidden -RedirectStandardError "$work\disabled.log"
+    if ($blocked.ExitCode -eq 0 -or (Test-Path -LiteralPath $out) -or !(Select-String -LiteralPath "$work\disabled.log" -SimpleMatch 'org.animationagent.example.sepia' -Quiet)) {
+        throw '停用依赖时应拒绝导出并指出插件 ID'
+    }
+    Remove-Item -LiteralPath $marker
+    Invoke-CheckedProcess $app $argsExport
+    Write-Host '原生工程、完整分享、解包和缺失依赖保护通过'
+    $rgb=Join-Path $work 'frame.rgb'
+    Invoke-CheckedProcess $decoder ('-v error -i "'+$out+'" -frames:v 1 -f rawvideo -pix_fmt rgb24 "'+$rgb+'"')
+    $frame=[IO.File]::ReadAllBytes($rgb)
+    if ($frame.Length -ne 12288 -or [Math]::Abs($frame[0]-100) -gt 6 -or [Math]::Abs($frame[1]-89) -gt 6 -or [Math]::Abs($frame[2]-69) -gt 6) { throw "插件导出颜色错误 $($frame[0..2])" }
+    Write-Host "外部特效导出首像素 $($frame[0..2])"
+    $env:LOCALAPPDATA=$local
+    $sentinel=Join-Path $dest 'user-file.txt'
+    'keep' | Set-Content -LiteralPath $sentinel
+    Invoke-CheckedProcess "$dest\Uninstall.exe" "/S _?=$dest"
+    foreach ($item in $manifest) {
+        if (Test-Path -LiteralPath (Join-Path $dest $item.path)) { throw "卸载残留 $($item.path)" }
+    }
+    if (!(Test-Path -LiteralPath $sentinel) -or !(Test-Path -LiteralPath "$dir\effect.xml")) { throw '用户文件丢失' }
+    Write-Host '安装、启动、导出、卸载和用户文件保留均通过'
+} finally {
+    $env:LOCALAPPDATA=$local
+    $env:ANIMATION_AGENT_SMOKE=$smoke
+    $resolved=(Resolve-Path -LiteralPath $work).Path
+    if ($resolved -eq $work -and (Split-Path $resolved -Leaf) -match '^aa-test-[0-9a-f-]{36}$') {
+        Remove-Item -LiteralPath $resolved -Force -Recurse
+    }
+}

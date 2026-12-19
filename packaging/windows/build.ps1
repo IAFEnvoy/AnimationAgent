@@ -1,0 +1,108 @@
+# Run from any directory with PowerShell 7. All build products stay under target.
+[CmdletBinding()]
+param(
+    [string]$MakeNSIS,
+    [string]$FFmpeg,
+    [ValidateSet('Both','WithFFmpeg','NoFFmpeg')]
+    [string]$Variant = 'Both',
+    [switch]$Offline
+)
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path "$PSScriptRoot\..\..").Path
+Push-Location $root
+try {
+    if (!$MakeNSIS) {
+        $MakeNSIS = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+        if (!$MakeNSIS) {
+            $MakeNSIS = @(
+                "$env:LOCALAPPDATA\tauri\NSIS\makensis.exe",
+                "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
+                "$env:ProgramFiles\NSIS\makensis.exe"
+            ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        }
+    }
+    if (!$MakeNSIS) { throw '找不到 NSIS 3，请通过 -MakeNSIS 指定 makensis.exe。' }
+    if ($Variant -ne 'NoFFmpeg') {
+        if (!$FFmpeg) { $FFmpeg = (Get-Command ffmpeg.exe).Source }
+        $FFmpeg = (Resolve-Path -LiteralPath $FFmpeg).Path
+        $encoders = & $FFmpeg -hide_banner -encoders
+        if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibx264\b') -or !($encoders -match '\baac\b')) {
+            throw 'FFmpeg 需要支持 libx264 和 AAC。'
+        }
+    }
+    $flags = @('--locked')
+    if ($Offline) { $flags += '--offline' }
+    $metadata = cargo metadata --format-version 1 --no-deps @flags | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw '无法读取 Cargo 工作区。' }
+    $version = ($metadata.packages | Where-Object name -eq 'animation-agent').version
+    $hostLine = rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$'
+    if (!$hostLine -or $env:CARGO_BUILD_TARGET) { throw '请用 Windows x64 MSVC 主机构建，清除交叉编译目标设置。' }
+    cargo build --release --workspace @flags
+    if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败。' }
+    $dist = Join-Path $metadata.target_directory 'dist'
+    $build = Join-Path $metadata.target_directory ('nsis-' + [guid]::NewGuid())
+    $stage = Join-Path $build 'payload'
+    New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\docs\effects","$stage\packaging\windows" | Out-Null
+    Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination "$stage\packaging\windows"
+    $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' })
+    if ($modules.Count -ne 6) { throw "预期六个 cdylib，实际找到 $($modules.Count)" }
+    foreach ($binary in (@('animation-agent.exe') + $modules)) {
+        Copy-Item -LiteralPath "$($metadata.target_directory)\release\$binary" -Destination $stage
+    }
+    Copy-Item -LiteralPath 'LICENSE','NOTICE','README.md','mcp.example.json' -Destination $stage
+    Copy-Item -LiteralPath 'docs\effects\README.md' -Destination "$stage\docs\effects"
+    Copy-Item -Path 'docs\*.md' -Destination "$stage\docs"
+    Copy-Item -LiteralPath 'crates\app\src\render\plugin.wgsl' -Destination "$stage\docs\effects\host.wgsl"
+    foreach ($shader in 'abi2','pixel','mesh','graph') {
+        Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\docs\effects\$shader.wgsl"
+    }
+    Copy-Item -LiteralPath 'vendor\langchain_rs\LICENSE' -Destination "$stage\licenses\langchain_rs.txt"
+    Copy-Item -LiteralPath 'crates\app\data\LICENSE','crates\app\data\NOTICE','crates\app\data\calibration\LICENSE-glow','crates\app\data\calibration\LICENSE-motion-blur' -Destination "$stage\licenses"
+    foreach ($dir in 'examples','effects') {
+        foreach ($file in Get-ChildItem -LiteralPath $dir -File -Recurse) {
+            if ($file.Name -match '\.(lock|tmp|bak)$') { continue }
+            $rel = [IO.Path]::GetRelativePath($root,$file.FullName)
+            $dest = Join-Path $stage $rel
+            New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+            Copy-Item -LiteralPath $file.FullName -Destination $dest
+        }
+    }
+    # Snapshot the common payload before adding any encoder files.
+    foreach ($edition in 'NoFFmpeg','WithFFmpeg') {
+        if ($Variant -ne 'Both' -and $Variant -ne $edition) { continue }
+        $suffix = '-no-ffmpeg'
+        if ($edition -eq 'WithFFmpeg') {
+            $suffix = '' # Keep existing release links valid.
+            New-Item -ItemType Directory -Path "$stage\tools" | Out-Null
+            Copy-Item -LiteralPath "$PSScriptRoot\COPYING.GPLv3" -Destination "$stage\licenses"
+            Copy-Item -LiteralPath $FFmpeg -Destination "$stage\tools\ffmpeg.exe"
+            & $FFmpeg -version | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
+            & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-license.txt"
+        }
+        $remove = Join-Path $build 'remove.nsh'
+        $output = Join-Path $dist "AnimationAgent-$version-windows-x64$suffix-setup.exe"
+        $files = Get-ChildItem -LiteralPath $stage -Recurse -File
+        $lines = foreach ($file in $files) {
+            $rel = [IO.Path]::GetRelativePath($stage,$file.FullName).Replace('$','$$')
+            'Delete "$INSTDIR\' + $rel + '"'
+        }
+        $lines += foreach ($folder in Get-ChildItem -LiteralPath $stage -Recurse -Directory | Sort-Object { $_.FullName.Length } -Descending) {
+            'RMDir "$INSTDIR\' + [IO.Path]::GetRelativePath($stage,$folder.FullName).Replace('$','$$') + '"'
+        }
+        $lines | Set-Content -Encoding utf8BOM -LiteralPath $remove
+        & $MakeNSIS /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEDITION=$edition" "/DOUTPUT=$output" "/DPAYLOAD=$stage" "/DREMOVE_LIST=$remove" "$PSScriptRoot\AnimationAgent.nsi"
+        if ($LASTEXITCODE -ne 0) { throw 'NSIS 打包失败。' }
+        $files | ForEach-Object {
+            [PSCustomObject]@{path=[IO.Path]::GetRelativePath($stage,$_.FullName); sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}
+        } | ConvertTo-Json | Set-Content -LiteralPath "$output.files.json" -Encoding utf8
+        Write-Host "打包完成 $output ($($files.Count) 个文件)"
+    }
+} finally {
+    if ($build -and (Test-Path -LiteralPath $build)) {
+        $full = (Resolve-Path -LiteralPath $build).Path
+        if ((Split-Path $full) -eq $metadata.target_directory -and (Split-Path $full -Leaf) -match '^nsis-[0-9a-f-]{36}$') {
+            Remove-Item -LiteralPath $full -Force -Recurse
+        }
+    }
+    Pop-Location
+}

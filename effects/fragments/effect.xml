@@ -1,0 +1,5 @@
+<effect api="2" id="org.animationagent.fragments" name="碎片飞散" version="1.0.0" kind="mesh" padding="128" segments="pieceCount" density="3" aspect="true" duration="1500">
+  <param key="pieceCount" label="密度" type="float" slot="0" min="1" max="20" default="5" />
+  <param key="explodeForce" label="力度" type="float" slot="1" min="0" max="100" default="10" />
+  <param key="aaSeed" label="种子" type="float" slot="2" min="0" max="65535" default="1" />
+</effect>

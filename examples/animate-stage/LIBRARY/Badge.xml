@@ -1,0 +1,12 @@
+<DOMSymbolItem xmlns="http://ns.adobe.com/xfl/2008/" name="Badge" symbolType="graphic">
+  <timeline><DOMTimeline name="Badge"><layers>
+    <DOMLayer name="浮动"><frames>
+      <DOMFrame index="0" duration="5" tweenType="motion"><elements>
+        <DOMSymbolInstance name="方块" libraryItemName="Tile"/>
+      </elements></DOMFrame>
+      <DOMFrame index="5" duration="5"><elements>
+        <DOMSymbolInstance name="方块" libraryItemName="Tile"><matrix><Matrix ty="-20"/></matrix></DOMSymbolInstance>
+      </elements></DOMFrame>
+    </frames></DOMLayer>
+  </layers></DOMTimeline></timeline>
+</DOMSymbolItem>

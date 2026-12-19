@@ -1,0 +1,67 @@
+AnimationAgent
+Original code: GNU Affero General Public License v3.0 only. See LICENSE.
+
+Design and .anime format reference: Funny Animation Assistant Community Edition
+https://github.com/wormsun/FunnyAnimationAssitant
+Copyright 2026 Funny Animation Assistant contributors (Apache-2.0).
+The upstream web editor is not bundled.
+
+vendor/langchain_rs is a reduced distribution of langchain_rs 0.0.2
+https://github.com/gyroflaw/langchain_rs (f33dff3c8a2fe5761e53319c190b045d2411c2aa)
+Only prompts and schema/messages are retained. lib.rs and Cargo.toml
+were adapted to omit unrelated vector databases and model transports.
+See vendor/langchain_rs/LICENSE.
+
+
+crates/app/data/locomotion.json contains the eight system motion templates
+converted from FunnyAnimationAssitant/src/presetAnimationCatalog.ts into
+static JSON. Angles are stored in radians. Apache-2.0, see crates/app/data/LICENSE
+and crates/app/data/NOTICE. No upstream JavaScript is executed.
+
+Native Rust and WGSL implementations adapt motion curves, mesh deformation,
+stone shading and speech analysis from the same Apache-2.0 project, including
+DynamicEffectManager, WaveEffect, RibbonEffect, PetrifyFilter and ttsTiming.
+The original TypeScript/GLSL implementations are replaced by Rust/WGSL.
+
+Rust transform pivot compensation, keyframe boundary evaluation, motion path
+and onion skin controls reference TransformPivotCompensation, AnimationTrackEvaluator,
+MotionPathOverlay and OnionSkinOverlay from the same Apache-2.0 project.
+
+Glow and motion blur sampling in WGSL and the corresponding RGB test
+fixtures reference @pixi/filter-glow 5.2.1 and @pixi/filter-motion-blur
+5.1.1. Their MIT notices are in crates/app/data/calibration/LICENSE-glow
+and LICENSE-motion-blur. The stone fixture uses the upstream Apache-2.0
+PetrifyFilter fragment shader as its reference.
+
+tiny-skia and tiny-skia-path 0.11.4
+Copyright (c) 2011 Google Inc. All rights reserved.
+Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived
+    from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+

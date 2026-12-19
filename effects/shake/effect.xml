@@ -1,0 +1,8 @@
+<effect api="2" id="org.animationagent.shake" name="抖动" version="1.0.0" kind="transform" padding="0">
+  <param key="range" label="范围" type="float" slot="0" min="0" max="500" default="10" />
+  <param key="speed" label="速度" type="float" slot="1" min="0" max="10" default="5" />
+  <param key="axis" label="轴向" type="float" slot="2" min="0" max="2" default="2" options="x,y,rotation" />
+  <output field="x" expr="axis 0 eq range * phase sin *" />
+  <output field="y" expr="axis 1 eq range * phase sin *" />
+  <output field="rotation" expr="axis 2 eq range * 0.01745329252 * phase sin *" />
+</effect>

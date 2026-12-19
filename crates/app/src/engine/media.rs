@@ -1,0 +1,579 @@
+use crate::{
+    editor::{commit_media, uid},
+    render::{Renderer, resolve},
+    timeline::*,
+};
+use anyhow::{Context, Result, bail, ensure};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde_json::{Value as V, json};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+#[path = "decoder.rs"]
+mod decoder;
+use decoder::decode;
+struct Clip {
+    samples: Arc<[f32]>,
+    offset: f64,
+    rate: f64,
+    start: f64,
+    end: f64,
+    gain: f32,
+    repeat: bool,
+    fade_in: f64,
+    fade_out: f64,
+}
+fn timing(samples: &[f32], rate: f64, url: &str) -> V {
+    let duration = (samples.len() as f64 * 500. / rate).round() as usize;
+    let frame = (rate / 100.).floor().max(1.) as usize * 2;
+    let mut pauses: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (index, slice) in samples
+        .chunks(frame)
+        .chain(std::iter::once(&[][..]))
+        .enumerate()
+    {
+        let ms = (index * 10).min(duration);
+        let power = slice
+            .iter()
+            .step_by(2)
+            .map(|x| (*x as f64).powi(2))
+            .sum::<f64>();
+        let silent = !slice.is_empty()
+            && 20. * ((power / (slice.len() / 2) as f64).sqrt() + 1e-8).log10() < -35.;
+        if silent {
+            start.get_or_insert(ms);
+        } else if let Some(from) = start.take()
+            && ms - from >= 100
+        {
+            if let Some(last) = pauses.last_mut()
+                && from - last.1 <= 80
+            {
+                last.1 = ms;
+            } else {
+                pauses.push((from, ms));
+            }
+        }
+    }
+    let segment = |(a, b): (usize, usize)| json!({"startMs":a,"endMs":b,"durationMs":b-a});
+    let speech = |min_pause| {
+        let mut result = vec![];
+        let mut cursor = 0;
+        for &(a, b) in &pauses {
+            if b - a < min_pause {
+                continue;
+            }
+            if a >= cursor + 60 {
+                result.push(segment((cursor, a)));
+            }
+            cursor = b;
+        }
+        if duration >= cursor + 60 {
+            result.push(segment((cursor, duration)));
+        }
+        result
+    };
+    let created = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    json!({"schemaVersion":1,"audioPath":url,"audioDurationMs":duration,"createdAt":created,
+        "analyzer":{"method":"rms_silence_detect","frameMs":10,"thresholdDb":-35,"minPauseMs":100,"mergeGapMs":80,"minSpeechMs":60,"animationStopPauseMs":150},
+        "pauseSegments":pauses.iter().copied().map(segment).collect::<Vec<_>>(),"speechSegments":speech(100),"animationSpeechSegments":speech(150)})
+}
+pub fn analyze(file: &Path, url: &str) -> Result<V> {
+    let (samples, rate) = decode(file)?;
+    Ok(timing(&samples, rate, url))
+}
+pub fn record_timing(root: &Path, url: &str) -> Result<u64> {
+    let file = resolve(root, url)?;
+    let data = analyze(&file, url)?;
+    File::create_new(file.with_extension("timing.json"))?.write_all(&serde_json::to_vec(&data)?)?;
+    Ok(data["audioDurationMs"].as_u64().unwrap())
+}
+#[test]
+fn pause_thresholds() {
+    let mut pcm = vec![0.4; 2000];
+    for (start, end) in [(100, 210), (300, 410), (460, 570), (800, 890)] {
+        pcm[start * 2..end * 2].fill(0.);
+    }
+    let data = timing(&pcm, 1000., "voice.wav");
+    assert_eq!(arr(&data, "pauseSegments").len(), 2);
+    assert_eq!(data["pauseSegments"][1]["durationMs"], 270);
+    assert_eq!(data["animationSpeechSegments"][0]["endMs"], 300);
+    assert_eq!(data["speechSegments"][0]["endMs"], 100);
+}
+#[derive(Default)]
+pub struct Mix(
+    Vec<Clip>,
+    std::collections::HashMap<PathBuf, (Arc<[f32]>, f64)>,
+);
+impl Mix {
+    fn add(&mut self, root: &Path, url: &str, start: f32, end: f32, o: &V) -> Result<()> {
+        if url.is_empty() || end <= start {
+            return Ok(());
+        }
+        let file = resolve(root, url)?;
+        let (samples, rate) = if let Some(decoded) = self.1.get(&file) {
+            decoded.clone()
+        } else {
+            let (pcm, rate) = decode(&file)?;
+            let pair = (Arc::<[f32]>::from(pcm), rate);
+            self.1.insert(file, pair.clone());
+            pair
+        };
+        self.0.push(Clip {
+            samples,
+            offset: n(o, "_offsetMs", 0.) as f64 / 1000.,
+            rate,
+            start: start as f64 / 1000.,
+            end: end as f64 / 1000.,
+            gain: n(o, "volume", 1.),
+            repeat: o["loop"] == true,
+            fade_in: n(o, "fadeIn", 0.) as f64 / 1000.,
+            fade_out: n(o, "fadeOut", 0.) as f64 / 1000.,
+        });
+        Ok(())
+    }
+    fn sample(&self, t: f64) -> [f32; 2] {
+        let mut out = [0f32; 2];
+        for clip in &self.0 {
+            if t < clip.start || t >= clip.end {
+                continue;
+            }
+            let x = t - clip.start + clip.offset;
+            let mut idx = (x * clip.rate) as usize * 2;
+            if clip.repeat {
+                idx %= clip.samples.len()
+            } else if idx >= clip.samples.len() {
+                continue;
+            }
+            let mut gain = clip.gain;
+            if clip.fade_in > 0. {
+                gain *= (x / clip.fade_in).min(1.) as f32
+            }
+            if clip.fade_out > 0. {
+                gain *= ((clip.end - t) / clip.fade_out).min(1.) as f32
+            }
+            for (i, channel) in out.iter_mut().enumerate() {
+                *channel += clip.samples[idx + i] * gain;
+            }
+        }
+        out.map(|x| x.clamp(-1., 1.))
+    }
+    fn scene(&mut self, root: &Path, p: &V, s: &V, offset: f32) -> Result<()> {
+        let mut t = offset;
+        for b in arr(s, "script") {
+            let end = t + duration(b);
+            self.add(
+                root,
+                st(&b["ttsConfig"], "audioPath"),
+                t,
+                end,
+                &b["ttsConfig"],
+            )?;
+            t = end;
+        }
+        for o in arr(&s["setup"], "objects")
+            .iter()
+            .filter(|o| o["type"] == "audio")
+        {
+            let url = st(asset(p, o), "url");
+            let mut config = o.clone();
+            let mut start = if o["playbackState"] == "play" {
+                Some(offset)
+            } else {
+                None
+            };
+            let mut at = offset;
+            let mut cursor = 0f32;
+            let mut paused = false;
+            for b in arr(s, "script") {
+                let mut events = arr(b, "actions")
+                    .iter()
+                    .filter(|a| a["target"] == o["id"] && a["type"] == "set_audio")
+                    .collect::<Vec<_>>();
+                events.sort_by_key(|a| n(a, "slotIndex", 0.) as usize);
+                for a in events {
+                    let when = at + action_times(b, a).0;
+                    let action = st(&a["params"], "action");
+                    if (action == "resume" && !paused) || (action == "pause" && start.is_none()) {
+                        continue;
+                    }
+                    if let Some(prev) = start.take() {
+                        config["_offsetMs"] = json!(cursor);
+                        self.add(root, url, prev, when, &config)?;
+                        cursor += when - prev;
+                    }
+                    for k in ["loop", "volume", "fadeIn", "fadeOut"] {
+                        if let Some(v) = a["params"].get(k) {
+                            config[k] = v.clone()
+                        }
+                    }
+                    match action {
+                        "play" => {
+                            cursor = 0.;
+                            paused = false;
+                            start = Some(when);
+                        }
+                        "resume" => {
+                            paused = false;
+                            start = Some(when);
+                        }
+                        "pause" => paused = true,
+                        "stop" => {
+                            paused = false;
+                            cursor = 0.;
+                        }
+                        _ => {}
+                    }
+                }
+                at += duration(b);
+            }
+            if let Some(prev) = start {
+                config["_offsetMs"] = json!(cursor);
+                self.add(root, url, prev, t, &config)?
+            }
+        }
+        Ok(())
+    }
+    pub fn episode(root: &Path, p: &V, e: &V) -> Result<Self> {
+        let mut mix = Self::default();
+        let mut t = 0.;
+        for s in arr(e, "scenes") {
+            mix.scene(root, p, s, t)?;
+            t += length(s)
+        }
+        for track in arr(e, "bgmTracks") {
+            let Some(a) = arr(&p["assets"], "sounds")
+                .iter()
+                .chain(arr(&p["assets"], "musics"))
+                .find(|a| a["id"] == track["assetId"])
+            else {
+                continue;
+            };
+            let boundary = |mark: &V, end: bool| {
+                let mut time = 0.;
+                for s in arr(e, "scenes") {
+                    if s["id"] == mark["sceneId"] {
+                        if mark["blockId"].is_null() {
+                            return time + if end { length(s) } else { 0. };
+                        }
+                        for b in arr(s, "script") {
+                            if b["id"] == mark["blockId"] {
+                                return time + if end { duration(b) } else { 0. };
+                            }
+                            time += duration(b);
+                        }
+                    } else {
+                        time += length(s)
+                    }
+                }
+                if end { t } else { 0. }
+            };
+            let mut options = track.clone();
+            for key in ["fadeIn", "fadeOut"] {
+                options[key] = json!(n(track, key, 0.) * 1000.);
+            }
+            mix.add(
+                root,
+                st(a, "url"),
+                boundary(&track["start"], false),
+                boundary(&track["end"], true),
+                &options,
+            )?;
+        }
+        Ok(mix)
+    }
+    pub fn play(self, t: f32) -> Result<Option<cpal::Stream>> {
+        if self.0.is_empty() {
+            return Ok(None);
+        }
+        let device = cpal::default_host()
+            .default_output_device()
+            .context("没有音频设备")?;
+        let config = device.default_output_config()?;
+        let stream = match config.sample_format() {
+            cpal::SampleFormat::F32 => self.stream::<f32>(&device, &config.into(), t)?,
+            cpal::SampleFormat::I16 => self.stream::<i16>(&device, &config.into(), t)?,
+            cpal::SampleFormat::U16 => self.stream::<u16>(&device, &config.into(), t)?,
+            _ => bail!("不支持当前音频设备格式"),
+        };
+        stream.play()?;
+        Ok(Some(stream))
+    }
+    fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
+        self,
+        dev: &cpal::Device,
+        cfg: &cpal::StreamConfig,
+        start: f32,
+    ) -> Result<cpal::Stream> {
+        let channels = cfg.channels as usize;
+        let mut t = start as f64 / 1000.;
+        let step = 1. / cfg.sample_rate as f64;
+        Ok(dev.build_output_stream(
+            cfg,
+            move |out: &mut [T], _| {
+                for frame in out.chunks_mut(channels) {
+                    let lr = self.sample(t);
+                    for (i, c) in frame.iter_mut().enumerate() {
+                        *c = T::from_sample(lr[i % 2]);
+                    }
+                    t += step;
+                }
+            },
+            |e| eprintln!("{e}"),
+            None,
+        )?)
+    }
+}
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+pub fn export(root: &Path, p: &V, ep: &V, dest: &Path, progress: Arc<AtomicU32>) -> Result<()> {
+    ensure!(
+        dest.extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
+            && !dest.exists(),
+        "请指定尚不存在的 MP4 文件"
+    );
+    let res = &p["meta"]["resolution"];
+    let w = n(res, "w", 1920.) as u32;
+    let h = n(res, "h", 1080.) as u32;
+    let fps = n(&p["meta"], "fps", 25.);
+    ensure!(
+        (2..=7680).contains(&w)
+            && (2..=4320).contains(&h)
+            && w.is_multiple_of(2)
+            && h.is_multiple_of(2)
+            && (1.0..=120.0).contains(&fps),
+        "分辨率需为偶数，帧率 1–120"
+    );
+    let scenes = arr(ep, "scenes");
+    ensure!(!scenes.is_empty(), "没有场景");
+    let mut r = Renderer::headless(w, h)?;
+    r.sequential_export();
+    r.check_plugins(ep)?;
+    let total = scenes.iter().map(length).sum::<f32>();
+    let frames = (total * fps / 1000.).ceil() as u64;
+    let mix = Mix::episode(root, p, ep)?;
+    let audio = Scratch(std::env::temp_dir().join(format!("{}.pcm", uid())));
+    let mut file = std::io::BufWriter::new(File::create_new(&audio.0)?);
+    for i in 0..(total * 48.) as u64 {
+        file.write_all(bytemuck::bytes_of(&mix.sample(i as f64 / 48000.)))?
+    }
+    file.flush()?;
+    drop(file);
+    drop(mix);
+    let out = Scratch(dest.with_file_name(format!("{}.mp4", uid())));
+    let bundled = std::env::current_exe()?
+        .with_file_name("tools")
+        .join("ffmpeg.exe");
+    let mut cmd = if bundled.is_file() {
+        Command::new(bundled)
+    } else {
+        Command::new("ffmpeg")
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-n",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &fps.to_string(),
+            "-i",
+            "pipe:0",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-i",
+        ])
+        .arg(&audio.0)
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out.0)
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("未能启动 FFmpeg，请检查 tools 目录或 PATH")?;
+    let mut input = child.stdin.take().unwrap();
+    let result = (|| -> Result<()> {
+        let mut index = 0;
+        let mut start = 0.;
+        for i in 0..frames {
+            let ms = i as f32 * 1000. / fps;
+            while index + 1 < scenes.len() && ms - start >= length(&scenes[index]) {
+                start += length(&scenes[index]);
+                index += 1;
+            }
+            r.draw_scene(root, p, &scenes[index], ms - start, false);
+            ensure!(r.warning.is_empty(), "{}", r.warning);
+            input.write_all(&r.pixels()?)?;
+            progress.store(((i + 1) * 100 / frames) as u32, Ordering::Relaxed);
+        }
+        Ok(())
+    })();
+    drop(input);
+    let status = child.wait()?;
+    result?;
+    ensure!(status.success(), "FFmpeg 编码失败");
+    fs::hard_link(&out.0, dest).or_else(|_| -> std::io::Result<()> {
+        let mut dest = File::create_new(dest)?;
+        std::io::copy(&mut File::open(&out.0)?, &mut dest)?;
+        Ok(())
+    })?;
+    Ok(())
+}
+pub fn synthesize(
+    paths: (&Path, &Path),
+    before: V,
+    index: Option<usize>,
+    endpoint: String,
+    default_voice: u32,
+    actors: &V,
+    narrator: &V,
+) -> Result<Vec<(V, V)>> {
+    let (path, root) = paths;
+    let mut after = before.clone();
+    let mut lines = Vec::new();
+    let mut requests = Vec::new();
+    for (i, b) in arr(&before, "script").iter().enumerate() {
+        if let Some(idx) = index {
+            if idx != i {
+                continue;
+            }
+        } else if !matches!(st(b, "type"), "dialogue" | "narration")
+            || !st(&b["ttsConfig"], "audioPath").is_empty()
+            || st(b, "text").trim().is_empty()
+        {
+            continue;
+        }
+        let text = st(b, "text");
+        ensure!(!text.trim().is_empty(), "请先输入台词");
+        let config = if b["type"] == "narration" {
+            &narrator["voice"]
+        } else {
+            let actor = arr(&before["setup"], "objects")
+                .iter()
+                .find(|o| o["id"] == b["instanceId"])
+                .map(|o| st(&o["extraInfo"], "actorId"))
+                .unwrap_or("");
+            actors
+                .as_array()
+                .and_then(|list| list.iter().find(|a| !actor.is_empty() && a["id"] == actor))
+                .map(|a| &a["voice"])
+                .unwrap_or(&V::Null)
+        };
+        let voice = st(config, "voiceId")
+            .parse::<u32>()
+            .unwrap_or(default_voice);
+        let body = json!({"text":text,"voiceType":voice,"speed":n(b,"speed",n(config,"speed",1.)),"volume":n(config,"volume",0.),"codec":"mp3"});
+        lines.push((i, voice));
+        requests.push(body);
+    }
+    ensure!(!lines.is_empty(), "没有需要合成的台词");
+    let mut lines = lines.into_iter();
+    crate::bridge::invoke("agent", 1, &(endpoint, requests), |tag, bytes| {
+        ensure!(tag == 1, "语音响应类型异常");
+        let (i, voice) = lines.next().context("语音响应过多")?;
+        let ext = if bytes.starts_with(b"RIFF") {
+            "wav"
+        } else {
+            "mp3"
+        };
+        let url = write_asset(&root.join("project.aaproj"), bytes, ext)?;
+        let ms = record_timing(root, &url)?;
+        let cfg = &mut after["script"][i]["ttsConfig"];
+        if !cfg.is_object() {
+            *cfg = json!({});
+        }
+        cfg["audioPath"] = json!(url);
+        cfg["duration"] = json!(ms);
+        cfg["voiceId"] = json!(voice.to_string());
+        Ok(())
+    })?;
+    ensure!(lines.next().is_none(), "语音响应不完整");
+    ensure!(before != after, "没有需要合成的台词");
+    let change = vec![(before, after)];
+    commit_media(path, &change, Some(root))?;
+    Ok(change)
+}
+pub fn write_asset(project: &Path, bytes: &[u8], ext: &str) -> Result<String> {
+    ensure!(
+        ext.chars().all(|v| v.is_ascii_alphanumeric()),
+        "文件后缀无效"
+    );
+    let root = project.parent().context("缺少工程目录")?.canonicalize()?;
+    let dir = root.join("assets");
+    fs::create_dir_all(&dir)?;
+    ensure!(dir.canonicalize()?.starts_with(&root), "素材目录越界");
+    let url = format!("assets/{}.{ext}", uid());
+    File::create_new(root.join(&url))?.write_all(bytes)?;
+    Ok(url)
+}
+
+#[test]
+fn resumed_audio_uses_original_position() -> Result<()> {
+    let root = std::env::temp_dir();
+    let file = format!("aa-{}.wav", uid());
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(4836u32.to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    for n in [16u32, 65537, 8000, 16000, 1048578] {
+        wav.extend(n.to_le_bytes());
+    }
+    wav.extend(b"data");
+    wav.extend(4800u32.to_le_bytes());
+    for i in 0..2400i16 {
+        wav.extend((i * 10).to_le_bytes())
+    }
+    fs::write(root.join(&file), wav)?;
+    let p = json!({"assets":{"sounds":[{"id":"snd","url":file}]}});
+    let s = json!({"setup":{"objects":[{"type":"audio","refId":"snd","id":"sound","playbackState":"play"}]},"script":[
+        {"type":"action","duration":100},
+        {"type":"action","duration":100,"actions":[{"target":"sound","type":"set_audio","params":{"action":"pause"}}]},
+        {"type":"action","duration":100,"actions":[{"target":"sound","type":"set_audio","params":{"action":"resume"}}]}
+    ]});
+    let mut mix = Mix::default();
+    let result = mix.scene(&root, &p, &s, 0.);
+    fs::remove_file(root.join(file))?;
+    result?;
+    assert_eq!(mix.sample(0.15), [0., 0.]);
+    assert!((mix.sample(0.25)[0] - 12000. / 32768.).abs() < 0.002);
+    assert_eq!(mix.1.len(), 1);
+    Ok(())
+}

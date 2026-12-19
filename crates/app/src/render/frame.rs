@@ -1,0 +1,881 @@
+use super::*;
+fn filter_params(item: &mut Item, o: &V, width: f32, height: f32) {
+    let mut fx = [0.; 4];
+    if !st(o, "_fx").is_empty() {
+        fx[0] = crate::effects::builtin(st(o, "_fx")).map_or(0., |b| b.shader as f32);
+        fx[1] = n(o, "_phase", 0.);
+    }
+    item[5] = fx;
+    let e = &o["_effectParams"];
+
+    item[7] = match st(o, "_fx") {
+        "wave" | "ribbon" => {
+            let ribbon = o["_fx"] == "ribbon";
+            item[5][2] = n(e, "segments", 10.).round().clamp(1., 100.);
+            item[5][3] = if ribbon {
+                n(e, "damping", 2.).max(0.01)
+            } else {
+                1.
+            };
+            [
+                n(e, "amplitude", 10.) / width,
+                n(e, "amplitude", 10.) / height,
+                if ribbon { n(e, "phaseScale", 0.2) } else { 0.5 },
+                match st(e, "direction") {
+                    "both" => 2.,
+                    "vertical" => 1.,
+                    _ => 0.,
+                },
+            ]
+        }
+        "motion_blur" => {
+            let (sin, cos) = n(e, "angle", 0.).to_radians().sin_cos();
+            let v = n(e, "velocity", 0.);
+            let (vx, vy) = if e["velocityX"].is_number() && e["velocityY"].is_number()
+                || !e["velocity"].is_number()
+            {
+                (n(e, "velocityX", 0.), n(e, "velocityY", 0.))
+            } else {
+                (cos * v, sin * v)
+            };
+            let padding = vx.abs().max(vy.abs()).floor() + 1.;
+            item[5][2] = padding / width;
+            item[5][3] = padding / height;
+            [
+                vx * 0.5 / width,
+                vy * 0.5 / height,
+                n(e, "kernelSize", 5.).round().clamp(1., 2048.),
+                0.,
+            ]
+        }
+        "shatter" => {
+            // Keep fragments close to square even for long captions.
+            let density = n(e, "pieceCount", 5.).clamp(1., 20.) * 3.;
+            let cells = |side: f32| (density * side / width.max(height)).round().max(1.);
+            item[5][1] = n(e, "aaSeed", 1.).round().clamp(0., 65535.);
+            item[5][2] = width;
+            item[5][3] = height;
+            [
+                cells(width),
+                n(e, "explodeForce", 10.).clamp(0., 100.) * 0.05,
+                n(o, "_progress", 0.).clamp(0., 1.),
+                cells(height),
+            ]
+        }
+        "glow" => {
+            let mut c = rgb(st(e, "color"));
+            if !e["color"].is_string() {
+                c = [1.; 4];
+            }
+            if let Some(color) = e["color"].as_u64() {
+                c = rgb(&format!("#{:06x}", color & 0xffffff));
+            }
+            let radius = n(e, "size", 4.).round().clamp(0., 64.);
+            item[5][1] = radius;
+            item[5][2] = radius / width;
+            item[5][3] = radius / height;
+            c[3] = n(e, "intensity", 2.).max(0.);
+            c
+        }
+        "petrify" => [
+            n(o, "_progress", 0.),
+            n(e, "seed", 17.),
+            if e["grayScale"] == false { 0. } else { 1. },
+            n(e, "intensity", 1.),
+        ],
+        _ => [0.; 4],
+    };
+}
+fn vertices(item: &Item) -> u32 {
+    let fx = item[5];
+    match fx[0] as i32 {
+        10 => 6 * item[7][0] as u32 * item[7][3] as u32,
+        5 | 6 => 6 * (fx[2] as u32).pow(2),
+        _ => 6,
+    }
+}
+struct LayerPass {
+    plugin: Option<plugins::EffectPass>,
+    target: g::TextureView,
+    draws: Vec<usize>,
+    filter: bool,
+}
+fn isolated(o: &V) -> bool {
+    o["type"] == "composite"
+        && (o["compositeMode"] == "entity"
+            || o["compositeMode"] != "union" && !arr(o, "_passes").is_empty())
+}
+fn container<'a>(o: &'a V, map: &HashMap<&'a str, &'a V>) -> &'a str {
+    let mut id = st(o, "parentId");
+    for _ in 0..map.len() {
+        let Some(parent) = map.get(id) else { break };
+        if isolated(parent) {
+            return id;
+        }
+        id = st(parent, "parentId");
+    }
+    ""
+}
+fn footprint(item: &Item) -> [f32; 2] {
+    let e = item[7];
+    match item[5][0] as i32 {
+        5 | 6 => [
+            if e[3] == 1. { 0. } else { e[0].abs() },
+            if e[3] == 0. { 0. } else { e[1].abs() },
+        ],
+        8 | 9 => [item[5][2], item[5][3]],
+        10 => {
+            let [_, _, w, h] = item[5];
+            // Shader launch speed <= one impulse, lift <= 0.35 impulse.
+            let unit = w.min(h);
+            let drift = unit * e[1] * e[2];
+            // A vertex lies at most 2/3 of the cell diagonal from its centroid.
+            let radius = (w / e[0]).hypot(h / e[3]) * (2. / 3.);
+            let pad = |side: f32, count: f32, travel: f32| {
+                ((travel + radius) / side - 1. / (3. * count)).max(0.)
+            };
+            [
+                pad(w, e[0], drift),
+                pad(
+                    h,
+                    e[3],
+                    drift + (0.35 * drift).max(0.65 * unit * e[2].powi(2)),
+                ),
+            ]
+        }
+        _ => [0., 0.],
+    }
+}
+// Crop in the group's coordinate space. Raster.screen stays in camera space for masks and lights.
+fn group_bounds(base: Aff, items: &[Item], draws: &[usize]) -> Option<(Aff, f32, f32)> {
+    if draws.is_empty() || (base.0 * base.4 - base.1 * base.3).abs() < 1e-14 {
+        return None;
+    }
+    let inv = base.inv();
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    for &idx in draws {
+        let item = &items[idx];
+        let [a, b, ..] = *item;
+        let m = inv.mul(Aff(a[0], a[1], a[2], b[0], b[1], b[2]));
+        let [x, y] = footprint(item);
+        for dx in [-0.5 - x, 0.5 + x] {
+            for dy in [-0.5 - y, 0.5 + y] {
+                let p = m.xy(dx, dy);
+                for axis in 0..2 {
+                    lo[axis] = lo[axis].min(p[axis]);
+                    hi[axis] = hi[axis].max(p[axis]);
+                }
+            }
+        }
+    }
+    let [w, h] = [0, 1].map(|i| {
+        let size = hi[i] - lo[i] + 4.;
+        if (size - size.round()).abs() < 0.001 {
+            size.round()
+        } else {
+            size.ceil()
+        }
+    });
+    if !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    Some((
+        base.mul(Aff(w, 0., lo[0] - 2. + w / 2., 0., h, lo[1] - 2. + h / 2.)),
+        w,
+        h,
+    ))
+}
+impl Renderer {
+    pub(super) fn draw_layers(&mut self, root: &Path, p: &V, f: &Frame, capture: bool) {
+        if !capture {
+            self.inspected = None;
+        }
+        let mut next_history = HashMap::new();
+        if root != self.root || self.cache.len() > 192 {
+            self.cache.clear();
+            self.fills = Default::default();
+            self.root = root.to_path_buf();
+        }
+        if self
+            .cache
+            .keys()
+            .filter(|k| k.starts_with("vector:"))
+            .count()
+            > 12
+        {
+            self.cache.retain(|k, _| !k.starts_with("vector:"));
+        }
+        self.warning.clear();
+        self.hits.clear();
+        if !self.cache.contains_key("") {
+            self.bind("", RgbaImage::from_pixel(1, 1, Rgba([255; 4])))
+        }
+        let cam = Aff::camera(&f.camera);
+        let mut items: Vec<Item> = vec![];
+        let mut batches: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut textures = vec![];
+        let mut passes = vec![];
+        // Slots 0..2 alternate linear outputs, the next MAX-1 slots hold live graph branches.
+        let mut retained = crate::effects::links::MAX + 1;
+        let map: HashMap<_, _> = f.objects.iter().map(|o| (st(o, "id"), o)).collect();
+        // Emit filtered entities after their descendants, preserving sibling paint order.
+        let mut list = vec![];
+        let mut open = vec![];
+        for o in &f.objects {
+            while open
+                .last()
+                .is_some_and(|g: &&V| !within(&f.objects, o, st(g, "id")))
+            {
+                list.push(open.pop().unwrap());
+            }
+            if isolated(o) {
+                open.push(o)
+            } else {
+                list.push(o)
+            }
+        }
+        list.extend(open.into_iter().rev());
+
+        let mut subtitle = json!({"type":"text","content":f.subtitle,"width":1370,"height":125,"fontSize":44,"fontWeight":"bold","color":"#ffffff","stroke":"#101019","strokeThickness":3,"id":"_subtitle"});
+        if !f.subtitle.is_empty() {
+            subtitle["x"] = json!(n(&f.camera, "x", 0.));
+            subtitle["y"] = json!(n(&f.camera, "y", 0.) + 0.397 / cam.4);
+            subtitle["scaleX"] = json!(1. / (cam.0 * 1456.));
+            subtitle["scaleY"] = json!(1. / (cam.4 * 819.));
+            list.push(&subtitle);
+        }
+        let world = |o: &V| {
+            let mut parent = Aff(1., 0., 0., 0., 1., 0.);
+            let mut alpha = 1.;
+            let mut inside = false;
+            let mut key = st(o, "parentId");
+            for _ in 0..f.objects.len() {
+                if key.is_empty() {
+                    break;
+                }
+                let Some(a) = map.get(key) else { break };
+                if a["visible"] == false || a["spawned"] == false {
+                    alpha = 0.;
+                    break;
+                }
+                inside |= isolated(a);
+                if !inside {
+                    alpha *= n(a, "alpha", 1.);
+                }
+                parent = Aff::local(a).mul(parent);
+                key = st(a, "parentId");
+            }
+            let base = cam.mul(parent);
+            let transform = base.mul(Aff::local(o)).mul(Aff(
+                n(o, "width", 100.),
+                0.,
+                0.,
+                0.,
+                n(o, "height", 100.),
+                0.,
+            ));
+            (transform, base, alpha)
+        };
+        // Uniform layout mirrors Illumination in scene.wgsl. Slot zero also carries the active count.
+        let mut lights = [[0f32; 4]; 25];
+        lights[0] = [1., 1., 1., 0.];
+        let mut count = 0;
+        for lamp in list
+            .iter()
+            .filter(|v| v["type"] == "light" && v["visible"] != false && v["spawned"] != false)
+        {
+            let (matrix, _, alpha) = world(lamp);
+            if alpha <= 0. {
+                continue;
+            }
+            let color = rgb(st(lamp, "lightColor"));
+            let intensity = n(lamp, "lightIntensity", 1.) * alpha * n(lamp, "alpha", 1.);
+            if lamp["lightType"] == "ambient" {
+                for (channel, c) in lights[0][..3].iter_mut().zip(color) {
+                    *channel = c * intensity
+                }
+                continue;
+            }
+            if count >= 8 {
+                continue;
+            }
+            let phase = f.time * (0.003 + 0.05 * n(lamp, "flickerSpeed", 0.5));
+            let power = intensity
+                * (1. + n(lamp, "flicker", 0.) * (phase.sin() * 0.6 + (phase * 2.3).cos() * 0.4));
+            lights[1 + count] = [
+                matrix.2,
+                matrix.5,
+                n(lamp, "lightRadius", 500.).max(1.),
+                power,
+            ];
+            lights[9 + count] = color;
+            if lamp["directionMode"] == "cone" || lamp["lightType"] == "spot" {
+                let a = n(lamp, "directionAngle", 0.) + (matrix.3 / cam.4).atan2(matrix.0 / cam.0);
+                let limit = (n(lamp, "coneAngle", 100.).clamp(10., 360.) * 0.5)
+                    .to_radians()
+                    .cos();
+                lights[17 + count] = [
+                    a.cos(),
+                    a.sin(),
+                    limit,
+                    (n(lamp, "softness", 0.15) * (1. - limit)).max(0.0001),
+                ];
+            }
+            count += 1;
+        }
+        lights[0][3] = count as f32;
+        let lighting = self
+            .device
+            .create_buffer_init(&g::util::BufferInitDescriptor {
+                label: Some("scene lights"),
+                contents: bytemuck::cast_slice(&lights),
+                usage: g::BufferUsages::UNIFORM,
+            });
+        let mut masks = vec![[[0f32; 4]; 2]];
+        let mut clip_pixels = Vec::new();
+        let mut clip_offsets = HashMap::new();
+        for o in list {
+            let kind = st(o, "type");
+            if o["visible"] == false
+                || o["spawned"] == false
+                || (kind == "composite" && !isolated(o))
+                || matches!(kind, "audio" | "camera" | "mask" | "light")
+            {
+                continue;
+            }
+            let (mut m, parent, alpha) = world(o);
+            if alpha == 0. {
+                continue;
+            }
+            let owner = container(o, &map);
+            let mut width = n(o, "width", 100.).abs().max(1.);
+            let mut height = n(o, "height", 100.).abs().max(1.);
+            let mut composite = None;
+            if isolated(o) {
+                let draws = batches.remove(st(o, "id")).unwrap_or_default();
+                let Some((bounds, w, h)) = group_bounds(parent.mul(Aff::local(o)), &items, &draws)
+                else {
+                    continue;
+                };
+                m = bounds;
+                width = w;
+                height = h;
+                let crop = Aff(1., 0., 0.5, 0., 1., 0.5).mul(m.inv());
+                for &index in &draws {
+                    items[index][8] = [crop.0, crop.1, crop.2, 0.];
+                    items[index][9] = [crop.3, crop.4, crop.5, 0.];
+                }
+                let scale = (4096. / w.max(h)).min(1.);
+                let tex = self.surface(
+                    retained,
+                    (w * scale).round().max(1.) as u32,
+                    (h * scale).round().max(1.) as u32,
+                );
+                retained += 1;
+                passes.push(LayerPass {
+                    plugin: None,
+                    target: tex.create_view(&Default::default()),
+                    draws,
+                    filter: false,
+                });
+                composite = Some(self.texture_group(&tex));
+            }
+            let mut tint = [1.; 4];
+            if kind == "expression" {
+                let a = asset(p, o);
+                let scale = n(a, "defaultScale", 1.);
+                let sx = if a["flipHorizontal"] == true {
+                    -scale
+                } else {
+                    scale
+                };
+                m = m.mul(Aff(
+                    sx,
+                    0.,
+                    sx * (0.5 - n(&a["anchor"], "x", 0.5)),
+                    0.,
+                    scale,
+                    scale * (0.5 - n(&a["anchor"], "y", 0.5)),
+                ));
+            }
+            let mut fx = [0.; 4];
+            let mut extent = [0.; 2];
+            let mut mask = [0.; 4];
+            let mut mask_y = [0.; 4];
+            let key = if composite.is_some() {
+                mask[1] = 1.;
+                String::new()
+            } else if kind == "screen_effect" {
+                let params = &o["params"];
+                m = Aff(1., 0., 0.5, 0., 1., 0.5);
+                tint = rgb(st(params, "baseColor"));
+                fx = [
+                    if params["holeShape"] == "rectangle" {
+                        3.
+                    } else {
+                        2.
+                    },
+                    n(params, "feather", 0.) / 100.,
+                    0.5 + n(params, "holeCenterX", 0.) * cam.0,
+                    0.5 + n(params, "holeCenterY", 0.) * cam.4,
+                ];
+                let u = n(params, "openRatio", 0.);
+                extent = [
+                    n(params, "holeWidth", 400.)
+                        * cam.0
+                        * if params["holeShape"] == "horizontal_ellipse" {
+                            1.
+                        } else {
+                            u
+                        },
+                    n(params, "holeHeight", 300.)
+                        * cam.4
+                        * if params["holeShape"] == "vertical_ellipse" {
+                            1.
+                        } else {
+                            u
+                        },
+                ];
+                String::new()
+            } else {
+                self.sprite(p, o, f)
+            };
+            if composite.is_none() && key.is_empty() && kind != "screen_effect" {
+                tint = rgb(st(o, "color"));
+                if o["shape"] == "ellipse" {
+                    mask[0] = 1.;
+                    fx[0] = 1.
+                }
+            }
+            if o["_ghost"].is_string() {
+                tint = rgb(st(o, "_ghost"));
+            }
+            tint[3] = n(o, "alpha", 1.) * alpha;
+            let start = masks.len();
+            let mut groups = std::collections::BTreeMap::<&str, Vec<&V>>::new();
+            for a in f.objects.iter().filter(|a| {
+                a["type"] == "mask"
+                    && a["visible"] != false
+                    && a["spawned"] != false
+                    && arr(a, "targetIds").iter().any(|id| {
+                        id.as_str().is_some_and(|k| {
+                            map.get(k).is_some_and(|v| container(v, &map) == owner)
+                                && within(&f.objects, o, k)
+                        })
+                    })
+            }) {
+                let group = st(a, "aaMaskGroup");
+                let id = if group.is_empty() { st(a, "id") } else { group };
+                groups.entry(id).or_default().push(a);
+            }
+            for group in groups.values() {
+                let header = masks.len();
+                masks.push([[0.; 4]; 2]);
+                for &a in group {
+                    let (transform, _, opacity) = world(a);
+                    if opacity == 0. || (a["aaMaskGroup"].is_string() && n(a, "alpha", 1.) <= 0.) {
+                        continue;
+                    }
+                    let inv = transform.inv();
+                    let kind = if a["aaVector"].is_object()
+                        || (a["aaMaskGroup"].is_string() && !st(a, "refId").is_empty())
+                    {
+                        let id = st(a, "id");
+                        let offset = if let Some(&offset) = clip_offsets.get(id) {
+                            offset
+                        } else {
+                            let Some(img) = vector::draw(a, 1024., root, p, &mut self.fills) else {
+                                self.warning = "遮罩纹理或位图素材缺失".into();
+                                continue;
+                            };
+                            if clip_pixels.len() + img.len() / 96 + 2 > 1_000_000 {
+                                self.warning = "矢量遮罩超出单帧缓存上限".into();
+                                continue;
+                            }
+                            let offset = clip_pixels.len();
+                            clip_pixels
+                                .push([[img.width() as f32, img.height() as f32, 0., 0.], [0.; 4]]);
+                            // Store 24 coverage bytes per Clip using exact 24-bit integers.
+                            for chunk in img.as_raw().chunks(96) {
+                                let mut block = [[0f32; 4]; 2];
+                                for (i, rgba) in chunk.chunks_exact(4).enumerate() {
+                                    block[i / 12][i / 3 % 4] +=
+                                        ((rgba[3] as u32) << ((i % 3) * 8)) as f32;
+                                }
+                                clip_pixels.push(block);
+                            }
+                            clip_offsets.insert(id, offset);
+                            offset
+                        };
+                        3. + offset as f32
+                    } else if a["shape"] == "ellipse" {
+                        2.
+                    } else {
+                        1.
+                    };
+                    masks.push([[inv.0, inv.1, inv.2, kind], [inv.3, inv.4, inv.5, 0.]]);
+                }
+                let count = masks.len() - header - 1;
+                if count == 0 && !group[0]["aaMaskGroup"].is_string() {
+                    masks.pop();
+                } else {
+                    masks[header][0][0] = count as f32;
+                }
+            }
+            mask[3] = start as f32;
+            mask_y[3] = masks.len() as f32;
+            let mut item = [
+                [m.0, m.1, m.2, extent[0]],
+                [m.3, m.4, m.5, extent[1]],
+                tint,
+                mask,
+                mask_y,
+                fx,
+                if composite.is_some()
+                    || o["receiveLighting"] == false
+                    || kind == "screen_effect"
+                    || o["id"] == "_subtitle"
+                {
+                    [0.; 4]
+                } else {
+                    [1., 1. / cam.0, 1. / cam.4, 0.]
+                },
+                [0.; 4],
+                [1., 0., 0., 0.],
+                [0., 1., 0., 0.],
+            ];
+            if o["textBackgroundEnabled"] == true {
+                let mut bg = item;
+                bg[2] = rgb(st(o, "textBackgroundColor"));
+                bg[2][3] = n(o, "textBackgroundAlpha", 1.) * tint[3];
+                let padx = n(o, "textBackgroundPaddingX", 0.);
+                let pady = n(o, "textBackgroundPaddingY", 0.);
+                let bw = n(o, "width", 100.).max(1.);
+                let bh = n(o, "height", 100.).max(1.);
+                for row in &mut bg[..2] {
+                    row[0] *= 1. + 2. * padx / bw;
+                    row[1] *= 1. + 2. * pady / bh;
+                }
+                bg[5] = [
+                    11.,
+                    n(o, "textBackgroundRadius", 0.),
+                    bw + 2. * padx,
+                    bh + 2. * pady,
+                ];
+                batches.entry(owner).or_default().push(items.len());
+                items.push(bg);
+                textures.push(self.cache[""].clone());
+            }
+            if o["blendMode"] == "multiply" || material(p, o)["blendMode"] == "multiply" {
+                item[6][3] = 1.;
+            }
+            // Premultiplied intermediate layers. Apply masks, lighting and blend once at composition.
+            let mut input = composite.unwrap_or_else(|| self.cache[&key].clone());
+            let mut stack = arr(o, "_passes").iter().collect::<Vec<_>>();
+            let mut ancestor = st(o, "parentId");
+            for _ in 0..f.objects.len() {
+                if ancestor.is_empty() {
+                    break;
+                }
+                let Some(parent) = map.get(ancestor) else {
+                    break;
+                };
+                if isolated(parent) {
+                    break;
+                }
+                stack.extend(arr(parent, "_passes"));
+                ancestor = st(parent, "parentId");
+            }
+            // At the first frame shatter is the identity. Avoid tessellating
+            // and resampling the intact image.
+            stack.retain(|pass| pass["_fx"] != "shatter" || n(pass, "_progress", 0.) > 0.);
+            // Pixel packages take a premultiplied intermediate, never a raw asset.
+            if stack
+                .first()
+                .is_some_and(|e| e["_fx"] == crate::effects::PLUGIN)
+            {
+                stack.insert(0, &V::Null);
+            }
+            // Folded geometry must finish compositing before the object's
+            // opacity, mask and blend mode are applied, even as the last pass.
+            if stack.last().is_some_and(|last| {
+                isolated(o)
+                    || last["_fx"] == "shatter"
+                    || last["_fx"] == crate::effects::PLUGIN
+                    || (matches!(st(last, "_fx"), "wave" | "ribbon")
+                        && last["_effectParams"]["direction"] == "both")
+            }) {
+                stack.push(&V::Null);
+            }
+            let stack = stack
+                .into_iter()
+                .flat_map(|effect| {
+                    let q = &effect["_effectParams"];
+                    let mut count = 1;
+                    let mut plan = None;
+                    if effect["_fx"] == crate::effects::PLUGIN
+                        && let Ok(fx) = self.filters.registry.resolve(q)
+                    {
+                        if fx.api == 3 {
+                            match fx.graph.plan(&q["nodes"]) {
+                                Ok(g) => {
+                                    count = g.nodes.len();
+                                    plan = Some(std::sync::Arc::new(g));
+                                }
+                                Err(err) => {
+                                    self.warning = err.to_string();
+                                }
+                            }
+                        } else {
+                            count = fx.passes;
+                        }
+                    }
+                    (0..count).map(move |pass| (effect, pass, plan.clone()))
+                })
+                .collect::<Vec<_>>();
+            let mut previous = None;
+            let mut linear_slot = 0;
+            let mut sources = Vec::new();
+            for (index, &(effect, pass, ref plan)) in stack.iter().enumerate() {
+                let plan = plan.as_deref();
+                filter_params(&mut item, effect, width, height);
+                if index + 1 == stack.len() {
+                    break;
+                }
+                let mut stage = item;
+                let logical = [width, height];
+                let [mut pad_x, mut pad_y] = footprint(&item);
+                let mut branch = None;
+                if effect["_fx"] == crate::effects::PLUGIN
+                    && let Ok(fx) = self.filters.registry.resolve(&effect["_effectParams"])
+                {
+                    if pass == 0 || fx.api != 3 {
+                        sources.clear();
+                    }
+                    sources.push(previous.clone().expect("plugin requires previous pass"));
+                    branch = plan.and_then(|g| g.slots.get(pass).copied());
+                    let pad = fx.geometry(effect, width, height, pass).padding;
+                    pad_x = pad[0] / width;
+                    pad_y = pad[1] / height;
+                }
+                // Symmetric whole-pixel margins keep the original texel centers aligned.
+                if matches!(item[5][0] as i32, 5 | 6 | 10) {
+                    pad_x = (pad_x * width).ceil() / width;
+                    pad_y = (pad_y * height).ceil() / height;
+                }
+                let expand_x = 1. + 2. * pad_x;
+                let expand_y = 1. + 2. * pad_y;
+                stage[0] = [1. / expand_x, 0., 0.5, 0.];
+                stage[1] = [0., 1. / expand_y, 0.5, 0.];
+                stage[2][3] = 1.;
+                // Folded meshes and flying shards can overlap. Composite them
+                // with source-over, just as when drawing directly to the scene.
+                let mesh = matches!(stage[5][0] as i32, 5 | 6 | 10);
+                stage[3][2] = if mesh { 0. } else { 1. };
+                stage[3][3] = 0.;
+                stage[4] = [0.; 4];
+                stage[6] = [0.; 4];
+                width *= expand_x;
+                height *= expand_y;
+                for row in &mut item[..2] {
+                    row[0] *= expand_x;
+                    row[1] *= expand_y;
+                }
+                item[2] = [1., 1., 1., tint[3]];
+                item[3][0] = 0.;
+                item[3][1] = 1.;
+                let limit = self.device.limits().max_texture_dimension_2d.min(4096) as f32;
+                let scale = (limit / width.max(height)).min(1.);
+                // Two alternating intermediate targets, plus the input retained by each final draw.
+                let slot = if index + 2 == stack.len() {
+                    retained += 1;
+                    retained - 1
+                } else if let Some(slot) = branch {
+                    2 + slot
+                } else {
+                    linear_slot ^= 1;
+                    linear_slot
+                };
+                let dim = |v: f32| (v * scale).round().clamp(1., limit) as u32;
+                let [w, h] = if let Some(graph) = plan {
+                    let cfg = &graph.settings[pass];
+                    cfg.size
+                        .unwrap_or_else(|| [dim(width * cfg.scale), dim(height * cfg.scale)])
+                        .map(|x| x.min(limit as u32))
+                } else {
+                    [dim(width), dim(height)]
+                };
+                let feedback = plan.is_some_and(|g| g.feedback);
+                let key = if feedback {
+                    format!(
+                        "{}:{}:{}",
+                        o["id"], effect["_slot"], effect["_effectParams"]["digest"]
+                    )
+                } else {
+                    String::new()
+                };
+                // Keep an inspected intermediate alive even when the scratch slot is
+                // recycled later in this graph. Never change its pass index or history.
+                let inspect = self.inspect
+                    && !capture
+                    && plan.is_some()
+                    && effect["_effectParams"]["_inspectPass"].as_u64() == Some(pass as u64);
+                let output = if feedback && branch.is_none() {
+                    let out = texture(&self.device, w, h);
+                    next_history.insert(key.clone(), out.clone());
+                    out
+                } else if inspect {
+                    texture(&self.device, w, h)
+                } else {
+                    self.surface(slot, w, h)
+                };
+                if inspect {
+                    self.inspected = Some(output.clone());
+                }
+                let plugin = if effect["_fx"] == crate::effects::PLUGIN {
+                    match self.filters.prepare(
+                        (&self.device, &self.queue),
+                        effect,
+                        plugins::Stage {
+                            sources: &sources,
+                            plan,
+                            key: &key,
+                            size: [w, h],
+                        },
+                        logical,
+                        pass,
+                    ) {
+                        Ok(pass) => Some(pass),
+                        Err(err) => {
+                            self.warning = err.to_string();
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let draws = if plugin.is_some() {
+                    vec![]
+                } else {
+                    textures.push(input);
+                    items.push(stage);
+                    vec![items.len() - 1]
+                };
+                passes.push(LayerPass {
+                    plugin,
+                    target: output.create_view(&Default::default()),
+                    draws,
+                    filter: !mesh,
+                });
+                previous = Some(output.clone());
+                input = self.texture_group(&output);
+            }
+            batches.entry(owner).or_default().push(items.len());
+            items.push(item);
+            textures.push(input);
+            if kind != "composite"
+                && !o["_ghost"].is_string()
+                && o["id"] != "_subtitle"
+                && kind != "screen_effect"
+            {
+                self.hits.push(Hit {
+                    id: st(o, "id").into(),
+                    transform: m,
+                    parent,
+                })
+            }
+        }
+        self.scratch
+            .truncate(if passes.is_empty() { 0 } else { retained });
+        masks[0][0][0] = masks.len() as f32;
+        masks.extend(clip_pixels);
+        let mask_data = self
+            .device
+            .create_buffer_init(&g::util::BufferInitDescriptor {
+                label: Some("clip masks"),
+                contents: bytemuck::cast_slice(&masks),
+                usage: g::BufferUsages::STORAGE,
+            });
+        let bindings = self.device.create_bind_group(&g::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(1),
+            entries: &[
+                g::BindGroupEntry {
+                    binding: 0,
+                    resource: lighting.as_entire_binding(),
+                },
+                g::BindGroupEntry {
+                    binding: 1,
+                    resource: mask_data.as_entire_binding(),
+                },
+            ],
+        });
+
+        let data = self
+            .device
+            .create_buffer_init(&g::util::BufferInitDescriptor {
+                label: None,
+                contents: if items.is_empty() {
+                    &[0; size_of::<Item>()]
+                } else {
+                    bytemuck::cast_slice(&items)
+                },
+                usage: g::BufferUsages::VERTEX,
+            });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        passes.push(LayerPass {
+            plugin: None,
+            target: self.target.create_view(&Default::default()),
+            draws: batches.remove("").unwrap_or_default(),
+            filter: false,
+        });
+        for (j, batch) in passes.iter().enumerate() {
+            let clear = if !capture && j + 1 == passes.len() {
+                g::Color {
+                    r: 0.115,
+                    g: 0.13,
+                    b: 0.17,
+                    a: 1.,
+                }
+            } else {
+                g::Color::TRANSPARENT
+            };
+            let mut pass = enc.begin_render_pass(&g::RenderPassDescriptor {
+                color_attachments: &[Some(g::RenderPassColorAttachment {
+                    view: &batch.target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: g::Operations {
+                        load: g::LoadOp::Clear(clear),
+                        store: g::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            if let Some(pixel) = &batch.plugin {
+                pass.set_pipeline(&pixel.pipeline);
+                pass.set_bind_group(0, &pixel.group, &[]);
+                pass.draw(0..pixel.vertices, 0..1);
+                continue;
+            }
+            pass.set_bind_group(1, &bindings, &[]);
+            pass.set_vertex_buffer(0, data.slice(..));
+            for &i in &batch.draws {
+                pass.set_pipeline(if batch.filter {
+                    &self.filter
+                } else if items[i][6][3] > 0. {
+                    &self.multiply
+                } else {
+                    &self.pipeline
+                });
+                pass.set_bind_group(0, &textures[i], &[]);
+                pass.draw(0..vertices(&items[i]), i as u32..i as u32 + 1);
+            }
+        }
+        self.queue.submit([enc.finish()]);
+        if !capture {
+            self.filters.history = next_history;
+        }
+    }
+}

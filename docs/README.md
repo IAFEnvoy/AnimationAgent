@@ -1,0 +1,15 @@
+# AnimationAgent 文档索引
+
+| 要做的事 | 从这里开始 |
+| --- | --- |
+| 运行、工程格式、协作、Agent 与 MCP | [项目 README](../README.md) |
+| 接手任务、核对遗漏 | [待办与验收索引](TODO.md) |
+| 对照上游逐项补齐功能 | [功能还原清单](feature-audit.md)，按编号查上游实现和本地入口 |
+| 导入外部素材 | [素材导入指南](imports.md) · [Animate 样本取证及设计](animate-import.md) |
+| 编辑节点、编写和分发插件 | [特效插件](effects/README.md) |
+| 比较原始渲染结果 | [参考帧与校准方法](../crates/app/data/calibration/README.md) |
+| Windows 构建、模块职责和性能 | [六个 DLL](modules.md) |
+| 音频解码、DLL 部署和 C ABI | [音频模块](audio-abi.md) |
+| 选择编码器和发布方式 | [FFmpeg 设计](ffmpeg-design.md) · [Windows 打包](../packaging/windows/README.md) |
+
+上游差异在还原清单中维护唯一状态。新设计、限制、后续验证在 TODO 中给出入口和验收条件。修改功能时同时更新操作说明、对应编号和测试证据。不要提交用户的付费素材、下载包或本地密钥。

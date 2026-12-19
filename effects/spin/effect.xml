@@ -1,0 +1,4 @@
+<effect api="2" id="org.animationagent.example.spin" version="1.0.0" name="匀速旋转" kind="transform">
+  <param key="speed" label="每秒圈数" type="float" slot="0" min="-4" max="4" default="0.5"/>
+  <output field="rotation" expr="phase"/>
+</effect>

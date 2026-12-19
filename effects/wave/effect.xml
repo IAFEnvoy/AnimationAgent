@@ -1,0 +1,9 @@
+<effect api="2" id="org.animationagent.wave" name="波浪" version="1.0.0" kind="mesh" padding="amplitude" segments="segments">
+  <param key="amplitude" label="幅度" type="float" slot="0" min="0" max="500" default="10" />
+  <param key="speed" label="速度" type="float" slot="1" min="0" max="10" default="1" />
+  <param key="frequency" label="频率" type="float" slot="2" min="0" max="50" default="2" />
+  <param key="direction" label="方向" type="float" slot="3" min="0" max="2" default="0" options="horizontal,vertical,both" />
+  <param key="segments" label="网格段数" type="float" slot="4" min="1" max="100" default="10" />
+  <param key="damping" label="衰减" type="float" slot="5" min="0.01" max="10" default="1" />
+  <param key="phaseScale" label="相位" type="float" slot="6" min="0" max="5" default="0.5" />
+</effect>

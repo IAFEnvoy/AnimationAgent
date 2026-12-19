@@ -1,0 +1,11 @@
+/target/
+.env
+.env.local
+*.anime.lock
+*.anime.*.tmp
+
+*.aaproj.lock
+
+assets
+vendor
+research

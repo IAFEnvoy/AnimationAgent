@@ -1,0 +1,7 @@
+<effect api="2" id="org.animationagent.jelly" name="果冻" version="1.0.0" kind="transform" padding="0" duration="1000">
+  <param key="intensity" label="强度" type="float" slot="0" min="0" max="5" default="0.3" />
+  <param key="stiffness" label="刚度" type="float" slot="1" min="0" max="100" default="8" />
+  <param key="damping" label="阻尼" type="float" slot="2" min="0" max="10" default="0.3" />
+  <output field="scaleX" expr="intensity seconds stiffness * neg damping * exp * seconds stiffness * 6.283185307 * cos * 1 +" />
+  <output field="scaleY" expr="intensity seconds stiffness * neg damping * exp * seconds stiffness * 6.283185307 * cos * seconds stiffness * 0.7 * cos * 1 +" />
+</effect>

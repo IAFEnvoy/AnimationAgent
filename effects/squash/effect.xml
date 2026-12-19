@@ -1,0 +1,6 @@
+<effect api="2" id="org.animationagent.squash" name="挤压" version="1.0.0" kind="transform" padding="0" duration="1000">
+  <param key="intensity" label="强度" type="float" slot="0" min="0" max="5" default="0.2" />
+  <param key="speed" label="速度" type="float" slot="1" min="0" max="10" default="2" />
+  <output field="scaleX" expr="intensity phase sin abs * 1 +" />
+  <output field="scaleY" expr="1 intensity phase sin abs * -" />
+</effect>

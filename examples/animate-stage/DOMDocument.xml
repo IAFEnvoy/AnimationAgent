@@ -1,0 +1,47 @@
+<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="320" height="180" frameRate="20" backgroundColor="#1e263c">
+  <symbols>
+    <Include href="Badge.xml"/>
+    <Include href="Tile.xml"/>
+  </symbols>
+  <timelines>
+    <DOMTimeline name="双层元件 · 传统补间">
+      <layers>
+        <DOMLayer name="前景"><frames>
+          <DOMFrame index="0" duration="20" tweenType="motion" acceleration="50">
+            <elements><DOMSymbolInstance name="运动徽标" libraryItemName="Badge" symbolType="graphic">
+              <matrix><Matrix tx="40" ty="50"/></matrix>
+            </DOMSymbolInstance></elements>
+          </DOMFrame>
+          <DOMFrame index="20" duration="20">
+            <elements><DOMSymbolInstance name="运动徽标" libraryItemName="Badge" symbolType="graphic">
+              <matrix><Matrix a="0" b="1" c="-1" d="0.25" tx="240" ty="80"/></matrix>
+              <color><Color alphaMultiplier="0.5"/></color>
+            </DOMSymbolInstance></elements>
+          </DOMFrame>
+        </frames></DOMLayer>
+        <DOMLayer name="静止参照"><frames>
+          <DOMFrame index="0" duration="40"><elements>
+            <DOMSymbolInstance libraryItemName="Badge" name="镜像徽标" symbolType="graphic" firstFrame="5" loop="single frame">
+              <matrix><Matrix a="-1" c="0.2" tx="265" ty="120"/></matrix>
+            </DOMSymbolInstance>
+          </elements></DOMFrame>
+        </frames></DOMLayer>
+      </layers>
+    </DOMTimeline>
+    <DOMTimeline name="运动曲线"><layers><DOMLayer name="位移与缩放"><frames>
+      <DOMFrame index="0" duration="40" tweenType="motion object">
+        <motionObjectXML><AnimationCore TimeScale="1000" duration="2000"><PropertyContainer id="Basic_Motion">
+          <Property id="Motion_X">
+            <Keyframe timevalue="0" anchor="0 0" next="400 0"/>
+            <Keyframe timevalue="2000" anchor="0 200" previous="-400 200"/>
+          </Property>
+          <Property id="Scale_Y">
+            <Keyframe timevalue="0" anchor="0 100"/>
+            <Keyframe timevalue="2000" anchor="0 200"/>
+          </Property>
+        </PropertyContainer></AnimationCore></motionObjectXML>
+        <elements><DOMSymbolInstance name="移动方块" libraryItemName="Tile"><matrix><Matrix tx="40" ty="55"/></matrix></DOMSymbolInstance></elements>
+      </DOMFrame>
+    </frames></DOMLayer></layers></DOMTimeline>
+  </timelines>
+</DOMDocument>

@@ -1,0 +1,132 @@
+mod object;
+pub(crate) mod vector;
+pub use object::object_panel;
+mod script;
+use crate::{
+    document::{Document, push},
+    editor::uid,
+    media,
+    timeline::*,
+};
+use anyhow::Result;
+use egui::{ComboBox, DragValue, TextEdit, Ui};
+pub use script::script_panel;
+use serde_json::{Value as V, json};
+pub(crate) fn text(ui: &mut Ui, o: &mut V, k: &str, label: &str, multi: bool) -> bool {
+    ui.label(label);
+    let mut v = st(o, k).to_string();
+    let w = if multi {
+        TextEdit::multiline(&mut v).desired_rows(3)
+    } else {
+        TextEdit::singleline(&mut v)
+    };
+    let changed = ui.add(w.desired_width(f32::INFINITY)).changed();
+    if changed {
+        o[k] = json!(v)
+    }
+    changed
+}
+#[allow(clippy::too_many_arguments)]
+pub fn num(ui: &mut Ui, o: &mut V, k: &str, label: &str, d: f32, min: f32, max: f32, speed: f32) {
+    let mut v = n(o, k, d);
+    let response = ui.add(
+        DragValue::new(&mut v)
+            .prefix(format!("{label}  "))
+            .range(min..=max)
+            .speed(speed),
+    );
+    if response.changed() {
+        o[k] = json!(v)
+    }
+}
+pub(crate) fn check(ui: &mut Ui, o: &mut V, k: &str, label: &str, d: bool) {
+    let mut b = o[k].as_bool().unwrap_or(d);
+    if ui.checkbox(&mut b, label).changed() {
+        o[k] = json!(b)
+    }
+}
+pub(crate) fn color(ui: &mut Ui, o: &mut V, k: &str, label: &str) {
+    let rgb = crate::render::rgb(st(o, k));
+    let mut c = [rgb[0], rgb[1], rgb[2]].map(|x| (x * 255.) as u8);
+    ui.horizontal(|ui| {
+        ui.label(label);
+        if ui.color_edit_button_srgb(&mut c).changed() {
+            o[k] = json!(format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]))
+        }
+    });
+}
+pub(crate) fn choice(ui: &mut Ui, o: &mut V, k: &str, label: &str, list: &[(&str, &str)]) {
+    let name = list
+        .iter()
+        .find(|(id, _)| *id == st(o, k))
+        .map(|e| e.1)
+        .unwrap_or(st(o, k))
+        .to_string();
+    ComboBox::from_id_salt((k, label))
+        .selected_text(format!("{label}  {name}"))
+        .show_ui(ui, |ui| {
+            for (id, name) in list {
+                if ui.selectable_label(o[k] == *id, *name).clicked() {
+                    o[k] = json!(id)
+                }
+            }
+        });
+}
+pub(crate) fn geometry(ui: &mut Ui, o: &mut V) {
+    ui.horizontal_wrapped(|ui| {
+        num(ui, o, "x", "X", 0., -99999., 99999., 1.);
+        num(ui, o, "y", "Y", 0., -99999., 99999., 1.);
+        num(ui, o, "scaleX", "缩放 X", 1., -100., 100., 0.01);
+        num(ui, o, "scaleY", "Y", 1., -100., 100., 0.01);
+        let mut degrees = n(o, "rotation", 0.).to_degrees();
+        if ui
+            .add(
+                DragValue::new(&mut degrees)
+                    .speed(0.5)
+                    .prefix("旋转 ")
+                    .suffix("°"),
+            )
+            .changed()
+        {
+            o["rotation"] = json!(degrees.to_radians())
+        }
+        num(ui, o, "alpha", "透明度", 1., 0., 1., 0.01);
+    });
+}
+fn camera(ui: &mut Ui, c: &mut V) {
+    ui.horizontal_wrapped(|ui| {
+        num(ui, c, "x", "X", 3360., -99999., 99999., 1.);
+        num(ui, c, "y", "Y", 1400., -99999., 99999., 1.);
+        num(ui, c, "zoom", "变焦", 1., 0.01, 30., 0.01);
+    });
+}
+pub(crate) fn easing(ui: &mut Ui, item: &mut V) {
+    choice(
+        ui,
+        item,
+        "easing",
+        "缓动",
+        &[
+            ("linear", "线性"),
+            ("step", "阶跃"),
+            ("easeIn", "加速"),
+            ("easeOut", "减速"),
+            ("easeInOut", "平滑"),
+            ("easeInQuad", "二次加速"),
+            ("easeOutQuad", "二次减速"),
+            ("easeInOutQuad", "二次缓入缓出"),
+            ("easeInCubic", "三次加速"),
+            ("easeOutCubic", "三次减速"),
+            ("easeInOutCubic", "三次缓入缓出"),
+            ("easeInSine", "正弦加速"),
+            ("easeOutSine", "正弦减速"),
+            ("easeInOutSine", "正弦缓入缓出"),
+            ("easeInElastic", "弹性进入"),
+            ("easeOutElastic", "弹性退出"),
+            ("easeInOutElastic", "弹性进出"),
+            ("easeInBounce", "弹跳进入"),
+            ("easeOutBounce", "弹跳退出"),
+            ("easeInOutBounce", "弹跳进出"),
+        ],
+    );
+}

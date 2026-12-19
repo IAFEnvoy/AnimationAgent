@@ -1,0 +1,6 @@
+<effect api="2" id="org.animationagent.breathe" name="呼吸" version="1.0.0" kind="transform" padding="0">
+  <param key="intensity" label="强度" type="float" slot="0" min="0" max="5" default="0.05" />
+  <param key="speed" label="速度" type="float" slot="1" min="0" max="10" default="1" />
+  <output field="scaleX" expr="intensity 1 phase cos - * 0.5 * 1 +" />
+  <output field="scaleY" expr="intensity 1 phase cos - * 0.5 * 1 +" />
+</effect>

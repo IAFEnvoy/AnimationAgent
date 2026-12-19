@@ -1,0 +1,7 @@
+<effect api="2" id="org.animationagent.glow" name="发光" version="1.0.0" kind="pixel" padding="size">
+  <param key="size" label="半径" type="float" slot="0" min="0" max="64" default="4" />
+  <param key="intensity" label="强度" type="float" slot="1" min="0" max="5" default="2" />
+  <param key="red" label="红" type="float" slot="2" min="0" max="1" default="1" />
+  <param key="green" label="绿" type="float" slot="3" min="0" max="1" default="1" />
+  <param key="blue" label="蓝" type="float" slot="4" min="0" max="1" default="1" />
+</effect>

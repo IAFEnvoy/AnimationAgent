@@ -1,0 +1,9 @@
+<DOMSymbolItem xmlns="http://ns.adobe.com/xfl/2008/" name="Window" symbolType="graphic">
+ <timeline><DOMTimeline name="光圈"><layers>
+  <DOMLayer name="开口"><frames>
+   <DOMFrame index="0" duration="20" tweenType="motion"><elements><DOMOvalObject name="圆孔" objectWidth="50" objectHeight="50"/></elements></DOMFrame>
+   <DOMFrame index="20" duration="19" tweenType="motion"><elements><DOMOvalObject name="圆孔" objectWidth="50" objectHeight="50"><matrix><Matrix tx="80"/></matrix></DOMOvalObject></elements></DOMFrame>
+   <DOMFrame index="39"><elements><DOMOvalObject name="圆孔" objectWidth="50" objectHeight="50"/></elements></DOMFrame>
+  </frames></DOMLayer>
+ </layers></DOMTimeline></timeline>
+</DOMSymbolItem>

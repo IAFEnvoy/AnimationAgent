@@ -1,0 +1,42 @@
+<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="320" height="180" frameRate="20" backgroundColor="#10182a">
+<timelines><DOMTimeline name="矢量与引导层"><layers>
+ <DOMLayer name="引导线" layerType="guide"><frames><DOMFrame index="0" duration="40"><elements>
+  <DOMShape><edges><Edge edges="!400 3120[3200 800 6000 3120"/></edges></DOMShape>
+ </elements></DOMFrame></frames></DOMLayer>
+ <DOMLayer name="沿曲线移动" layerType="guided" parentLayerIndex="0"><frames>
+  <DOMFrame index="0" duration="36" tweenType="motion" motionTweenOrientToPath="true"><elements>
+   <DOMRectangleObject name="指针" x="-9" y="-4" objectWidth="18" objectHeight="8"><matrix><Matrix tx="20" ty="156"/></matrix><fill><SolidColor color="#ffcc38"/></fill></DOMRectangleObject>
+  </elements></DOMFrame>
+  <DOMFrame index="36" duration="4"><elements>
+   <DOMRectangleObject name="指针" x="-9" y="-4" objectWidth="18" objectHeight="8"><matrix><Matrix tx="300" ty="156"/></matrix><fill><SolidColor color="#ffcc38"/></fill></DOMRectangleObject>
+  </elements></DOMFrame>
+ </frames></DOMLayer>
+ <DOMLayer name="多色与镂空"><frames><DOMFrame index="0" duration="40"><elements>
+  <DOMShape name="彩窗">
+   <fills>
+    <FillStyle index="1"><LinearGradient><matrix><Matrix a="0.08544922" d="0.08544922" tx="80" ty="46"/></matrix><GradientEntry color="#ff3048" ratio="0"/><GradientEntry color="#493bff" ratio="1"/></LinearGradient></FillStyle>
+    <FillStyle index="2"><RadialGradient><matrix><Matrix a="0.08544922" d="0.04394531" tx="230" ty="46"/></matrix><GradientEntry color="#fff5b0" ratio="0"/><GradientEntry color="#ed4375" ratio="1"/></RadialGradient></FillStyle>
+   </fills>
+   <strokes><StrokeStyle index="1"><SolidStroke weight="3" joints="round"><fill><SolidColor color="#ffffff"/></fill></SolidStroke></StrokeStyle></strokes>
+   <edges>
+    <Edge fillStyle1="1" strokeStyle="1" edges="!200 200|3000 200|3000 1640"/>
+    <Edge fillStyle0="1" edges="!200 200|200 1640|3000 1640"/>
+    <Edge fillStyle1="1" edges="!1200 920[1600 160 2000 920[1600 1680 1200 920"/>
+    <Edge fillStyle1="2" strokeStyle="1" edges="!3200 920[3200 200 4600 200[6000 200 6000 920[6000 1640 4600 1640[3200 1640 3200 920"/>
+   </edges>
+  </DOMShape>
+ </elements></DOMFrame></frames></DOMLayer>
+ <DOMLayer name="动态遮罩" layerType="mask"><frames>
+   <DOMFrame index="0" duration="36" tweenType="shape"><elements>
+    <DOMShape name="移动轮廓"><fills><FillStyle index="1"><SolidColor/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!200 2200|1600 2200|900 3400|200 2200"/></edges></DOMShape>
+    <DOMOvalObject x="14" y="140" objectWidth="12" objectHeight="12"/>
+   </elements></DOMFrame>
+   <DOMFrame index="36" duration="2"><elements>
+    <DOMShape name="移动轮廓"><fills><FillStyle index="1"><SolidColor/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!4600 2200|6200 2200|6200 3000[5400 3800 4600 3000|4600 2200"/></edges></DOMShape>
+   </elements></DOMFrame>
+   <DOMFrame index="38" duration="2"><elements/></DOMFrame>
+ </frames></DOMLayer>
+ <DOMLayer name="被遮罩层" layerType="masked" parentLayerIndex="3"><frames><DOMFrame index="0" duration="40"><elements>
+  <DOMRectangleObject objectWidth="320" objectHeight="180"><fill><SolidColor color="#30edb0"/></fill></DOMRectangleObject>
+ </elements></DOMFrame></frames></DOMLayer>
+</layers></DOMTimeline></timelines></DOMDocument>

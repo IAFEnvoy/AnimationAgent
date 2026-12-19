@@ -1,0 +1,70 @@
+<DOMDocument xmlns="http://ns.adobe.com/xfl/2008/" width="320" height="180" frameRate="20" backgroundColor="#10182a">
+ <media><DOMBitmapItem name="Tile.png" href="Tile.png"/></media>
+ <symbols><Include href="Window.xml"/></symbols>
+ <timelines><DOMTimeline name="笔刷与形状对应"><layers>
+  <DOMLayer name="分叉" layerType="guide"><frames><DOMFrame index="0" duration="40"><elements>
+   <DOMShape><edges><Edge edges="!400 1540|1800 1540[3600 2400 4800 1780"/></edges></DOMShape>
+   <DOMShape><edges><Edge edges="!6000 1540[3900 700 1800 1540"/></edges></DOMShape>
+  </elements></DOMFrame></frames></DOMLayer>
+  <DOMLayer name="运动标记" layerType="guided" parentLayerIndex="0"><frames>
+   <DOMFrame index="0" duration="36" tweenType="motion"><elements><DOMOvalObject name="导航" x="-6" y="-6" objectWidth="12" objectHeight="12"><fill><SolidColor color="#f6ca52"/></fill><matrix><Matrix tx="20" ty="77"/></matrix></DOMOvalObject></elements></DOMFrame>
+   <DOMFrame index="36" duration="4"><elements><DOMOvalObject name="导航" x="-6" y="-6" objectWidth="12" objectHeight="12"><fill><SolidColor color="#f6ca52"/></fill><matrix><Matrix tx="300" ty="77"/></matrix></DOMOvalObject></elements></DOMFrame>
+  </frames></DOMLayer>
+  <DOMLayer name="画笔"><frames><DOMFrame index="0" duration="40"><elements>
+   <DOMShape name="笔刷"><strokes>
+    <StrokeStyle index="1"><DashedStroke weight="3" caps="none" dash1="8" dash2="5"><fill><SolidColor color="#59e4be"/></fill></DashedStroke></StrokeStyle>
+    <StrokeStyle index="2"><DottedStroke weight="4" dotSpace="8"><fill><SolidColor color="#ffcc5c"/></fill></DottedStroke></StrokeStyle>
+    <StrokeStyle index="3"><RaggedStroke weight="3" waveHeight="wild"><fill><SolidColor color="#ff7989"/></fill></RaggedStroke></StrokeStyle>
+    <StrokeStyle index="4"><HatchedStroke weight="10" space="close" jiggle="bounce"><fill><SolidColor color="#b4adff"/></fill></HatchedStroke></StrokeStyle>
+    <StrokeStyle index="5"><StippleStroke weight="9" density="dense" variation="random sizes"><fill><SolidColor color="#56c0ff"/></fill></StippleStroke></StrokeStyle>
+   </strokes><edges>
+    <Edge strokeStyle="1" edges="!320 340|2950 340"/><Edge strokeStyle="2" edges="!3440 340|6080 340"/>
+    <Edge strokeStyle="3" edges="!320 800|1900 800"/><Edge strokeStyle="4" edges="!2300 800|4000 800"/><Edge strokeStyle="5" edges="!4400 800|6080 800"/>
+   </edges></DOMShape>
+  </elements></DOMFrame></frames></DOMLayer>
+  <DOMLayer name="形状"><frames>
+   <DOMFrame index="0" duration="20" tweenType="shape">
+    <MorphShape mappingType="angular vertex"><morphSegments>
+     <MorphSegment startPointA="#1.4 #8.98" startPointB="#1.4 #8.98" fillIndex2="0">
+      <MorphCurves anchorPointA="1600 2200" anchorPointB="1280 2200" isLine="true"/>
+      <MorphCurves anchorPointA="1600 3200" anchorPointB="1280 3200" isLine="true"/>
+      <MorphCurves anchorPointA="320 3200" anchorPointB="320 3200" isLine="true"/>
+      <MorphCurves anchorPointA="320 2200" anchorPointB="320 2200" isLine="true"/>
+     </MorphSegment>
+     <MorphSegment startPointA="1600 2200" startPointB="1920 2200" fillIndex2="0">
+      <MorphCurves anchorPointA="2880 2200" anchorPointB="2880 2200" isLine="true"/>
+      <MorphCurves anchorPointA="2880 3200" anchorPointB="2880 3200" isLine="true"/>
+      <MorphCurves anchorPointA="1600 3200" anchorPointB="1920 3200" isLine="true"/>
+      <MorphCurves anchorPointA="1600 2200" anchorPointB="1920 2200" isLine="true"/>
+     </MorphSegment>
+    </morphSegments><morphHintsList><MorphHint startPoint="#1.4 #8.98" endPoint="#1.4 #8.98" key="0"/></morphHintsList></MorphShape>
+    <elements><DOMShape name="开合"><fills><FillStyle index="1"><SolidColor color="#fa8361"/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!320 2200|2880 2200|2880 3200|320 3200|320 2200"/></edges></DOMShape></elements>
+   </DOMFrame>
+   <DOMFrame index="20" duration="19" tweenType="shape">
+    <MorphShape mappingType="angular vertex"><morphSegments>
+     <MorphSegment startPointB="#1.4 #8.98" startPointA="#1.4 #8.98" fillIndex2="0">
+      <MorphCurves anchorPointB="1600 2200" anchorPointA="1280 2200" isLine="true"/>
+      <MorphCurves anchorPointB="1600 3200" anchorPointA="1280 3200" isLine="true"/>
+      <MorphCurves anchorPointB="320 3200" anchorPointA="320 3200" isLine="true"/>
+      <MorphCurves anchorPointB="320 2200" anchorPointA="320 2200" isLine="true"/>
+     </MorphSegment>
+     <MorphSegment startPointB="1600 2200" startPointA="1920 2200" fillIndex2="0">
+      <MorphCurves anchorPointB="2880 2200" anchorPointA="2880 2200" isLine="true"/>
+      <MorphCurves anchorPointB="2880 3200" anchorPointA="2880 3200" isLine="true"/>
+      <MorphCurves anchorPointB="1600 3200" anchorPointA="1920 3200" isLine="true"/>
+      <MorphCurves anchorPointB="1600 2200" anchorPointA="1920 2200" isLine="true"/>
+     </MorphSegment>
+    </morphSegments><morphHintsList><MorphHint startPoint="#1.4 #8.98" endPoint="#1.4 #8.98" key="0"/></morphHintsList></MorphShape>
+    <elements><DOMShape name="开合"><fills><FillStyle index="1"><SolidColor color="#d87cfb"/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!320 2200|1280 2200|1280 3200|320 3200|320 2200!1920 2200|2880 2200|2880 3200|1920 3200|1920 2200"/></edges></DOMShape></elements>
+   </DOMFrame>
+   <DOMFrame index="39"><elements><DOMShape name="开合"><fills><FillStyle index="1"><SolidColor color="#fa8361"/></FillStyle></fills><edges><Edge fillStyle1="1" edges="!320 2200|2880 2200|2880 3200|320 3200|320 2200"/></edges></DOMShape></elements></DOMFrame>
+  </frames></DOMLayer>
+  <DOMLayer name="遮罩" layerType="mask"><frames><DOMFrame index="0" duration="40"><elements>
+   <DOMSymbolInstance libraryItemName="Window" symbolType="graphic" loop="loop"><matrix><Matrix tx="174" ty="110"/></matrix></DOMSymbolInstance>
+  </elements></DOMFrame></frames></DOMLayer>
+  <DOMLayer name="纹理" layerType="masked" parentLayerIndex="4"><frames><DOMFrame index="0" duration="40"><elements>
+   <DOMShape name="平铺"><fills><FillStyle index="1"><BitmapFill bitmapPath="Tile.png"><matrix><Matrix a="20" d="20" tx="174" ty="110"/></matrix></BitmapFill></FillStyle></fills>
+    <edges><Edge fillStyle1="1" edges="!3480 2200|6080 2200|6080 3200|3480 3200|3480 2200"/></edges></DOMShape>
+  </elements></DOMFrame></frames></DOMLayer>
+ </layers></DOMTimeline></timelines>
+</DOMDocument>

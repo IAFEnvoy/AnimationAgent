@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "animation-editor": {
+      "command": "E:\\Rust\\AnimationAgent\\target\\release\\animation-agent.exe",
+      "args": [
+        "mcp-editor",
+        "E:\\Rust\\AnimationAgent\\project.aaproj"
+      ]
+    },
+    "animation-agent": {
+      "command": "E:\\Rust\\AnimationAgent\\target\\release\\animation-agent.exe",
+      "args": [
+        "mcp-agent",
+        "E:\\Rust\\AnimationAgent\\project.aaproj"
+      ]
+    }
+  }
+}

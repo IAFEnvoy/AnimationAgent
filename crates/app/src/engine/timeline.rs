@@ -1,0 +1,859 @@
+//! Pure, seekable evaluation. Time values in the file and here are milliseconds.
+use serde_json::{Value as V, json};
+use std::collections::HashMap;
+pub fn n(v: &V, k: &str, d: f32) -> f32 {
+    v[k].as_f64()
+        .map(|v| v as f32)
+        .filter(|v| v.is_finite())
+        .unwrap_or(d)
+}
+pub fn st<'a>(v: &'a V, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or_default()
+}
+pub fn arr<'a>(v: &'a V, k: &str) -> &'a [V] {
+    v[k].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+pub fn duration(b: &V) -> f32 {
+    if b["type"] == "action" {
+        n(b, "duration", 1000.)
+    } else {
+        n(
+            &b["ttsConfig"],
+            "duration",
+            st(b, "text").encode_utf16().count() as f32 * 250.,
+        )
+    }
+    .max(1.)
+}
+pub fn length(s: &V) -> f32 {
+    arr(s, "script").iter().map(duration).sum::<f32>().max(1.)
+}
+pub fn slots(b: &V) -> Vec<(f32, String)> {
+    let d = duration(b);
+    if b["type"] == "action" {
+        return vec![(0., String::new()), (d, String::new())];
+    }
+    let text = st(b, "text");
+    let pad = 100f32.min(d / 3.);
+    let mut v = vec![(0., String::new())];
+    let mut parts = Vec::new();
+    let mut last = 0;
+    let mut split = false;
+    for (i, c) in text.char_indices() {
+        let separator = "，,。.！!？?…;；:：\n#".contains(c);
+        if !separator && split {
+            parts.push(text[last..i].trim());
+            last = i;
+        }
+        split = separator;
+    }
+    parts.push(text[last..].trim());
+    let count = parts
+        .iter()
+        .map(|p| p.encode_utf16().count())
+        .sum::<usize>()
+        .max(1);
+    let mut elapsed = 0;
+    for part in parts.into_iter().filter(|s| !s.is_empty()) {
+        v.push((
+            pad + (d - 2. * pad) * elapsed as f32 / count as f32,
+            part.replace('#', ""),
+        ));
+        elapsed += part.encode_utf16().count();
+    }
+    v.extend([(d - pad, String::new()), (d, String::new())]);
+    v
+}
+pub fn action_times(b: &V, a: &V) -> (f32, f32) {
+    let v = slots(b);
+    let start = (n(a, "slotIndex", 0.) as usize).min(v.len() - 2);
+    let end = start
+        .saturating_add(n(a, "slotSpan", 1.).max(1.) as usize)
+        .min(v.len() - 1);
+    (v[start].0, v[end].0)
+}
+fn ease(k: &str, t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    let f = |x: f32| {
+        if k.ends_with("Sine") {
+            1. - (x * std::f32::consts::FRAC_PI_2).cos()
+        } else if k.ends_with("Cubic") {
+            x * x * x
+        } else if k.ends_with("Elastic") && x > 0. && x < 1. {
+            -2f32.powf(10. * x - 10.) * ((10. * x - 10.75) * 2.0943952).sin()
+        } else if k.ends_with("Bounce") {
+            let y = 1. - x;
+            let (r, d) = if y < 1. / 2.75 {
+                (y, 0.)
+            } else if y < 2. / 2.75 {
+                (y - 1.5 / 2.75, 0.75)
+            } else if y < 2.5 / 2.75 {
+                (y - 2.25 / 2.75, 0.9375)
+            } else {
+                (y - 2.625 / 2.75, 0.984375)
+            };
+            1. - 7.5625 * r * r - d
+        } else {
+            x * x
+        }
+    };
+    if k == "easeInOutSine" {
+        (1. - (t * std::f32::consts::PI).cos()) / 2.
+    } else if k == "easeInOutElastic" {
+        if t == 0. || t == 1. {
+            return t;
+        }
+        let wave = ((20. * t - 11.125) * std::f32::consts::TAU / 4.5).sin() * 0.5;
+        if t < 0.5 {
+            -2f32.powf(20. * t - 10.) * wave
+        } else {
+            2f32.powf(10. - 20. * t) * wave + 1.
+        }
+    } else if k == "step" {
+        0.
+    } else if k.starts_with("easeInOut") {
+        if t < 0.5 {
+            f(t * 2.) / 2.
+        } else {
+            1. - f(2. - 2. * t) / 2.
+        }
+    } else if k.starts_with("easeIn") {
+        f(t)
+    } else if k.starts_with("easeOut") {
+        1. - f(1. - t)
+    } else {
+        t
+    }
+}
+fn parse_color(s: &str) -> Option<u32> {
+    if s.len() == 7 {
+        u32::from_str_radix(s.strip_prefix('#')?, 16).ok()
+    } else {
+        None
+    }
+}
+fn patch(o: &mut V, p: &V, u: f32) {
+    if let Some(map) = p.as_object() {
+        for (k, v) in map {
+            if matches!(k.as_str(), "id" | "type") {
+                continue;
+            }
+            if let (Some(x), Some(y)) = (o[k].as_f64(), v.as_f64()) {
+                o[k] = json!(x + (y - x) * u as f64)
+            } else if let (Some(start), Some(end)) = (
+                o[k].as_str().and_then(parse_color),
+                v.as_str().and_then(parse_color),
+            ) {
+                let bytes = [16, 8, 0].map(|shift| {
+                    let a = ((start >> shift) & 255u32) as f32;
+                    let b = ((end >> shift) & 255u32) as f32;
+                    (a + (b - a) * u).round() as u8
+                });
+                o[k] = json!(format!("#{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2]));
+            } else if o[k].is_object() && v.is_object() {
+                patch(&mut o[k], v, u)
+            } else {
+                o[k] = v.clone()
+            }
+        }
+    }
+}
+pub fn asset<'a>(p: &'a V, o: &V) -> &'a V {
+    let key = st(o, "refId");
+    if o["type"] == "expression" {
+        return &p["expressions"][key];
+    }
+    let kind = match st(o, "type") {
+        "background" => "backgrounds",
+        "audio" => "sounds",
+        _ => "props",
+    };
+    arr(&p["assets"], kind)
+        .iter()
+        .find(|a| a["id"] == key)
+        .unwrap_or(&p["backgrounds"][key])
+}
+// Local symbol time is a pure function of scene time, including backward seeks.
+fn symbol_time(def: &V, mut ms: f32) -> f32 {
+    for c in arr(def, "aaClock") {
+        let step = n(c, "frame", 1.).max(0.001);
+        let count = n(c, "count", 1.).max(1.);
+        let start = n(c, "first", 0.).clamp(0., count - 1.);
+        let t = (ms - n(c, "start", 0.)).max(0.) / step + start;
+        let t = if (t - t.round()).abs() < 0.00001 {
+            t.round()
+        } else {
+            t
+        };
+        ms = step
+            * match st(c, "mode") {
+                "single frame" | "singleFrame" => start,
+                "play once" | "playOnce" => t.min(count - 1.),
+                _ => t.rem_euclid(count),
+            };
+    }
+    ms
+}
+fn animate(
+    setup: bool,
+    scene_objects: &[V],
+    p: &V,
+    objects: &mut [V],
+    t: f32,
+    speech: Option<f32>,
+    registry: &crate::effects::Registry,
+) {
+    let mut tracks = vec![];
+    for (i, o) in objects.iter().enumerate() {
+        let a = asset(p, o);
+        for (animation_index, anim) in arr(o, "initialAnimations").iter().enumerate() {
+            let name = st(anim, "name");
+            let def = [&o["animations"], &a["animations"]]
+                .into_iter()
+                .find_map(|m| {
+                    m.as_object()?
+                        .values()
+                        .find(|d| d["name"] == name || d["id"] == name)
+                        .or_else(|| m.get(name))
+                });
+            let Some(def) = def else { continue };
+            if setup && !def["aaClock"].is_array() {
+                continue;
+            }
+            for (track_index, track) in arr(def, "tracks").iter().enumerate() {
+                if track["aaMuted"] == true {
+                    continue;
+                }
+                let mut elapsed = t - n(anim, "start", 0.);
+                if anim["timingMode"].as_str().unwrap_or(st(def, "timingMode")) == "tts_speech" {
+                    let Some(active) = speech else { continue };
+                    elapsed = elapsed.min(active);
+                }
+                if elapsed < 0. {
+                    continue;
+                }
+                elapsed = symbol_time(def, elapsed);
+                let target = match st(track, "targetObjectId") {
+                    "" | "_self" => i,
+                    id => {
+                        let Some(j) = objects.iter().position(|q| q["id"] == id) else {
+                            continue;
+                        };
+                        j
+                    }
+                };
+                let sequence = track["trackType"] == "frame_sequence";
+                let mut d = n(
+                    track,
+                    "duration",
+                    n(
+                        &track["effectParams"],
+                        "duration",
+                        n(def, "duration", 1000.),
+                    ),
+                )
+                .max(1.);
+                if track["trackType"] == "effect" {
+                    let e = &track["effectParams"];
+                    let kind = e["type"].as_str().unwrap_or(st(track, "effectType"));
+                    let spec = crate::effects::builtin(kind);
+                    let default = spec.and_then(|b| b.duration).unwrap_or(1000) as f32;
+                    if e["duration"].is_number() {
+                        let value = n(e, "duration", default);
+                        d = value;
+                    } else {
+                        d = n(track, "duration", n(def, "duration", default));
+                    }
+                    d = d.max(1.);
+                    if spec.is_some_and(|b| b.duration.is_none())
+                        || (kind == crate::effects::PLUGIN && !e["duration"].is_number())
+                    {
+                        d = f32::INFINITY;
+                    }
+                }
+                let mut repeat = anim["loop"].as_bool().unwrap_or(def["loop"] == true);
+                if sequence {
+                    let mut owner = objects[target].clone();
+                    if !st(track, "assetId").is_empty() {
+                        owner["refId"] = track["assetId"].clone();
+                    }
+                    let mat = crate::render::material(p, &owner);
+                    let count = arr(mat, "frames").len();
+                    if count > 0 {
+                        d = 1000. * count as f32 / n(track, "fps", n(mat, "fps", 25.)).max(1.);
+                    }
+                    repeat = track["loop"].as_bool().unwrap_or(mat["loop"] != false);
+                }
+                if !repeat && elapsed > d && def["fillMode"] != "forwards" && !sequence {
+                    continue;
+                }
+                let u = if repeat {
+                    (elapsed / d).fract()
+                } else {
+                    (elapsed / d).min(1.)
+                };
+                let ms = if track["trackType"] == "effect"
+                    && d.is_finite()
+                    && matches!(
+                        track["effectParams"]["type"]
+                            .as_str()
+                            .unwrap_or(st(track, "effectType")),
+                        "jelly" | "petrify" | "shatter" | "squash" | crate::effects::PLUGIN
+                    ) {
+                    u * d
+                } else {
+                    elapsed
+                };
+                tracks.push((
+                    target,
+                    track.clone(),
+                    u,
+                    ms,
+                    (i, animation_index, track_index),
+                ));
+            }
+        }
+    }
+    let mut fades = Vec::new();
+    for (i, tr, u, ms, slot) in tracks {
+        let o = &mut objects[i];
+        match st(&tr, "trackType") {
+            "frame_sequence" => {
+                o["_frameTime"] = json!(ms);
+                if tr["fps"].is_number() {
+                    o["_fps"] = tr["fps"].clone();
+                }
+                if tr["loop"].is_boolean() {
+                    o["_loop"] = tr["loop"].clone();
+                }
+                if !st(&tr, "assetId").is_empty() {
+                    o["refId"] = tr["assetId"].clone()
+                }
+            }
+            "effect" => {
+                let e = &tr["effectParams"];
+                let effect = e["type"].as_str().unwrap_or(st(&tr, "effectType"));
+                let package = if effect == crate::effects::PLUGIN {
+                    registry.resolve(e).ok()
+                } else {
+                    crate::effects::legacy(effect)
+                };
+                if let Some(fx) = package
+                    && fx.kind == "transform"
+                    && !(effect == "shatter" && e["aaFragments"] == true)
+                {
+                    let opacity = fx.apply_transform(o, e, ms, u);
+                    if opacity != 1. {
+                        fades.push((i, opacity));
+                    }
+                    continue;
+                }
+                let angle = match effect {
+                    "wave" | "ribbon" => {
+                        let ribbon = effect == "ribbon";
+                        ms * 0.006283185
+                            * n(e, "speed", if ribbon { 0.5 } else { 1. })
+                            * n(e, "frequency", if ribbon { 0.5 } else { 2. })
+                    }
+                    _ => ms * 0.001 * std::f32::consts::TAU,
+                };
+                let mut params = e.clone();
+                if let Some(fx) = package
+                    && fx.api == 3
+                {
+                    if params["nodes"].is_null() {
+                        params["nodes"] = fx.graph.defaults.clone();
+                    }
+                    crate::effects::links::visit(&mut params["nodes"], |row| {
+                        if row.get("bindings").is_some() {
+                            crate::effects::links::bind(row, scene_objects);
+                        }
+                    });
+                }
+                crate::document::push(
+                    o,
+                    "_passes",
+                    json!({"_slot":slot,"_fx":effect,"_phase":angle,"_seconds":ms*0.001,"_effectParams":params,"_progress":u}),
+                );
+            }
+            _ => {
+                sample_track(o, &tr, u);
+            }
+        }
+    }
+    // Workbench composes shatter after visibility and transform tracks.
+    for (i, factor) in fades {
+        let o = &mut objects[i];
+        o["alpha"] = json!(n(o, "alpha", 1.) * factor);
+    }
+}
+pub(crate) fn sample_track(o: &mut V, tr: &V, u: f32) {
+    let keys = arr(tr, "keyframes");
+    if keys.is_empty() {
+        return;
+    }
+    if tr["pivot"].is_object() {
+        o["_pivot"] = tr["pivot"].clone();
+    }
+    let eps = if tr["aaXfl"] == true { 0.0000005 } else { 0. };
+    let j = keys.partition_point(|v| n(v, "time", 0.) <= u + eps);
+    let end = j == keys.len() && keys.len() > 1;
+    let left = &keys[j.saturating_sub(1)];
+    let right = &keys[j.min(keys.len() - 1)];
+    let out = if end { &V::Null } else { &left["out"] };
+    let span = n(right, "time", 0.) - n(left, "time", 0.);
+    let fraction = if span > 0. {
+        ((u - n(left, "time", 0.)) / span).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let fraction = if left["aaHold"] == true { 0. } else { fraction };
+    let mut f = ease(st(tr, "easing"), fraction);
+    let curve = arr(left, "aaCurve");
+    if curve.len() == 4 {
+        let bezier = |axis: usize, t: f32| {
+            let v = 1. - t;
+            let a = curve[1][axis].as_f64().unwrap_or(0.) as f32;
+            let b = curve[2][axis].as_f64().unwrap_or(1.) as f32;
+            3. * v * v * t * a + 3. * v * t * t * b + t * t * t
+        };
+        if f > 0. && f < 1. {
+            let (mut l, mut r) = (0., 1.);
+            for _ in 0..18 {
+                let t = (l + r) * 0.5;
+                if bezier(0, t) < f { l = t } else { r = t }
+            }
+            f = bezier(1, (l + r) * 0.5);
+        }
+    } else {
+        f += n(left, "aaEase", 0.).clamp(-100., 100.) * 0.01 * f * (1. - f);
+    }
+    if left["aaPose"].is_number() {
+        o["_vectorFrom"] = left["aaPose"].clone();
+        o["_vectorTo"] = right["aaPose"].clone();
+        o["_vectorMix"] = json!(f);
+    }
+    for k in [
+        "x", "y", "rotation", "scaleX", "scaleY", "alpha", "aaShearX",
+    ] {
+        if k == "aaShearX" && !left[k].is_number() && !right[k].is_number() && !out[k].is_number() {
+            continue;
+        }
+        if tr["trackType"] == "visibility" && k != "alpha" {
+            continue;
+        }
+        let mul = matches!(k, "alpha" | "scaleX" | "scaleY");
+        let d = if mul { 1. } else { 0. };
+        let from = n(out, k, n(left, k, d));
+        let v = from + (n(right, k, d) - from) * f;
+        let base = n(o, k, d);
+        o[k] = json!(if mul { base * v } else { base + v });
+    }
+    if left["aaGuide"].is_object() && span > 0. {
+        guide_offset(o, left, f.clamp(0., 1.));
+    }
+    let flip = if fraction >= 0.5 {
+        right["flipX"] == true
+    } else {
+        out["flipX"].as_bool().unwrap_or(left["flipX"] == true)
+    };
+    if flip && tr["trackType"] != "visibility" {
+        let old = o["flipX"] == true;
+        if !o["_baseFlip"].is_boolean() {
+            o["_baseFlip"] = json!(old);
+        }
+        o["flipX"] = json!(!old);
+    }
+}
+// Keep edited endpoint poses authoritative. Add the guide's deviation from its chord.
+fn guide_offset(o: &mut V, key: &V, t: f32) {
+    let pts = arr(&key["aaGuide"], "points");
+    if pts.len() < 2 || pts.len() > 2049 {
+        return;
+    }
+    let mut samples = vec![];
+    let xy = |a: &V| [n(a, "x", 0.), n(a, "y", 0.)];
+    samples.push(xy(&pts[0]));
+    for pair in pts.windows(2) {
+        let a = xy(&pair[0]);
+        let b = xy(&pair[1]);
+        let c = [n(&pair[1], "cx", b[0]), n(&pair[1], "cy", b[1])];
+        for step in 1..=24 {
+            let u = step as f32 / 24.;
+            samples.push(
+                [0, 1]
+                    .map(|i| a[i] * (1. - u) * (1. - u) + 2. * c[i] * u * (1. - u) + b[i] * u * u),
+            );
+        }
+    }
+    if key["aaReverse"] == true {
+        samples.reverse()
+    }
+    let length = |p: &[[f32; 2]]| (p[1][0] - p[0][0]).hypot(p[1][1] - p[0][1]);
+    let mut remaining = t * samples.windows(2).map(length).sum::<f32>();
+    let start = samples[0];
+    let end = *samples.last().unwrap();
+    for p in samples.windows(2) {
+        let len = length(p);
+        if len < 1e-7 {
+            continue;
+        }
+        if remaining <= len {
+            for (i, k) in ["x", "y"].iter().copied().enumerate() {
+                let delta = p[0][i] + (p[1][i] - p[0][i]) * remaining / len
+                    - start[i]
+                    - (end[i] - start[i]) * t;
+                o[k] = json!(n(o, k, 0.) + delta);
+            }
+            if key["aaOrient"] == true {
+                let tangent = (p[1][1] - p[0][1]).atan2(p[1][0] - p[0][0]);
+                let chord = (end[1] - start[1]).atan2(end[0] - start[0]);
+                o["rotation"] = json!(n(o, "rotation", 0.) + tangent - chord);
+            }
+            break;
+        }
+        remaining -= len;
+    }
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Frame {
+    pub setup: bool,
+    pub objects: Vec<V>,
+    pub camera: V,
+    pub subtitle: String,
+    pub time: f32,
+}
+pub(crate) fn world_transform(objects: &[V], mut index: usize) -> crate::render::Aff {
+    use crate::render::Aff;
+    let mut world = Aff::local(&objects[index]);
+    for _ in 0..objects.len() {
+        let parent = st(&objects[index], "parentId");
+        if parent.is_empty() {
+            break;
+        }
+        let Some(i) = objects.iter().position(|o| o["id"] == parent) else {
+            break;
+        };
+        world = Aff::local(&objects[i]).mul(world);
+        index = i;
+    }
+    world
+}
+
+fn speech_clock(root: &std::path::Path, b: &V, local: f32) -> Option<f32> {
+    if b["type"] == "action" {
+        return None;
+    }
+    let url = st(&b["ttsConfig"], "audioPath");
+    if url.is_empty() {
+        return Some(local);
+    }
+    let path = std::path::Path::new(url).with_extension("timing.json");
+    let side = crate::render::resolve(root, path.to_str().unwrap_or("")).ok();
+    let cached = side.is_some();
+    let Some(file) = side.or_else(|| crate::render::resolve(root, url).ok()) else {
+        return Some(local);
+    };
+    type Cache = Option<(std::path::PathBuf, std::time::SystemTime, V)>;
+    thread_local! {static CACHE: std::cell::RefCell<Cache>=const{std::cell::RefCell::new(None)};}
+    CACHE.with_borrow_mut(|cache| {
+        let Ok(time) = std::fs::metadata(&file).and_then(|m| m.modified()) else {
+            return Some(local);
+        };
+        if cache
+            .as_ref()
+            .is_none_or(|(p, t, _)| p != &file || *t != time)
+        {
+            let data = if cached {
+                std::fs::read(&file)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            } else {
+                crate::media::analyze(&file, url).ok()
+            }
+            .unwrap_or(V::Null);
+            *cache = Some((file, time, data));
+        }
+        let data = &cache.as_ref()?.2;
+        let Some(parts) = data["animationSpeechSegments"]
+            .as_array()
+            .or_else(|| data["speechSegments"].as_array())
+        else {
+            return Some(local);
+        };
+        parts.iter().find_map(|seg| {
+            let start = n(seg, "startMs", 0.);
+            (local >= start && local < n(seg, "endMs", 0.)).then_some(local - start)
+        })
+    })
+}
+pub fn evaluate(root: &std::path::Path, p: &V, s: &V, t: f32, setup: bool) -> Frame {
+    evaluate_with(root, p, s, t, setup, &crate::effects::snapshot())
+}
+pub fn evaluate_with(
+    root: &std::path::Path,
+    p: &V,
+    s: &V,
+    t: f32,
+    setup: bool,
+    registry: &crate::effects::Registry,
+) -> Frame {
+    let mut speech = None;
+    let mut objects = arr(&s["setup"], "objects").to_vec();
+    let mut camera = s["setup"]["camera"].clone();
+    let mut subtitle = String::new();
+
+    let mut elapsed = 0.;
+    let lookup: HashMap<_, _> = objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (st(o, "id").to_string(), i))
+        .collect();
+    if !setup {
+        for b in arr(s, "script") {
+            let local = t - elapsed;
+            if local < 0. {
+                break;
+            }
+            let dur = duration(b);
+            if local < dur {
+                speech = speech_clock(root, b, local);
+                let speaker = st(b, "instanceId").to_string();
+                subtitle = slots(b)
+                    .into_iter()
+                    .rev()
+                    .find(|(x, _)| *x <= local)
+                    .map(|(_, v)| v)
+                    .unwrap_or_default();
+                if !speaker.is_empty() {
+                    let affected = objects
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| o["type"] == "expression" && within(&objects, o, &speaker))
+                        .map(|(i, _)| i)
+                        .collect::<Vec<_>>();
+                    for i in affected {
+                        objects[i]["_speaking"] = json!(speech.is_some());
+                        objects[i]["_frameTime"] = json!(speech.unwrap_or_default());
+                        if b["expression"].as_str().is_some_and(|s| !s.is_empty()) {
+                            objects[i]["refId"] = b["expression"].clone();
+                        }
+                    }
+                }
+            }
+            let mut actions = arr(b, "actions").iter().collect::<Vec<_>>();
+            actions.sort_by_key(|a| (n(a, "slotIndex", 0.) as i32, n(a, "order", 0.) as i32));
+            for a in actions {
+                let (start, end) = action_times(b, a);
+                if local < start {
+                    continue;
+                }
+                let u = if a["category"] == "duration" {
+                    ease(st(a, "easing"), (local - start) / (end - start).max(0.001))
+                } else {
+                    1.
+                };
+                let k = st(a, "type");
+                let q = &a["params"];
+                match k {
+                    "camera_move" | "camera_cut" => patch(&mut camera, q, u),
+                    "camera_shake" if local < end => {
+                        let mag =
+                            n(q, "intensity", 6.) * if q["decay"] == true { 1. - u } else { 1. };
+                        let a = (local - start) * n(q, "frequency", 10.) * 0.006283185;
+                        camera["x"] = json!(n(&camera, "x", 0.) + mag * a.sin());
+                        camera["y"] = json!(n(&camera, "y", 0.) + mag * (a * 1.37).cos())
+                    }
+                    "camera_follow" => {
+                        if let Some(i) = lookup.get(st(q, "followTarget")) {
+                            for (k, offset) in [("x", "offsetX"), ("y", "offsetY")] {
+                                camera[k] = json!(n(&objects[*i], k, 0.) + n(q, offset, 0.))
+                            }
+                            if q["zoom"].is_number() {
+                                camera["zoom"] = q["zoom"].clone()
+                            }
+                        }
+                    }
+                    "set_scene_structure" => {
+                        for op in arr(q, "operations") {
+                            let group = st(op, "groupId");
+                            let (members, parent) = match st(op, "kind") {
+                                "group" => {
+                                    if local >= dur && op["autoRestoreOnBlockEnd"] != false {
+                                        continue;
+                                    }
+                                    if let Some(&j) = lookup.get(group) {
+                                        objects[j]["spawned"] = json!(true);
+                                        objects[j]["parentId"] = op["parentId"].clone();
+                                    }
+                                    (arr(op, "memberIds"), json!(group))
+                                }
+                                "ungroup" => {
+                                    if let Some(&j) = lookup.get(group) {
+                                        objects[j]["spawned"] = json!(false);
+                                    }
+                                    (arr(op, "memberIds"), op["restoreParentId"].clone())
+                                }
+                                "reparent" => (arr(op, "objectIds"), op["parentId"].clone()),
+                                _ => continue,
+                            };
+                            for id in members {
+                                if let Some(&j) = lookup.get(id.as_str().unwrap_or("")) {
+                                    let current = world_transform(&objects, j);
+                                    let local = if let Some(&idx) =
+                                        lookup.get(parent.as_str().unwrap_or(""))
+                                    {
+                                        if within(&objects, &objects[idx], st(&objects[j], "id")) {
+                                            continue;
+                                        }
+                                        let m = world_transform(&objects, idx);
+                                        if (m.0 * m.4 - m.1 * m.3).abs() < 1e-12 {
+                                            continue;
+                                        }
+                                        m.inv().mul(current)
+                                    } else {
+                                        current
+                                    };
+                                    local.apply_to(&mut objects[j]);
+                                    objects[j]["parentId"] = parent.clone();
+                                }
+                            }
+                        }
+                        for change in arr(q, "objects") {
+                            if let Some(i) = lookup.get(st(change, "id")) {
+                                patch(&mut objects[*i], change, 1.)
+                            }
+                        }
+                    }
+                    _ => {
+                        let Some(&i) = lookup.get(st(a, "target")) else {
+                            continue;
+                        };
+                        let o = &mut objects[i];
+                        match k {
+                            "set_lifecycle" => {
+                                o["spawned"] = json!(
+                                    q["spawned"] == true
+                                        && (local < dur || q["autoDespawnOnBlockEnd"] == false)
+                                )
+                            }
+                            "set_material" => o["currentMaterialId"] = q["materialId"].clone(),
+                            "set_screen_effect" | "tween_screen_effect" => {
+                                patch(&mut o["params"], q, u)
+                            }
+                            "set_text_reveal" => {
+                                if q["action"] == "stop" {
+                                    o["_reveal"] = json!(1e9)
+                                } else {
+                                    o["_reveal"] = json!(local - start);
+                                }
+                                patch(o, q, 1.)
+                            }
+                            "set_anim" => {
+                                let mut list = arr(o, "initialAnimations").to_vec();
+                                for item in arr(q, "animations") {
+                                    list.retain(|v| v["name"] != item["animName"]);
+                                    if item["action"] != "stop"
+                                        && (local < dur || item["autoStopOnBlockEnd"] != true)
+                                    {
+                                        list.push(json!({"name":item["animName"],"start":elapsed+start,"loop":item["loop"],"timingMode":item["timingMode"]}))
+                                    }
+                                }
+                                o["initialAnimations"] = json!(list);
+                            }
+                            _ => patch(o, q, u),
+                        }
+                    }
+                }
+            }
+            elapsed += dur;
+        }
+    }
+    if !setup
+        || objects
+            .iter()
+            .any(|o| o["animations"]["xfl"]["aaClock"].is_array())
+    {
+        animate(
+            setup,
+            arr(&s["setup"], "objects"),
+            p,
+            &mut objects,
+            if setup { 0. } else { t },
+            speech,
+            registry,
+        );
+    }
+    order_layers(&mut objects, &s["setup"]);
+    Frame {
+        setup,
+        objects,
+        camera,
+        subtitle,
+        time: t,
+    }
+}
+
+// Entity children stay together at their parent's z index. Union members participate
+// in the next enclosing entity's sort, including tie breaks by renderChain.
+pub fn within(objects: &[V], o: &V, root: &str) -> bool {
+    if root.is_empty() {
+        return false;
+    }
+    let mut cur = o;
+    for _ in 0..=objects.len() {
+        if cur["id"] == root {
+            return true;
+        }
+        let key = st(cur, "parentId");
+        if key.is_empty() {
+            return false;
+        }
+        let Some(next) = objects.iter().find(|v| v["id"] == key) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+fn order_layers(objects: &mut [V], setup: &V) {
+    let positions: HashMap<_, _> = objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| (st(o, "id"), i))
+        .collect();
+    let mut paths = HashMap::new();
+    for (i, object) in objects.iter().enumerate() {
+        let mut node = i;
+        let mut path = vec![];
+        for _ in 0..objects.len() {
+            let o = &objects[node];
+            let mut parent = positions.get(st(o, "parentId")).copied();
+            for _ in 0..objects.len() {
+                let Some(j) = parent else { break };
+                if objects[j]["compositeMode"] != "union" {
+                    break;
+                }
+                parent = positions.get(st(&objects[j], "parentId")).copied();
+            }
+            let chain = parent.map(|j| &objects[j]).unwrap_or(setup);
+            let rank = arr(chain, "renderChain")
+                .iter()
+                .position(|id| id == &o["id"])
+                .unwrap_or(usize::MAX);
+            path.push((n(o, "zIndex", 0.), rank, node));
+            if let Some(j) = parent {
+                node = j
+            } else {
+                break;
+            }
+        }
+        path.reverse();
+        paths.insert(st(object, "id").to_owned(), path);
+    }
+    objects.sort_by(|l, r| {
+        paths[st(l, "id")]
+            .partial_cmp(&paths[st(r, "id")])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}

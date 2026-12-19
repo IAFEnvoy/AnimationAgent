@@ -1,0 +1,4 @@
+<effect api="3" kind="graph" id="org.animationagent.example.softlight" name="柔光 · 子图示例" version="1.0.0" editable="true">
+  <pass id="soft" inputs="source" scale="0.25" op="4" amount="0.85" group="柔光"/>
+  <pass id="mix" inputs="source,soft" op="1" amount="0.65" group="柔光"/>
+</effect>
