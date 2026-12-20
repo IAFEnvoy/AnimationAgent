@@ -500,6 +500,27 @@ impl<'a> Builder<'a> {
                 o = object("composite", name, 0., 0.);
                 o["aaSymbol"] = json!(id);
                 o["aaSymbolFrames"] = json!(extent(timeline));
+                let labels: Vec<_> = child(timeline, "layers")
+                    .into_iter()
+                    .flat_map(|v| v.children())
+                    .filter_map(|l| child(l, "frames"))
+                    .flat_map(|f| f.children())
+                    .filter(|f| f.has_tag_name("DOMFrame"))
+                    .filter_map(|f| {
+                        let label = f.attribute("name")?.trim();
+                        (!label.is_empty()).then(|| json!([num(f, "index", 0.) as u64 + 1, label]))
+                    })
+                    .collect();
+                if !labels.is_empty() {
+                    let mut by_frame = std::collections::BTreeMap::<String, Vec<_>>::new();
+                    for item in labels {
+                        by_frame
+                            .entry(item[0].to_string())
+                            .or_default()
+                            .push(item[1].clone());
+                    }
+                    o["aaSymbolLabels"] = json!(by_frame);
+                }
                 let mut nested = clock.to_vec();
                 let step = 1000. / self.stage.fps;
                 nested.push(json!({"start":first.at as f32*step,"frame":step,"count":extent(timeline),"first":num(el,"firstFrame",0.),"mode":el.attribute("loop").unwrap_or("loop")}));

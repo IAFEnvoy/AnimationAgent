@@ -10,7 +10,7 @@ Windows 原生桌面动画编辑器。参考 [FunnyAnimationAssitant](https://gi
 
 - [特效插件使用与开发](docs/effects/README.md) · 支持单节点预览、分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、后台预热与磁盘检查点、跨帧反馈、独立分辨率、场景对象输入、多纹理渲染图、有界循环、多遍滤镜、网格形变和时间轴变换。17 个随程序提供的插件覆盖原有 11 种效果，另附「旧照片」与「匀速旋转」安装示例。
 - [NSIS 安装包与验证](packaging/windows/README.md) · 运行 `pwsh -NoProfile -File packaging/windows/build.ps1` 一次生成完整包和无内置 FFmpeg 包，产物位于 `target/dist`。
-- [FFmpeg 分析与定制设计稿](docs/ffmpeg-design.md) · 暂缓定制编译，保留 CLI 导出接口。
+- [FFmpeg 分析与定制设计稿](docs/ffmpeg-design.md) · 完整版内置定制 FFmpeg，导出 MP4 时自动试用 NVENC、QSV、AMF，无法使用时回退 CPU。命令行可在分集编号后指定 `auto`、`nvenc`、`qsv`、`amf` 或 `cpu`。
 
 ~~~powershell
 cargo build --workspace --release --locked
@@ -19,9 +19,21 @@ cargo test --workspace --locked
 cargo run --release --locked -- export examples/stage.aaproj output.mp4 1
 ~~~
 
+导出 MP4 时，画质档位按分辨率和帧率设置目标视频码率，拖动或点击码率数值可切换为自定义。编码速度控制压缩耗时与画质的取舍，不改变播放速度。预计大小按本集时长和音视频目标码率计算，静态画面较多时实际文件可能小得多。显卡检测使用标准档试编码，自动模式失败后保留所选参数改用 CPU。
+
+命令行示例：`animation-agent.exe export 项目.aaproj 成片.mp4 1 auto 6000 fast 192`。分集编号之后的参数按顺序可省略：编码器（默认 `auto`）、画质（`compact` / `standard`（默认）/ `high` / `ultra` 或 100–160000 kbps 的整数）、速度（`fast` / `balanced`（默认）/ `slow`）、AAC 码率（96 / 128 / 192（默认）/ 256 / 320 kbps）。
+
+导出预设默认跟随工程。也可在上例中用下列 ID 替换 `6000`，例如 `animation-agent.exe export 项目.aaproj 竖屏.mp4 1 auto douyin`。预设仅改变成片尺寸、输出采样帧率和音视频编码参数，不改工程；画幅不同时默认等比居中补黑边，桌面端可预览并选择居中裁切或模糊背景。放大不会增加原始素材细节。
+
+- 专业：`prores422hq`（MOV，ProRes 422 HQ）、`h265_10bit`（MP4，HEVC Main 10），均为 CPU 编码。桌面端支持命名保存预设、混合格式批量队列，详见 [导出工作流](docs/ffmpeg-design.md)。
+- 通用：`480p`、`720p`、`1080p`（CQ26）。
+- 恒定质量：`master_cq18`、`web_cq26`、`web_cq30`。分别用于母版、社媒、审片。不同编码器的质量控制方式不同，数值不保证相同画质，文件大小不做固定码率估算。
+- 横屏：`bilibili`、`bilibili_60`、`bilibili_4k`、`youtube`、`youtube_4k`。
+- 竖屏：`tiktok`（抖音/快手 4 Mbps）、`douyin`（抖音/TikTok 5 Mbps）、`weibo`、`wechat_channels`、`xiaohongshu`。
+
 直接运行 [桌面编辑器](target/release/animation-agent.exe)，点击「试用可编辑示例」可操作 [月亮也加班](examples/stage.aaproj) 的临时副本。要长期保留临时示例及素材，请选「文件 → 打包与分享 → 完整打包」。直接打开已有的原生工程会自动保存到该文件。构建、运行均不需要上游仓库。
 
-顶部菜单按文件、编辑、视图、插入、修改、命令、控制、窗口、帮助分组。「文件」下可导入素材、导出本集 MP4 或当前帧 PNG、打包与分享工程。「命令」下可搜索命令、打开动画助手或管理特效插件。「窗口」下可切换工作区或找回面板。未保存时工程名带星号。
+顶部菜单按文件、编辑、视图、插入、修改、命令、控制、窗口、帮助分组。「文件」下可导入素材、导出 MP4 / MOV 或批量输出 或当前帧 PNG、打包与分享工程。「命令」下可搜索命令、打开动画助手或管理特效插件。「窗口」下可切换工作区或找回面板。未保存时工程名带星号。
 
 - 「编辑」的复制、剪切、再制和删除针对当前对象。工程内剪贴板支持跨场景粘贴（Ctrl+V）、原位粘贴（Ctrl+Shift+V），关闭或切换工程时清空。组合可整组复制；删除或剪切前需解组，有对白的角色需先更换说话人。
 - 「修改」可旋转、翻转、重置变换、解除父级，Ctrl+↑/↓ 在同级移动，按住 Shift 置顶或置底。对象栏的勾选集合用于编组和对齐，Ctrl+A 勾选所有顶层对象，Ctrl+Shift+A 取消勾选。

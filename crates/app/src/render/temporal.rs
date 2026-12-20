@@ -29,6 +29,9 @@ impl Renderer {
         // Inspect evaluated tracks so dormant definitions or unrelated assets never
         // change timing for old scenes. Reuse this evaluation on the common path.
         let frame = evaluate_with(root, p, s, time, setup, self.registry());
+        if let Some(text) = &mut self.deferred_subtitle {
+            text.clone_from(&frame.subtitle);
+        }
         let temporal = !setup && self.has_feedback(&frame);
         if !temporal {
             self.filters.history.clear();

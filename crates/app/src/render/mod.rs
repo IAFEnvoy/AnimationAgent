@@ -187,6 +187,7 @@ pub struct Renderer {
     fills: vector::BitmapCache,
 
     pub hits: Vec<Hit>,
+    pub(crate) deferred_subtitle: Option<String>,
     pub warning: String,
     root: PathBuf,
 }
@@ -309,6 +310,7 @@ impl Renderer {
             fills: Default::default(),
 
             hits: vec![],
+            deferred_subtitle: None,
             warning: String::new(),
             root: PathBuf::new(),
         }

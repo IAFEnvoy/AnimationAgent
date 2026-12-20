@@ -85,9 +85,24 @@ impl Studio {
                 appearance::MUTED,
             );
         }
+        let subtitle_y = y + if lips { 134. } else { 106. };
+        let captions = subtitle_y + 17. <= rect.bottom()
+            && self.doc.scene()["aaSubtitles"]["enabled"] != false;
+        if captions {
+            painter.text(
+                pos2(rect.left() + 12., subtitle_y + 8.),
+                e::Align2::LEFT_CENTER,
+                "字幕",
+                e::FontId::proportional(13.),
+                appearance::MUTED,
+            );
+        }
         if (resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos()
         {
+            if resp.drag_started() && self.scrub.enabled {
+                self.scrub.resume = self.playing.is_some();
+            }
             self.stop();
             self.setup = false;
             let mut target = ((pos.x - left) / w).clamp(0., 1.) * total;
@@ -108,6 +123,9 @@ impl Studio {
                 }
             }
             self.time = target;
+            if resp.dragged() && self.scrub.enabled {
+                self.scrub_to(target);
+            }
             if resp.clicked() {
                 self.workspace.request(PanelId::Script);
             }
@@ -167,8 +185,64 @@ impl Studio {
                 painter.rect_filled(
                     Rect::from_min_max(pos2(x(start), y + 78.), pos2(x(start + d), y + 96.)),
                     3.,
-                    C::from_rgb(68, 123, 180),
+                    C::from_rgb(48, 83, 121),
                 );
+                waveform::paint(
+                    ui,
+                    Rect::from_min_max(pos2(x(start), y + 78.), pos2(x(start + d), y + 96.)),
+                    self.doc.root(),
+                    b,
+                    d / 1000.,
+                );
+            }
+            if captions && b["type"] != "action" {
+                let id = ui.scope_id().with((
+                    "subtitle-track",
+                    self.doc.root(),
+                    st(&b["ttsConfig"], "audioPath"),
+                    st(b, "text"),
+                    d.to_bits(),
+                ));
+                let auto;
+                let cues = if let Some(manual) = b["aaSubtitleCues"].as_array() {
+                    manual.as_slice()
+                } else {
+                    auto = ui
+                        .data(|m| m.get_temp::<std::sync::Arc<Vec<V>>>(id))
+                        .unwrap_or_else(|| {
+                            let timing = crate::timeline::speech_timing(self.doc.root(), b);
+                            let items = std::sync::Arc::new(crate::timeline::subtitles::cues(
+                                b,
+                                timing.as_deref().unwrap_or(&V::Null),
+                            ));
+                            ui.data_mut(|m| m.insert_temp(id, items.clone()));
+                            items
+                        });
+                    auto.as_slice()
+                };
+                for c in cues {
+                    let a = n(c, "startMs", 0.).max(0.);
+                    let z = n(c, "endMs", 0.).min(d);
+                    if z <= a {
+                        continue;
+                    }
+                    let span = Rect::from_min_max(
+                        pos2(x(start + a), subtitle_y),
+                        pos2(x(start + z), subtitle_y + 17.),
+                    );
+                    painter.rect_filled(span, 2., C::from_rgb(49, 95, 94));
+                    if span.width() > 12. {
+                        painter
+                            .with_clip_rect(span.shrink(1.).intersect(rect))
+                            .text(
+                                span.left_center() + vec2(4., 0.),
+                                e::Align2::LEFT_CENTER,
+                                st(c, "text"),
+                                e::FontId::proportional(11.),
+                                C::WHITE,
+                            );
+                    }
+                }
             }
             if lips && b["type"] == "dialogue" {
                 let keys = arr(&b["ttsConfig"], "aaLipKeys");
@@ -245,12 +319,25 @@ impl Studio {
             ui.spacing_mut().item_spacing = vec2(4., 2.);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.timeline_script, false, "时间轴");
+                if !self.timeline_script {
+                    ui.checkbox(&mut self.scrub.enabled, "拖动试听")
+                        .on_hover_text("拖动播放头试听当前场景，松开停止");
+                }
                 if ui
                     .selectable_value(&mut self.timeline_script, true, "剧本工作台")
                     .clicked()
                 {
                     self.stop();
                 }
+                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                    if ui
+                        .add(e::Button::new("×").frame(false))
+                        .on_hover_text("收起时间轴 · 从窗口菜单恢复")
+                        .clicked()
+                    {
+                        self.hide_timeline();
+                    }
+                });
             });
             ui.separator();
             if self.timeline_script {

@@ -39,6 +39,7 @@ pub(super) fn install(ctx: &e::Context) {
         visuals.widgets.open.weak_bg_fill = C::from_rgb(57, 62, 71);
         visuals.widgets.open.bg_fill = C::from_rgb(57, 62, 71);
         visuals.selection.bg_fill = C::from_rgb(47, 78, 107);
+        style.spacing.window_margin = e::Margin::symmetric(18, 16);
         style.spacing.item_spacing = vec2(7., 6.);
     });
 }
@@ -53,61 +54,41 @@ pub(super) fn eyebrow(ui: &mut Ui, text: &str) {
     ui.label(R::new(text).size(11.).strong().color(MUTED));
 }
 
-pub(super) fn play_mark(ui: &mut Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, 7., ACCENT);
-    play_triangle(p, rect.center(), size * 0.19, C::from_rgb(39, 31, 81));
+pub(super) fn icon() -> e::IconData {
+    let image = image::load_from_memory(include_bytes!("../../assets/logo.png"))
+        .expect("embedded application logo")
+        .into_rgba8();
+    e::IconData {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    }
 }
 
-fn play_triangle(p: &e::Painter, center: Pos2, scale: f32, color: C) {
-    p.add(e::Shape::convex_polygon(
-        vec![
-            center + scale * vec2(-0.65, -1.),
-            center + scale * vec2(1.05, 0.),
-            center + scale * vec2(-0.65, 1.),
-        ],
-        color,
-        Stroke::NONE,
-    ));
+pub(super) fn logo(ui: &mut Ui, size: f32) {
+    let id = e::Id::unique("animation-agent-logo");
+    let texture = ui
+        .ctx()
+        .data(|d| d.get_temp::<e::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let icon = icon();
+            let image = e::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            let handle = ui
+                .ctx()
+                .load_texture("logo", image, e::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, handle.clone()));
+            handle
+        });
+    ui.image((texture.id(), vec2(size, size)));
 }
 
 pub(super) fn welcome_art(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(276., 240.), Sense::hover());
-    let paint = ui.painter_at(rect);
-    paint.rect_filled(rect, 10., C::from_rgb(29, 27, 51));
-    for y in (14..240).step_by(16) {
-        for x in (14..276).step_by(16) {
-            paint.circle_filled(rect.min + vec2(x as f32, y as f32), 1., LINE);
-        }
-    }
-    let center = rect.center() - vec2(0., 20.);
-    let screen = Rect::from_center_size(center, vec2(194., 110.));
-    paint.rect_filled(screen.translate(vec2(7., 8.)), 11., C::from_rgb(21, 20, 39));
-    paint.rect(
-        screen,
-        11.,
-        C::from_rgb(53, 44, 98),
-        Stroke::new(1., ACCENT.gamma_multiply(0.55)),
-        e::StrokeKind::Inside,
+    ui.allocate_ui_with_layout(
+        vec2(276., 240.),
+        e::Layout::centered_and_justified(e::Direction::TopDown),
+        |ui| logo(ui, 208.),
     );
-    paint.circle_stroke(center, 32., Stroke::new(1., ACCENT.gamma_multiply(0.55)));
-    paint.circle_filled(center, 23., ACCENT);
-    play_triangle(&paint, center, 9., C::from_rgb(39, 31, 81));
-    let track = Rect::from_center_size(center + vec2(0., 86.), vec2(194., 24.));
-    paint.rect_filled(track, 6., INK);
-    for (offset, width, color) in [
-        (6., 55., LILAC),
-        (65., 43., MINT),
-        (112., 76., C::from_rgb(76, 68, 126)),
-    ] {
-        paint.rect_filled(
-            Rect::from_min_size(track.min + vec2(offset, 7.), vec2(width, 10.)),
-            3.,
-            color,
-        );
-    }
-    let head = track.min + vec2(86., -4.);
-    paint.line_segment([head, head + vec2(0., 32.)], Stroke::new(1., C::WHITE));
-    paint.circle_filled(head, 3., C::WHITE);
 }

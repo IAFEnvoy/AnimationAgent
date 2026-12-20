@@ -19,7 +19,7 @@ use std::{
 };
 #[path = "decoder.rs"]
 mod decoder;
-use decoder::decode;
+pub(crate) use decoder::{decode, stream_decode};
 struct Clip {
     samples: Arc<[f32]>,
     offset: f64,
@@ -310,6 +310,29 @@ impl Mix {
         speed: f32,
         gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
     ) -> Result<Option<cpal::Stream>> {
+        self.output(t, speed, gain, None)
+    }
+    pub(crate) fn audition(
+        root: &Path,
+        p: &V,
+        scene: &V,
+        gain: Arc<std::sync::atomic::AtomicU32>,
+        cursor: Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Option<cpal::Stream>> {
+        let mut mix = Self::default();
+        mix.scene(root, p, scene, 0.)?;
+        if cursor.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX {
+            return Ok(None);
+        }
+        mix.output(0., 1., gain, Some(cursor))
+    }
+    fn output(
+        self,
+        t: f32,
+        speed: f32,
+        gain: Arc<std::sync::atomic::AtomicU32>,
+        cursor: Option<Arc<std::sync::atomic::AtomicU32>>,
+    ) -> Result<Option<cpal::Stream>> {
         if self.0.is_empty() {
             return Ok(None);
         }
@@ -319,13 +342,13 @@ impl Mix {
         let config = device.default_output_config()?;
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => {
-                self.stream::<f32>(&device, &config.into(), t, speed, gain)?
+                self.stream::<f32>(&device, &config.into(), t, speed, gain, cursor)?
             }
             cpal::SampleFormat::I16 => {
-                self.stream::<i16>(&device, &config.into(), t, speed, gain)?
+                self.stream::<i16>(&device, &config.into(), t, speed, gain, cursor)?
             }
             cpal::SampleFormat::U16 => {
-                self.stream::<u16>(&device, &config.into(), t, speed, gain)?
+                self.stream::<u16>(&device, &config.into(), t, speed, gain, cursor)?
             }
             _ => bail!("不支持当前音频设备格式"),
         };
@@ -339,7 +362,10 @@ impl Mix {
         start: f32,
         speed: f32,
         gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        cursor: Option<Arc<std::sync::atomic::AtomicU32>>,
     ) -> Result<cpal::Stream> {
+        let mut last = u32::MAX;
+        let mut age = 1.0_f64;
         let channels = cfg.channels as usize;
         let mut t = start as f64 / 1000.;
         let step = f64::from(speed) / f64::from(cfg.sample_rate);
@@ -347,8 +373,26 @@ impl Mix {
             cfg,
             move |out: &mut [T], _| {
                 let gain = f32::from_bits(gain.load(std::sync::atomic::Ordering::Relaxed));
+                if let Some(pos) = &cursor {
+                    let current = pos.load(std::sync::atomic::Ordering::Relaxed);
+                    if current == u32::MAX {
+                        age = 1.;
+                    } else if last != current {
+                        last = current;
+                        t = f32::from_bits(current) as f64 / 1000.;
+                        age = 0.;
+                    }
+                }
                 for frame in out.chunks_mut(channels) {
-                    let lr = self.sample(t);
+                    let lr = if cursor.is_none() {
+                        self.sample(t)
+                    } else if age >= 0.040 {
+                        [0.; 2]
+                    } else {
+                        let fade = (age.min(0.040 - age) / 0.003).clamp(0., 1.) as f32;
+                        age += step;
+                        self.sample(t).map(|x| x * fade)
+                    };
                     for (i, c) in frame.iter_mut().enumerate() {
                         *c = T::from_sample(lr[i % 2] * gain);
                     }
@@ -366,12 +410,25 @@ impl Drop for Scratch {
         let _ = fs::remove_file(&self.0);
     }
 }
-pub fn export(root: &Path, p: &V, ep: &V, dest: &Path, progress: Arc<AtomicU32>) -> Result<()> {
+#[path = "encoder.rs"]
+mod encoder;
+pub use encoder::{Detection, Encoder, Fit, Preset, Quality, Settings, Speed};
+pub fn export(
+    root: &Path,
+    p: &V,
+    ep: &V,
+    dest: &Path,
+    progress: Arc<AtomicU32>,
+    settings: Settings,
+) -> Result<Encoder> {
+    let choice = settings.encoder();
+    let detected = settings.detected;
+    let ext = settings.extension();
     ensure!(
         dest.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("mp4"))
+            .is_some_and(|s| s.eq_ignore_ascii_case(ext))
             && !dest.exists(),
-        "请指定尚不存在的 MP4 文件"
+        "请指定尚不存在的 .{ext} 文件"
     );
     let res = &p["meta"]["resolution"];
     let w = n(res, "w", 1920.) as u32;
@@ -385,9 +442,11 @@ pub fn export(root: &Path, p: &V, ep: &V, dest: &Path, progress: Arc<AtomicU32>)
             && (1.0..=120.0).contains(&fps),
         "分辨率需为偶数，帧率 1–120"
     );
+    let source = (w, h);
+    let (w, h, fps) = settings.preset.map_or((w, h, fps), |p| p.format);
     let scenes = arr(ep, "scenes");
     ensure!(!scenes.is_empty(), "没有场景");
-    let mut r = Renderer::headless(w, h)?;
+    let mut r = Renderer::headless(source.0, source.1)?;
     r.sequential_export();
     r.check_plugins(ep)?;
     let total = scenes.iter().map(length).sum::<f32>();
@@ -401,88 +460,110 @@ pub fn export(root: &Path, p: &V, ep: &V, dest: &Path, progress: Arc<AtomicU32>)
     file.flush()?;
     drop(file);
     drop(mix);
-    let out = Scratch(dest.with_file_name(format!("{}.mp4", uid())));
-    let bundled = std::env::current_exe()?
-        .with_file_name("tools")
-        .join("ffmpeg.exe");
-    let mut cmd = if bundled.is_file() {
-        Command::new(bundled)
+    let selected = if choice == Encoder::Auto {
+        detected.unwrap_or_else(|| Detection::detect(w, h, fps).best())
     } else {
-        Command::new("ffmpeg")
+        choice
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let mut child = cmd
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-n",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgba",
-            "-s",
-            &format!("{w}x{h}"),
-            "-r",
-            &fps.to_string(),
-            "-i",
-            "pipe:0",
-            "-f",
-            "f32le",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-i",
-        ])
-        .arg(&audio.0)
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "fast",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:a",
-            "aac",
-            "-movflags",
-            "+faststart",
-        ])
-        .arg(&out.0)
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("未能启动 FFmpeg，请检查 tools 目录或 PATH")?;
-    let mut input = child.stdin.take().unwrap();
-    let result = (|| -> Result<()> {
-        let mut index = 0;
-        let mut start = 0.;
-        for i in 0..frames {
-            let ms = i as f32 * 1000. / fps;
-            while index + 1 < scenes.len() && ms - start >= length(&scenes[index]) {
-                start += length(&scenes[index]);
-                index += 1;
-            }
-            r.draw_scene(root, p, &scenes[index], ms - start, false);
-            ensure!(r.warning.is_empty(), "{}", r.warning);
-            input.write_all(&r.pixels()?)?;
-            progress.store(((i + 1) * 100 / frames) as u32, Ordering::Relaxed);
+    let mut codec = selected;
+    let out = loop {
+        let out = Scratch(dest.with_file_name(format!("{}.{ext}", uid())));
+        let same_ratio = source.0 * h == source.1 * w;
+        let pipe = if same_ratio { source } else { (w, h) };
+        if !same_ratio {
+            r.deferred_subtitle = Some(String::new());
         }
-        Ok(())
-    })();
-    drop(input);
-    let status = child.wait()?;
-    result?;
-    ensure!(status.success(), "FFmpeg 编码失败");
+        let mut overlay = SubtitleOverlay::default();
+        let mut cmd = encoder::command(pipe.0, pipe.1, fps)?;
+        cmd.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"])
+            .arg(&audio.0);
+        if pipe != (w, h) {
+            cmd.args(["-s:v", &format!("{w}x{h}")]);
+        }
+        codec.configure(
+            &mut cmd,
+            settings.quality.rate((w, h, fps)),
+            settings.speed,
+            settings.quality,
+        );
+        let mut child = cmd
+            .args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                &format!("{}k", settings.audio),
+                "-movflags",
+                "+faststart",
+            ])
+            .arg(&out.0)
+            .stdin(Stdio::piped())
+            .spawn()
+            .context("未能启动 FFmpeg，请检查 tools 目录或 PATH")?;
+        let mut input = child.stdin.take().unwrap();
+        let result = (|| -> Result<()> {
+            let mut index = 0;
+            let mut start = 0.;
+            for i in 0..frames {
+                let ms = i as f32 * 1000. / fps;
+                while index + 1 < scenes.len() && ms - start >= length(&scenes[index]) {
+                    start += length(&scenes[index]);
+                    index += 1;
+                }
+                r.draw_scene(root, p, &scenes[index], ms - start, false);
+                ensure!(r.warning.is_empty(), "{}", r.warning);
+                let pixels = fit_frame(r.pixels()?, source, pipe, settings.fit)?;
+                if let Some(text) = r.deferred_subtitle.as_deref().filter(|s| !s.is_empty()) {
+                    let mut frame =
+                        image::RgbaImage::from_raw(w, h, pixels).context("字幕画幅尺寸异常")?;
+                    overlay.paint(&mut frame, &scenes[index]["aaSubtitles"], text);
+                    input.write_all(frame.as_raw())?;
+                } else {
+                    input.write_all(&pixels)?;
+                }
+                progress.store(((i + 1) * 100 / frames) as u32, Ordering::Relaxed);
+            }
+            Ok(())
+        })();
+        drop(input);
+        let status = child.wait()?;
+        if !status.success()
+            && choice == Encoder::Auto
+            && codec != Encoder::Cpu
+            && (result.is_ok()
+                || result.as_ref().is_err_and(|e| {
+                    e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
+                }))
+        {
+            progress.store(0, Ordering::Relaxed);
+            codec = Encoder::Cpu;
+            r = Renderer::headless(source.0, source.1)?;
+            r.sequential_export();
+            r.check_plugins(ep)?;
+            continue;
+        }
+        if !status.success()
+            && matches!(codec, Encoder::ProRes | Encoder::Hevc)
+            && r.warning.is_empty()
+        {
+            bail!(
+                "{} 编码失败，请检查 FFmpeg 是否支持该编码器和容器",
+                codec.label()
+            );
+        }
+        if !status.success() && codec != Encoder::Cpu && r.warning.is_empty() {
+            bail!("{} 编码失败，请检查显卡驱动或改用 CPU", codec.label());
+        }
+        result?;
+        ensure!(status.success(), "FFmpeg 编码失败");
+        break out;
+    };
     fs::hard_link(&out.0, dest).or_else(|_| -> std::io::Result<()> {
         let mut dest = File::create_new(dest)?;
         std::io::copy(&mut File::open(&out.0)?, &mut dest)?;
         Ok(())
     })?;
-    Ok(())
+    Ok(codec)
 }
 pub fn synthesize(
     paths: (&Path, &Path),
@@ -601,4 +682,99 @@ fn resumed_audio_uses_original_position() -> Result<()> {
     assert!((mix.sample(0.25)[0] - 12000. / 32768.).abs() < 0.002);
     assert_eq!(mix.1.len(), 1);
     Ok(())
+}
+
+// Keep project coordinates and temporal effects in their native space.
+pub fn fit_frame(
+    data: Vec<u8>,
+    (sw, sh): (u32, u32),
+    (w, h): (u32, u32),
+    fit: Fit,
+) -> Result<Vec<u8>> {
+    if (sw, sh) == (w, h) {
+        return Ok(data);
+    }
+    let src = image::RgbaImage::from_raw(sw, sh, data).context("渲染尺寸错误")?;
+    let cover = |width, height| {
+        let cw = sw.min(((sh as u64 * w as u64 / h as u64) as u32).max(1));
+        let ch = sh.min(((sw as u64 * h as u64 / w as u64) as u32).max(1));
+        let crop = image::imageops::crop_imm(&src, (sw - cw) / 2, (sh - ch) / 2, cw, ch);
+        image::imageops::resize(&*crop, width, height, image::imageops::FilterType::Triangle)
+    };
+    if fit == Fit::Crop {
+        return Ok(cover(w, h).into_raw());
+    }
+    let scale = (w as f64 / sw as f64).min(h as f64 / sh as f64);
+    let dw = ((sw as f64 * scale).round() as u32).max(1);
+    let dh = ((sh as f64 * scale).round() as u32).max(1);
+    let resized = image::imageops::resize(&src, dw, dh, image::imageops::FilterType::Triangle);
+    if (dw, dh) == (w, h) {
+        return Ok(resized.into_raw());
+    }
+    let mut out = if fit == Fit::Blur {
+        let ratio = 96. / w.max(h) as f32;
+        let bg = cover(
+            ((w as f32 * ratio) as u32).max(1),
+            ((h as f32 * ratio) as u32).max(1),
+        );
+        image::imageops::resize(
+            &image::imageops::blur(&bg, 4.),
+            w,
+            h,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 255]))
+    };
+    image::imageops::replace(
+        &mut out,
+        &resized,
+        ((w - dw) / 2).into(),
+        ((h - dh) / 2).into(),
+    );
+    Ok(out.into_raw())
+}
+#[test]
+fn portrait_padding() {
+    let pixels = fit_frame(vec![255; 32], (4, 2), (4, 6), Fit::Pad).unwrap();
+    assert_eq!(&pixels[..4], &[0, 0, 0, 255]);
+    assert_eq!(&pixels[32..64], &[255; 32]);
+}
+
+#[test]
+fn framing_modes() {
+    for mode in [Fit::Crop, Fit::Blur] {
+        let pixels = fit_frame(vec![255; 32], (4, 2), (4, 6), mode).unwrap();
+        assert_eq!(pixels.len(), 96);
+        assert!(pixels.iter().all(|v| *v > 250));
+    }
+}
+
+// Recompose after cropping/padding to avoid including captions in blurred backgrounds.
+#[derive(Default)]
+struct SubtitleOverlay {
+    key: V,
+    bitmap: image::RgbaImage,
+}
+impl SubtitleOverlay {
+    fn paint(&mut self, frame: &mut image::RgbaImage, raw: &V, text: &str) {
+        let (w, h) = frame.dimensions();
+        let (style, dw, dh, y) = subtitles::layout(raw, text, w, h);
+        if self.key != style {
+            let img = crate::render::text_image(&style, text);
+            self.bitmap = image::imageops::resize(
+                &img,
+                (img.width() as f32 * w as f32 / dw).round() as u32,
+                (img.height() as f32 * h as f32 / dh).round() as u32,
+                image::imageops::FilterType::Triangle,
+            );
+            self.key = style;
+        }
+        image::imageops::overlay(
+            frame,
+            &self.bitmap,
+            ((w - self.bitmap.width()) / 2) as i64,
+            ((0.5 + y) * h as f32 - self.bitmap.height() as f32 / 2.).round() as i64,
+        );
+    }
 }

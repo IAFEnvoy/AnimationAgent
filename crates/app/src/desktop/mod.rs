@@ -22,6 +22,7 @@ mod timeline_panel;
 mod tool_column;
 mod tool_icons;
 mod transport;
+mod waveform;
 pub(crate) mod workbench;
 mod workspace;
 mod workspace_layout;
@@ -142,7 +143,8 @@ fn anime_dialog() -> rfd::FileDialog {
 enum Finished {
     Import(crate::project::imports::Batch),
     Edit(Vec<(V, V)>),
-    Video(PathBuf),
+    Video(PathBuf, media::Encoder),
+    Batch(String),
     Preview(crate::project::share::Plan, bool),
     Shared(PathBuf),
 }
@@ -175,12 +177,15 @@ struct Studio {
     group: BTreeSet<String>,
     chat: chat::Chat,
     about_open: bool,
+    window_title: String,
     palette: commands::Palette,
     inspector_hidden: bool,
     player: transport::PreviewControls,
     timeline_script: bool,
     script_search: String,
     timeline_snap: bool,
+    scrub: playback::Scrub,
+    export_options: playback::ExportOptions,
     timeline_grid: bool,
     time: f32,
     playing: Option<(Instant, f32)>,
@@ -568,6 +573,34 @@ impl Studio {
     }
     fn work(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) -> Result<()> {
         self.poll_http(ui);
+        let title = if self.doc.p.is_null() {
+            "AnimationAgent".to_owned()
+        } else {
+            format!(
+                "{}{} — AnimationAgent",
+                st(&self.doc.p["meta"], "name"),
+                if self.doc.dirty() { " *" } else { "" }
+            )
+        };
+        if self.window_title != title {
+            ui.ctx()
+                .send_viewport_cmd(e::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
+        e::Panel::top("header")
+            .exact_size(workspace_layout::TOP_BAR_HEIGHT)
+            .frame(appearance::frame(appearance::CHROME, 12, 4))
+            .show(ui, |ui| {
+                if self.chat.busy()
+                    || self.worker.is_some()
+                    || self.importing.is_some()
+                    || self.source_editor.active()
+                {
+                    ui.disable()
+                }
+                self.top(ui)
+            })
+            .inner?;
         if self.source_tabs(ui)? {
             return Ok(());
         }
@@ -624,17 +657,8 @@ impl Studio {
                 self.begin_import(imports, false);
             }
         }
-        e::Panel::top("header")
-            .exact_size(workspace_layout::TOP_BAR_HEIGHT)
-            .frame(appearance::frame(appearance::CHROME, 12, 4))
-            .show(ui, |ui| {
-                if chatting {
-                    ui.disable()
-                }
-                self.top(ui)
-            })
-            .inner?;
-        let overlay_active = self.about_dialog(ui) || self.palette_ui(ui)?;
+        let overlay_active =
+            self.export_dialog(ui)? || self.about_dialog(ui) || self.palette_ui(ui)?;
         e::Panel::bottom("status")
             .exact_size(workspace_layout::STATUS_BAR_HEIGHT)
             .frame(appearance::frame(appearance::CHROME, 12, 2))
@@ -752,9 +776,17 @@ impl eframe::App for Studio {
             } else {
                 frame_nr
             };
-            if frame_nr == if is_menu { 30 } else { 3 }
-                && let Some(path) = std::env::var_os("ANIMATION_AGENT_CAPTURE")
-            {
+            let capture_export =
+                std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("export-dialog");
+            if capture_export && frame_nr == 1 {
+                self.export().expect("open export options");
+            }
+            let capture_now = if capture_export {
+                self.export_options.ready_for_capture() && !DONE.load(Ordering::SeqCst)
+            } else {
+                frame_nr == if is_menu { 30 } else { 3 }
+            };
+            if capture_now && let Some(path) = std::env::var_os("ANIMATION_AGENT_CAPTURE") {
                 ui.ctx().request_screenshot(move |image| {
                     let data: Vec<u8> = image.pixels().iter().flat_map(|p| p.to_array()).collect();
                     image::save_buffer(
@@ -869,7 +901,9 @@ fn launch(path: Option<&String>, pending_http: Option<(PathBuf, u16)>) -> Result
     }
     if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("inspector-script") {
         app.workspace.request(PanelId::Script);
-        app.doc.block = 1;
+        app.doc.block = 1.min(arr(app.doc.scene(), "script").len().saturating_sub(1));
+        app.setup = false;
+        app.time = 500.;
     }
     if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("inspector-layer")
         && let Some(layer) = app.doc.objs().iter().find(|layer| layer["type"] == "text")
@@ -930,6 +964,7 @@ fn launch(path: Option<&String>, pending_http: Option<(PathBuf, u16)>) -> Result
     let opts = eframe::NativeOptions {
         wgpu_options,
         viewport: e::ViewportBuilder::default()
+            .with_icon(appearance::icon())
             .with_inner_size(size)
             .with_min_inner_size([1000., 620.]),
         renderer: eframe::Renderer::Wgpu,
@@ -1122,7 +1157,10 @@ mod tests {
         });
         studio.progress.store(42, Ordering::Relaxed);
         studio.job_as(TaskKind::Speech, || {
-            Ok(Finished::Video(PathBuf::from("unexpected.mp4")))
+            Ok(Finished::Video(
+                PathBuf::from("unexpected.mp4"),
+                media::Encoder::Cpu,
+            ))
         });
         assert_eq!(studio.task.map(|task| task.kind), Some(TaskKind::Export));
         assert_eq!(studio.progress.load(Ordering::Relaxed), 42);

@@ -408,57 +408,31 @@ impl Studio {
             }
         }
     }
-    fn layout_bar(&mut self, ui: &mut Ui) {
-        e::Panel::top("workspace-bar")
-            .exact_size(DOCUMENT_BAR_HEIGHT)
-            .frame(appearance::frame(appearance::SURFACE, 10, 3))
-            .show(ui, |ui| {
-                if self.chat.busy() {
-                    ui.disable()
-                }
-                ui.horizontal_centered(|ui| {
-                    let left = !self.workspace.profile().hide_left;
-                    if ui.selectable_label(left, "左栏").clicked() {
-                        self.workspace.current().hide_left = left;
-                    }
-                    if ui
-                        .selectable_label(!self.workspace.profile().hide_timeline, "时间轴")
-                        .clicked()
-                    {
-                        let p = self.workspace.current();
-                        p.hide_timeline = !p.hide_timeline;
-                    }
-                    ui.separator();
-                    let name = format!(
-                        "{}{}",
-                        st(&self.doc.p["meta"], "name"),
-                        if self.doc.dirty() { " *" } else { "" }
-                    );
-                    ui.add_sized(
-                        [ui.available_width().min(225.), 22.],
-                        e::Label::new(R::new(name).color(appearance::ACCENT)).truncate(),
-                    )
-                    .on_hover_text(self.doc.path.display().to_string());
-                    if self.workspace.profile().layout.kind == WorkspaceKind::AssetEditing
-                        && ui.button("编辑源素材…").clicked()
-                        && let Err(err) = self.pick_source(false)
-                    {
-                        self.status = err.to_string();
-                    }
-                    ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                        let label = format!("{}  ▾", self.workspace.profile().name);
-                        ui.menu_button(label, |ui| {
-                            ui.with_layout(e::Layout::top_down(e::Align::Min), |ui| {
-                                self.workspace_menu(ui)
-                            });
-                        });
-                        ui.weak("工作区");
-                    });
+    pub(super) fn hide_timeline(&mut self) {
+        self.workspace.current().hide_timeline = true;
+    }
+    pub(super) fn workspace_selector(&mut self, ui: &mut Ui) {
+        if ui.available_width() < 90. {
+            return;
+        }
+        ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+            let name = &self.workspace.profile().name;
+            let limit = ((ui.available_width() - 35.) / 15.).clamp(3., 12.) as usize;
+            let mut label: String = name.chars().take(limit).collect();
+            if label.len() < name.len() {
+                label.push('…');
+            }
+            ui.menu_button(format!("{label}  ▾"), |ui| {
+                ui.with_layout(e::Layout::top_down(e::Align::Min), |ui| {
+                    self.workspace_menu(ui)
                 });
             });
+            if ui.available_width() > 55. {
+                ui.weak("工作区");
+            }
+        });
     }
     pub(super) fn workspace_ui(&mut self, ui: &mut Ui) -> Result<()> {
-        self.layout_bar(ui);
         self.workspace.current().hide_right = self.inspector_hidden;
         self.workspace.update();
         self.inspector_hidden = self.workspace.profile().hide_right;
@@ -659,7 +633,7 @@ impl Studio {
         let mut op = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            let width = (ui.available_width() - 30.).max(1.);
+            let width = (ui.available_width() - if s == Left { 56. } else { 30. }).max(1.);
             let strip = ui.allocate_ui_with_layout(
                 vec2(width, 26.),
                 e::Layout::left_to_right(e::Align::Center),
@@ -725,6 +699,17 @@ impl Studio {
                 ui.separator();
                 tab_menu(ui, active, &mut op, false);
             });
+            if s == Left {
+                ui.add_space((ui.available_width()-24.).max(0.));
+            }
+            if s == Left
+                && ui
+                    .add_enabled(!self.chat.busy(), e::Button::new("×").frame(false))
+                    .on_hover_text("收起左栏 · 从窗口菜单恢复")
+                    .clicked()
+            {
+                self.workspace.current().hide_left = true;
+            }
         });
         self.workspace.current().layout.dock_mut(s).groups[i].active = Some(active);
         if op.is_some() {

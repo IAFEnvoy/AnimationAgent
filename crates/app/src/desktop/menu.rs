@@ -133,12 +133,16 @@ impl Studio {
             })
             .ui(ui, |ui| -> Result<()> {
                 if ui.available_width() > 810. {
-                    appearance::play_mark(ui, 23.);
+                    appearance::logo(ui, 23.);
                     ui.label(R::new("AnimationAgent").strong().size(15.));
                     ui.add_space(5.);
                     ui.separator();
                 }
-                self.menu_groups(ui, smoke)
+                self.menu_groups(ui, smoke)?;
+                if !self.doc.p.is_null() {
+                    self.workspace_selector(ui);
+                }
+                Ok(())
             })
             .inner
     }
@@ -429,12 +433,7 @@ impl Studio {
             return false;
         }
         let response = e::Modal::new(e::Id::unique("about-animation-agent"))
-            .frame(e::Frame::popup(ui.style()).inner_margin(e::Margin {
-                left: 24,
-                right: 8,
-                top: 6,
-                bottom: 8,
-            }))
+            .frame(egui::Frame::window(&ui.ctx().global_style()))
             .show(ui.ctx(), |ui| {
                 let height = (ui.ctx().content_rect().height() - 130.).clamp(220., 440.);
                 ui.set_width(702.);
@@ -445,7 +444,7 @@ impl Studio {
                         e::Layout::top_down(e::Align::Min),
                         |ui| {
                             ui.add_space(12.);
-                            appearance::play_mark(ui, 58.);
+                            appearance::logo(ui, 58.);
                             ui.add_space(10.);
                             ui.heading(R::new("AnimationAgent").size(24.));
                             ui.colored_label(

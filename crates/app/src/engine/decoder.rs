@@ -63,11 +63,7 @@ fn entry() -> Result<abi::Decode> {
     Ok(local::aa_audio_decode_v1)
 }
 
-#[derive(Default)]
-struct Output {
-    samples: Vec<f32>,
-    rate: u32,
-}
+type Sink<'a> = dyn FnMut(&[f32], u32) -> Result<()> + 'a;
 unsafe extern "C" fn receive(ctx: *mut c_void, data: *const f32, count: usize, rate: u32) -> i32 {
     if ctx.is_null()
         || data.is_null()
@@ -79,18 +75,25 @@ unsafe extern "C" fn receive(ctx: *mut c_void, data: *const f32, count: usize, r
     }
     std::panic::catch_unwind(|| {
         // decode_v1 borrows the output exclusively and calls us synchronously.
-        let out = unsafe { &mut *ctx.cast::<Output>() };
-        if out.samples.try_reserve(count).is_err() {
-            return 1;
-        }
-        out.samples
-            .extend_from_slice(unsafe { std::slice::from_raw_parts(data, count) });
-        out.rate = rate;
-        0
+        let sink = unsafe { &mut *ctx.cast::<&mut Sink<'_>>() };
+        let data = unsafe { std::slice::from_raw_parts(data, count) };
+        i32::from(sink(data, rate).is_err())
     })
     .unwrap_or(1)
 }
-pub(super) fn decode(file: &Path) -> Result<(Vec<f32>, f64)> {
+pub(crate) fn decode(file: &Path) -> Result<(Vec<f32>, f64)> {
+    let mut samples = Vec::new();
+    let mut rate = 0;
+    stream_decode(file, &mut |data, hz| {
+        samples.try_reserve(data.len())?;
+        samples.extend_from_slice(data);
+        rate = hz;
+        Ok(())
+    })?;
+    ensure!(rate > 0 && !samples.is_empty(), "解码器未返回音频数据");
+    Ok((samples, rate as f64))
+}
+pub(crate) fn stream_decode(file: &Path, mut output: &mut Sink<'_>) -> Result<()> {
     #[cfg(windows)]
     let path = {
         use std::os::windows::ffi::OsStrExt;
@@ -103,7 +106,7 @@ pub(super) fn decode(file: &Path) -> Result<(Vec<f32>, f64)> {
         .encode_utf16()
         .collect::<Vec<_>>();
     let decode = entry()?;
-    let mut output = Output::default();
+
     let mut error = [0u8; 1024];
     // All buffers live until the synchronous call completes.
     let status = unsafe {
@@ -123,9 +126,5 @@ pub(super) fn decode(file: &Path) -> Result<(Vec<f32>, f64)> {
         file.display(),
         String::from_utf8_lossy(&error[..end])
     );
-    ensure!(
-        output.rate > 0 && !output.samples.is_empty(),
-        "解码器未返回音频数据"
-    );
-    Ok((output.samples, output.rate as f64))
+    Ok(())
 }

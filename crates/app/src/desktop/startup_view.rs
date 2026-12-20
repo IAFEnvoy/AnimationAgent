@@ -133,30 +133,7 @@ fn show_content(ui: &mut Ui, state: &State<'_>) -> Action {
 }
 
 fn brand(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(BRAND_LOGO_SIZE, BRAND_LOGO_SIZE), Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        13.,
-        appearance::SURFACE,
-        Stroke::new(1., appearance::LINE),
-        e::StrokeKind::Inside,
-    );
-    let text = ui.visuals().text_color();
-    let stroke = Stroke::new(2.4, text);
-    let apex = pos2(rect.center().x, rect.top() + 13.);
-    painter.line_segment([pos2(rect.left() + 15., rect.bottom() - 14.), apex], stroke);
-    painter.line_segment(
-        [apex, pos2(rect.right() - 15., rect.bottom() - 14.)],
-        stroke,
-    );
-    painter.line_segment(
-        [
-            pos2(rect.left() + 21., rect.bottom() - 23.),
-            pos2(rect.right() - 21., rect.bottom() - 23.),
-        ],
-        Stroke::new(2.4, appearance::ACCENT),
-    );
+    appearance::logo(ui, BRAND_LOGO_SIZE);
     ui.add_space(15.);
     ui.add(e::Label::new(R::new("AnimationAgent").size(28.).strong()).selectable(false));
     ui.add_space(3.);

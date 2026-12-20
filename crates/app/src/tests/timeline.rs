@@ -218,3 +218,20 @@ fn mouth_pins_only_the_nested_symbol_clock() {
         assert!(image["animations"]["xfl"]["aaClock"][0]["mode"].is_null());
     }
 }
+
+#[test]
+fn voice_motion_is_additive_and_scoped_to_active_speaker() {
+    let mut s = json!({"setup":{"objects":[{"id":"a","x":10,"scaleY":2,"extraInfo":{"modelId":"m"}},{"id":"b","x":20}]},"script":[{"type":"dialogue","instanceId":"a","ttsConfig":{"audioPath":"test.wav","duration":200,"aaPerformance":{"modelId":"m","target":"a","audioPath":"test.wav","keys":[[0,0,0,1,1,0,1],[100,6,0,1,1.5,90,1],[200,0,0,1,1,0,1]]}}}]});
+    let frame = |s: &V, t, setup| {
+        crate::timeline::evaluate(std::path::Path::new("."), &json!({}), s, t, setup).objects
+    };
+    let objects = frame(&s, 50., false);
+    assert_eq!(objects[0]["x"], 13.);
+    assert_eq!(objects[0]["scaleY"], 2.5);
+    assert!((objects[0]["rotation"].as_f64().unwrap() - std::f64::consts::FRAC_PI_4).abs() < 1e-5);
+    assert_eq!(objects[1]["x"], 20);
+    assert_eq!(frame(&s, 50., true)[0]["x"], 10);
+    assert_eq!(frame(&s, 200., false)[0]["x"], 10);
+    s["script"][0]["ttsConfig"]["audioPath"] = json!("new.wav");
+    assert_eq!(frame(&s, 50., false)[0]["x"], 10);
+}

@@ -64,6 +64,9 @@ pub fn slots(b: &V) -> Vec<(f32, String)> {
     v.extend([(d - pad, String::new()), (d, String::new())]);
     v
 }
+
+#[path = "subtitles.rs"]
+pub mod subtitles;
 pub fn action_times(b: &V, a: &V) -> (f32, f32) {
     let v = slots(b);
     let start = (n(a, "slotIndex", 0.) as usize).min(v.len() - 2);
@@ -521,6 +524,8 @@ pub struct Frame {
     pub objects: Vec<V>,
     pub camera: V,
     pub subtitle: String,
+    #[serde(default)]
+    pub subtitle_style: V,
     pub time: f32,
 }
 pub(crate) fn world_transform(objects: &[V], mut index: usize) -> crate::render::Aff {
@@ -540,25 +545,22 @@ pub(crate) fn world_transform(objects: &[V], mut index: usize) -> crate::render:
     world
 }
 
-fn speech_clock(root: &std::path::Path, b: &V, local: f32) -> Option<f32> {
-    if b["type"] == "action" {
-        return None;
-    }
+pub fn speech_timing(root: &std::path::Path, b: &V) -> Option<std::rc::Rc<V>> {
     let url = st(&b["ttsConfig"], "audioPath");
     if url.is_empty() {
-        return Some(local);
+        return None;
     }
     let path = std::path::Path::new(url).with_extension("timing.json");
     let side = crate::render::resolve(root, path.to_str().unwrap_or("")).ok();
     let cached = side.is_some();
     let Some(file) = side.or_else(|| crate::render::resolve(root, url).ok()) else {
-        return Some(local);
+        return None;
     };
-    type Cache = Option<(std::path::PathBuf, std::time::SystemTime, V)>;
+    type Cache = Option<(std::path::PathBuf, std::time::SystemTime, std::rc::Rc<V>)>;
     thread_local! {static CACHE: std::cell::RefCell<Cache>=const{std::cell::RefCell::new(None)};}
     CACHE.with_borrow_mut(|cache| {
         let Ok(time) = std::fs::metadata(&file).and_then(|m| m.modified()) else {
-            return Some(local);
+            return None;
         };
         if cache
             .as_ref()
@@ -572,19 +574,21 @@ fn speech_clock(root: &std::path::Path, b: &V, local: f32) -> Option<f32> {
                 crate::media::analyze(&file, url).ok()
             }
             .unwrap_or(V::Null);
-            *cache = Some((file, time, data));
+            *cache = Some((file, time, std::rc::Rc::new(data)));
         }
-        let data = &cache.as_ref()?.2;
-        let Some(parts) = data["animationSpeechSegments"]
-            .as_array()
-            .or_else(|| data["speechSegments"].as_array())
-        else {
-            return Some(local);
-        };
-        parts.iter().find_map(|seg| {
-            let start = n(seg, "startMs", 0.);
-            (local >= start && local < n(seg, "endMs", 0.)).then_some(local - start)
-        })
+        Some(cache.as_ref()?.2.clone())
+    })
+}
+fn speech_clock(data: &V, local: f32) -> Option<f32> {
+    let Some(parts) = data["animationSpeechSegments"]
+        .as_array()
+        .or_else(|| data["speechSegments"].as_array())
+    else {
+        return Some(local);
+    };
+    parts.iter().find_map(|seg| {
+        let start = n(seg, "startMs", 0.);
+        (local >= start && local < n(seg, "endMs", 0.)).then_some(local - start)
     })
 }
 pub fn evaluate(root: &std::path::Path, p: &V, s: &V, t: f32, setup: bool) -> Frame {
@@ -598,6 +602,7 @@ pub fn evaluate_with(
     setup: bool,
     registry: &crate::effects::Registry,
 ) -> Frame {
+    let mut performance = None;
     let mut mouth = ("", "rest", None);
     let mut speech = None;
     let mut objects = arr(&s["setup"], "objects").to_vec();
@@ -618,7 +623,13 @@ pub fn evaluate_with(
             }
             let dur = duration(b);
             if local < dur {
-                speech = speech_clock(root, b, local);
+                let timing = speech_timing(root, b);
+                let data = timing.as_deref().unwrap_or(&V::Null);
+                speech = if b["type"] == "action" {
+                    None
+                } else {
+                    speech_clock(data, local)
+                };
                 let speaker = st(b, "instanceId").to_string();
                 if b["type"] == "dialogue" {
                     let keys = arr(&b["ttsConfig"], "aaLipKeys");
@@ -631,13 +642,21 @@ pub fn evaluate_with(
                             .unwrap_or("rest")
                     };
                     mouth = (st(b, "instanceId"), pose, speech);
+                    let cfg = &b["ttsConfig"];
+                    let layer = &cfg["aaPerformance"];
+                    if !speaker.is_empty()
+                        && layer["target"] == speaker
+                        && cfg["audioPath"].is_string()
+                        && layer["audioPath"] == cfg["audioPath"]
+                        && let Some(&idx) = lookup.get(&speaker)
+                        && st(layer, "modelId") == st(&objects[idx]["extraInfo"], "modelId")
+                    {
+                        performance = Some((idx, layer, local));
+                    }
                 }
-                subtitle = slots(b)
-                    .into_iter()
-                    .rev()
-                    .find(|(x, _)| *x <= local)
-                    .map(|(_, v)| v)
-                    .unwrap_or_default();
+                if s["aaSubtitles"]["enabled"] != false {
+                    subtitle = subtitles::at(b, data, local);
+                }
                 if !speaker.is_empty() {
                     let affected = objects
                         .iter()
@@ -809,6 +828,9 @@ pub fn evaluate_with(
             registry,
         );
     }
+    if let Some((idx, layer, ms)) = performance {
+        apply_performance(&mut objects[idx], layer, ms);
+    }
     for binding in mouths {
         binding.apply(&mut objects[binding.layer]);
     }
@@ -818,6 +840,7 @@ pub fn evaluate_with(
         objects,
         camera,
         subtitle,
+        subtitle_style: s["aaSubtitles"].clone(),
         time: t,
     }
 }
@@ -1022,4 +1045,41 @@ fn order_layers(objects: &mut [V], setup: &V) {
             .partial_cmp(&paths[st(r, "id")])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+}
+
+// Generated dialogue motion is a transient offset after authored tracks.
+fn apply_performance(o: &mut V, layer: &V, ms: f32) {
+    let keys = arr(layer, "keys");
+    let time = |k: &V| k[0].as_f64().unwrap_or(-1.) as f32;
+    let i = keys.partition_point(|k| time(k) <= ms);
+    if i == 0 || i == keys.len() {
+        return;
+    }
+    let (a, b) = (&keys[i - 1], &keys[i]);
+    let dt = time(b) - time(a);
+    if dt <= 0. {
+        return;
+    }
+    let u = (ms - time(a)) / dt;
+    let mut vals = [0f32; 6];
+    for (j, x) in vals.iter_mut().enumerate() {
+        let (Some(l), Some(r)) = (a[j + 1].as_f64(), b[j + 1].as_f64()) else {
+            return;
+        };
+        *x = (l + (r - l) * u as f64) as f32;
+        if !x.is_finite() {
+            return;
+        }
+    }
+    let [dx, dy, sx, sy, angle, alpha] = vals;
+    for (k, delta) in [("x", dx), ("y", dy), ("rotation", angle.to_radians())] {
+        o[k] = json!(n(o, k, 0.) + delta);
+    }
+    for (k, factor) in [
+        ("scaleX", sx),
+        ("scaleY", sy),
+        ("alpha", alpha.clamp(0., 1.)),
+    ] {
+        o[k] = json!(n(o, k, 1.) * factor);
+    }
 }

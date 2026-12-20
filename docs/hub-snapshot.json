@@ -1,0 +1,315 @@
+[
+  {
+    "id": "gradium/phonon-voices",
+    "revision": "48cc4f312168a83651a71485b58640f09ad4bc36",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 87318269,
+    "files": 2373,
+    "examples": []
+  },
+  {
+    "id": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+    "revision": "5d83992436eae1d760afd27aff78a71d676296fc",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 2516106051,
+    "files": 13,
+    "examples": [
+      "merges.txt",
+      "model.safetensors",
+      "speech_tokenizer/model.safetensors",
+      "vocab.json"
+    ]
+  },
+  {
+    "id": "Edge0/Audio8-TTS-Preview-0.1b",
+    "revision": "8c837020ab800498834038363dea06757872afda",
+    "license_tag": "other",
+    "repo_bytes": 1696349360,
+    "files": 18,
+    "examples": [
+      "codec.pth",
+      "model.safetensors",
+      "tokenizer.json"
+    ]
+  },
+  {
+    "id": "n4ze3m/tiny-voca",
+    "revision": "5fe06641d0afecb3c04bc9faca2cf64d9b2b1600",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 112904754,
+    "files": 29,
+    "examples": [
+      "gguf/tiny-voca-f16.gguf",
+      "gguf/tiny-voca-js.gguf",
+      "gguf/tiny-voca-orig.gguf",
+      "gguf/tiny-voca-q4_0.gguf",
+      "gguf/tiny-voca-q8_0.gguf",
+      "onnx/model.onnx"
+    ]
+  },
+  {
+    "id": "kingfang008/BonFrame-JoyVASA-ONNX",
+    "revision": "521946da4e2d155626ccc5cec4939f2fe134e74c",
+    "license_tag": "mit",
+    "repo_bytes": 412032759,
+    "files": 7,
+    "examples": [
+      "joyvasa_audio_feat.onnx",
+      "joyvasa_denoise_step.onnx"
+    ]
+  },
+  {
+    "id": "Zyphra/ZONOS3-Mini",
+    "revision": "8843977b1f3340c2bd8d7082692809ad5189e33c",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 32736942449,
+    "files": 377,
+    "examples": [
+      "assets/zonos3_mini_arloop_animated.gif",
+      "assets/zonos3_mini_hero.webp",
+      "autoencoder/generator.pt",
+      "autoencoder/heads/full_mr/step_0050000.pt",
+      "autoencoder/heads/keep2_plain/step_0050000.pt",
+      "autoencoder/teacher/model.safetensors"
+    ]
+  },
+  {
+    "id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+    "revision": "0c0e3051f131929182e2c023b9537f8b1c68adfe",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 4520218951,
+    "files": 13,
+    "examples": [
+      "merges.txt",
+      "model.safetensors",
+      "speech_tokenizer/model.safetensors",
+      "vocab.json"
+    ]
+  },
+  {
+    "id": "Edge0/Audio8-TTS-Realistic-Air",
+    "revision": "6bf7a980759d8022a66922ee975dab99229a2dd9",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 6328743715,
+    "files": 34,
+    "examples": [
+      "codec.pth",
+      "llama-cpp/models/audio8-realistic-codec-f32.gguf",
+      "llama-cpp/models/codebook_embeddings.f32",
+      "llama-cpp/models/fast-f32.gguf",
+      "llama-cpp/models/slow-f32.gguf",
+      "model.safetensors"
+    ]
+  },
+  {
+    "id": "ByteDance/LatentSync-1.6",
+    "revision": "c42c7e6c8e9c213626389fa7d9a3c444b8536353",
+    "license_tag": "openrail++",
+    "repo_bytes": 9635785477,
+    "files": 13,
+    "examples": [
+      "auxiliary/i3d_torchscript.pt",
+      "auxiliary/koniq_pretrained.pkl",
+      "auxiliary/sfd_face.pth",
+      "auxiliary/syncnet_v2.model",
+      "auxiliary/vgg16-397923af.pth",
+      "auxiliary/vit_g_hybrid_pt_1200e_ssv2_ft.pth"
+    ]
+  },
+  {
+    "id": "OmniAvatar/OmniAvatar-14B",
+    "revision": "98c30bd8dc922a3f3a36a4b16d7dd3ee957818cc",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 1237651552,
+    "files": 4,
+    "examples": [
+      "pytorch_model.pt"
+    ]
+  },
+  {
+    "id": "Wan-AI/Wan2.2-S2V-14B",
+    "revision": "dab4e9c55bbe4c8c4d03db1c2c98c7f0ac9c454b",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 49148820007,
+    "files": 49,
+    "examples": [
+      "Wan2.1_VAE.pth",
+      "assets/471504690-b63bfa58-d5d7-4de6-a1a2-98970b06d9a7.mp4",
+      "diffusion_pytorch_model-00001-of-00004.safetensors",
+      "diffusion_pytorch_model-00002-of-00004.safetensors",
+      "diffusion_pytorch_model-00003-of-00004.safetensors",
+      "diffusion_pytorch_model-00004-of-00004.safetensors"
+    ]
+  },
+  {
+    "id": "joeygambino/joyai-echo-ltx25-echoVid-comfy-native",
+    "revision": "451347f338776a9eafd167fbe0de69245fa7d1d2",
+    "license_tag": "other",
+    "repo_bytes": 304175023157,
+    "files": 26,
+    "examples": [
+      "LTX25dist-echoVid-070T30-v2-DiT-bf16.safetensors",
+      "LTX25dist-echoVid-070T30-v2-DiT-comfy-fp8.safetensors",
+      "LTX25dist-echoVid-070T30-v2-DiT-comfy-int8.safetensors",
+      "LTX25dist-echoVid-070T30-v2-DiT-comfy-mix4x8-13.8GB.safetensors",
+      "LTX25dist-echoVid-070T30-v2-DiT-comfy-mix4x8-17.0GB.safetensors",
+      "LTX25dist-echoVid-070T30-v2-DiT-comfy-nvfp4.safetensors"
+    ]
+  },
+  {
+    "id": "csukuangfj/vits-zh-aishell3",
+    "revision": "ae95e353daa4b3fa413d5ec298532a1ae37300cc",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 821977160,
+    "files": 12,
+    "examples": [
+      "G_AISHELL.pth",
+      "lexicon.txt",
+      "rule.far",
+      "vits-aishell3.int8.onnx",
+      "vits-aishell3.onnx"
+    ]
+  },
+  {
+    "id": "Qwen/Qwen3-ForcedAligner-0.6B",
+    "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 1840072459,
+    "files": 10,
+    "examples": [
+      "merges.txt",
+      "model.safetensors",
+      "vocab.json"
+    ]
+  },
+  {
+    "id": "Noir-Lime/qwen3-forced-aligner-0.6b-onnx-int8",
+    "revision": "1dcfbd142439a6db04a539868c712ca9bcbc3703",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 1131765777,
+    "files": 9,
+    "examples": [
+      "audio-conv.onnx",
+      "audio-encoder.onnx",
+      "embed-tokens.safetensors",
+      "qwen3-forced-aligner-smoothquant.safetensors",
+      "text-decoder.onnx",
+      "tokenizer.json"
+    ]
+  },
+  {
+    "id": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+    "revision": "85e237c12c027371202489a0ec509ded67b5e4b5",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 2498388392,
+    "files": 13,
+    "examples": [
+      "merges.txt",
+      "model.safetensors",
+      "speech_tokenizer/model.safetensors",
+      "vocab.json"
+    ]
+  },
+  {
+    "id": "BadToBest/EchoMimicV2",
+    "revision": "8648078a20057a7cdff6ccd6e91251fe19210533",
+    "license_tag": null,
+    "repo_bytes": 11162423508,
+    "files": 8,
+    "examples": [
+      "denoising_unet.pth",
+      "denoising_unet_acc.pth",
+      "motion_module.pth",
+      "motion_module_acc.pth",
+      "pose_encoder.pth",
+      "reference_unet.pth"
+    ]
+  },
+  {
+    "id": "guoyww/animatediff",
+    "revision": "fdfe36afa161e51b3e9c24022b0e368d59e7345e",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 12487870137,
+    "files": 18,
+    "examples": [
+      "mm_sd_v14.ckpt",
+      "mm_sd_v15.ckpt",
+      "mm_sd_v15_v2.ckpt",
+      "mm_sdxl_v10_beta.ckpt",
+      "v2_lora_PanLeft.ckpt",
+      "v2_lora_PanRight.ckpt"
+    ]
+  },
+  {
+    "id": "TencentARC/MotionCtrl",
+    "revision": "475b66ef80e0d77752cbade485bb56171340071a",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 22625141913,
+    "files": 7,
+    "examples": [
+      "motionctrl.pth",
+      "motionctrl_animatediff_cmcm.ckpt",
+      "motionctrl_animatediff_omcm.ckpt",
+      "motionctrl_svd.ckpt",
+      "motionctrl_videocrafter2_cmcm.ckpt"
+    ]
+  },
+  {
+    "id": "gradium/phonon-40m-multilingual",
+    "revision": "6cd789ef4d045ecaaf164e8c49483f90f7346c48",
+    "license_tag": "cc-by-nc-4.0",
+    "repo_bytes": 257580983,
+    "files": 14,
+    "examples": [
+      "model.q4k.gguf",
+      "model.q8.gguf",
+      "model.safetensors"
+    ]
+  },
+  {
+    "id": "onnx-community/Qwen3-TTS-12Hz-0.6B-Base",
+    "revision": "2b18c0a044a190e35f1a907779aa51cda0fb1fff",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 22766996105,
+    "files": 79,
+    "examples": [
+      "cpu_fp16/code_predictor.onnx",
+      "cpu_fp16/codec_embed.onnx",
+      "cpu_fp16/residual_embed.onnx",
+      "cpu_fp16/speaker_encoder.onnx",
+      "cpu_fp16/talker.onnx",
+      "cpu_fp16/talker_cache.onnx"
+    ]
+  },
+  {
+    "id": "kandinskylab/Kandinsky-S2V-1.0-Lite",
+    "revision": "9da9bc4c331e296b5bbb7c5e6d8405bfd8d8ba45",
+    "license_tag": "mit",
+    "repo_bytes": 4535897705,
+    "files": 5,
+    "examples": [
+      "model/kandinsky_s2v_lite.safetensors"
+    ]
+  },
+  {
+    "id": "kandinskylab/Kandinsky-S2V-1.0-Pro",
+    "revision": "34145a8ce737a91da5ecb5321e66ee2405ef384d",
+    "license_tag": "mit",
+    "repo_bytes": 42728768185,
+    "files": 5,
+    "examples": [
+      "model/kandinsky_s2v_pro.safetensors"
+    ]
+  },
+  {
+    "id": "jackyqs/vits-aishell3-175-chinese",
+    "revision": "ad52550464979611a94b8b427fa81f0579f4ef5b",
+    "license_tag": "apache-2.0",
+    "repo_bytes": 1038828327,
+    "files": 5,
+    "examples": [
+      "D_AISHELL.pth",
+      "G_AISHELL.pth"
+    ]
+  }
+]

@@ -22,7 +22,8 @@ try {
     foreach ($rel in 'tools\ffmpeg.exe','licenses\COPYING.GPLv3','licenses\ffmpeg-license.txt','licenses\ffmpeg-build.txt') {
         if ((Test-Path -LiteralPath (Join-Path $dest $rel)) -ne $bundled) { throw "安装包与预期不符 $rel" }
     }
-    $decoder = if ($bundled) { "$dest\tools\ffmpeg.exe" } else { (Get-Command ffmpeg.exe -CommandType Application).Source }
+    # The bundled exporter deliberately omits H.264 decoding.
+    $decoder = (Get-Command ffmpeg.exe -CommandType Application).Source
     Write-Host "验证编码器 $decoder"
     Write-Host "文件一致 $($manifest.Count)"
     $env:LOCALAPPDATA=Join-Path $work 'user'

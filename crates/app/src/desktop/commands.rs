@@ -283,7 +283,7 @@ const ENTRIES: &[Entry] = &[
     Entry {
         id: Command::Export,
         group: "文件",
-        name: "导出本集 (.mp4)…",
+        name: "导出视频 (MP4 / MOV)…",
         keywords: "export render 视频",
         shortcut: None,
     },
@@ -511,79 +511,82 @@ impl Studio {
             .filter(|item| item.id.available(self))
             .collect::<Vec<_>>();
         let state = &mut self.palette;
-        let response = e::Modal::new(e::Id::unique("command-palette")).show(ctx, |ui| {
-            ui.set_width(460.);
-            ui.heading("快速命令");
-            ui.weak("输入中文或关键词，快速执行操作");
-            for event in ui.input(|i| i.events.clone()) {
-                match event {
-                    e::Event::Ime(e::ImeEvent::Preedit { text, .. }) => {
-                        state.composing = !text.is_empty()
+        let response = e::Modal::new(e::Id::unique("command-palette"))
+            .frame(egui::Frame::window(&ctx.global_style()))
+            .show(ctx, |ui| {
+                ui.set_width(460.);
+                ui.heading("快速命令");
+                ui.weak("输入中文或关键词，快速执行操作");
+                for event in ui.input(|i| i.events.clone()) {
+                    match event {
+                        e::Event::Ime(e::ImeEvent::Preedit { text, .. }) => {
+                            state.composing = !text.is_empty()
+                        }
+                        e::Event::Ime(e::ImeEvent::Commit(_)) => state.composing = false,
+                        _ => {}
                     }
-                    e::Event::Ime(e::ImeEvent::Commit(_)) => state.composing = false,
-                    _ => {}
                 }
-            }
-            let (up, down, enter) = if state.composing {
-                (false, false, false)
-            } else {
-                ui.input_mut(|i| {
-                    (
-                        i.consume_key(e::Modifiers::NONE, e::Key::ArrowUp),
-                        i.consume_key(e::Modifiers::NONE, e::Key::ArrowDown),
-                        i.consume_key(e::Modifiers::NONE, e::Key::Enter),
-                    )
-                })
-            };
-            let search = ui.add(
-                e::TextEdit::singleline(&mut state.query)
-                    .hint_text("例如：导入 FLA、保存、Agent 设置")
-                    .desired_width(f32::INFINITY),
-            );
-            if std::mem::take(&mut state.focus_search) {
-                search.request_focus();
-            }
-            let filtered = available
-                .iter()
-                .filter(|item| matches(item, &state.query))
-                .collect::<Vec<_>>();
-            if search.changed() {
-                state.index = 0;
-            }
-            let len = filtered.len();
-            state.index = navigate(state.index, len, up, down);
-            let mut selected = enter
-                .then(|| filtered.get(state.index).map(|entry| entry.id))
-                .flatten();
-            ui.separator();
-            e::ScrollArea::vertical()
-                .id_salt("command-results")
-                .max_height(278.)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if len == 0 {
-                        ui.weak("没有匹配的可用命令");
-                    }
-                    for (i, item) in filtered.iter().enumerate() {
-                        let mut row = e::Button::new(format!("{}  /  {}", item.group, item.name))
-                            .selected(state.index == i)
-                            .min_size(vec2(ui.available_width(), 28.));
-                        if let Some(shortcut) = item.shortcut {
-                            row = row.shortcut_text(ctx.format_shortcut(&shortcut));
+                let (up, down, enter) = if state.composing {
+                    (false, false, false)
+                } else {
+                    ui.input_mut(|i| {
+                        (
+                            i.consume_key(e::Modifiers::NONE, e::Key::ArrowUp),
+                            i.consume_key(e::Modifiers::NONE, e::Key::ArrowDown),
+                            i.consume_key(e::Modifiers::NONE, e::Key::Enter),
+                        )
+                    })
+                };
+                let search = ui.add(
+                    e::TextEdit::singleline(&mut state.query)
+                        .hint_text("例如：导入 FLA、保存、Agent 设置")
+                        .desired_width(f32::INFINITY),
+                );
+                if std::mem::take(&mut state.focus_search) {
+                    search.request_focus();
+                }
+                let filtered = available
+                    .iter()
+                    .filter(|item| matches(item, &state.query))
+                    .collect::<Vec<_>>();
+                if search.changed() {
+                    state.index = 0;
+                }
+                let len = filtered.len();
+                state.index = navigate(state.index, len, up, down);
+                let mut selected = enter
+                    .then(|| filtered.get(state.index).map(|entry| entry.id))
+                    .flatten();
+                ui.separator();
+                e::ScrollArea::vertical()
+                    .id_salt("command-results")
+                    .max_height(278.)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if len == 0 {
+                            ui.weak("没有匹配的可用命令");
                         }
-                        let response = ui.add(row);
-                        if response.clicked() {
-                            selected = Some(item.id);
+                        for (i, item) in filtered.iter().enumerate() {
+                            let mut row =
+                                e::Button::new(format!("{}  /  {}", item.group, item.name))
+                                    .selected(state.index == i)
+                                    .min_size(vec2(ui.available_width(), 28.));
+                            if let Some(shortcut) = item.shortcut {
+                                row = row.shortcut_text(ctx.format_shortcut(&shortcut));
+                            }
+                            let response = ui.add(row);
+                            if response.clicked() {
+                                selected = Some(item.id);
+                            }
+                            if i == state.index && (up || down || search.changed()) {
+                                response.scroll_to_me(None);
+                            }
                         }
-                        if i == state.index && (up || down || search.changed()) {
-                            response.scroll_to_me(None);
-                        }
-                    }
-                });
-            ui.separator();
-            ui.weak("↑ ↓ 选择    Enter 执行    Esc 关闭");
-            selected
-        });
+                    });
+                ui.separator();
+                ui.weak("↑ ↓ 选择    Enter 执行    Esc 关闭");
+                selected
+            });
         if response.inner.is_some() || (!self.palette.composing && response.should_close()) {
             self.palette = Palette::default();
         }

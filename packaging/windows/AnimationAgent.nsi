@@ -1,5 +1,7 @@
 Unicode True
 RequestExecutionLevel user
+!define MUI_ICON "${__FILEDIR__}\..\..\crates\app\assets\app.ico"
+!define MUI_UNICON "${MUI_ICON}"
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "x64.nsh"

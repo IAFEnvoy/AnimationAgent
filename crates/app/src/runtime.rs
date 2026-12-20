@@ -50,13 +50,16 @@ fn run(args: Vec<String>) -> Result<()> {
                 .unwrap_or(1)
                 .checked_sub(1)
                 .context("分集从 1 开始")?;
-            media::export(
+            let used = media::export(
                 doc.root(),
                 &doc.p,
                 &doc.p["episodes"][ep],
-                Path::new(args.get(2).context("缺少 MP4 目标路径")?),
+                Path::new(args.get(2).context("缺少视频目标路径")?),
                 Default::default(),
-            )
+                media::Settings::parse(args.get(4..).unwrap_or_default())?,
+            )?;
+            println!("已导出 · {}", used.label());
+            Ok(())
         }
         "share" | "estimate" => {
             let base = args.get(if mode == "share" { 3 } else { 2 }).map(Path::new);

@@ -3,6 +3,7 @@
 param(
     [string]$MakeNSIS,
     [string]$FFmpeg,
+    [ValidatePattern('^[a-zA-Z0-9-]*$')][string]$Suffix = '',
     [ValidateSet('Both','WithFFmpeg','NoFFmpeg')]
     [string]$Variant = 'Both',
     [switch]$Offline
@@ -23,7 +24,11 @@ try {
     }
     if (!$MakeNSIS) { throw '找不到 NSIS 3，请通过 -MakeNSIS 指定 makensis.exe。' }
     if ($Variant -ne 'NoFFmpeg') {
-        if (!$FFmpeg) { $FFmpeg = (Get-Command ffmpeg.exe).Source }
+        $pinned = !$FFmpeg
+        if ($pinned) {
+            $FFmpeg = "$PSScriptRoot\ffmpeg\ffmpeg.exe"
+            if ((Get-FileHash -LiteralPath $FFmpeg).Hash -ne '3cfe3189eb64a59404e2e658303e55076f359e92aa6d3ef46fd4d3119d7b7068') { throw '内置 FFmpeg 校验失败' }
+        }
         $FFmpeg = (Resolve-Path -LiteralPath $FFmpeg).Path
         $encoders = & $FFmpeg -hide_banner -encoders
         if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibx264\b') -or !($encoders -match '\baac\b')) {
@@ -71,17 +76,18 @@ try {
     # Snapshot the common payload before adding any encoder files.
     foreach ($edition in 'NoFFmpeg','WithFFmpeg') {
         if ($Variant -ne 'Both' -and $Variant -ne $edition) { continue }
-        $suffix = '-no-ffmpeg'
+        $editionSuffix = '-no-ffmpeg'
         if ($edition -eq 'WithFFmpeg') {
-            $suffix = '' # Keep existing release links valid.
+            $editionSuffix = '' # Keep existing release links valid.
             New-Item -ItemType Directory -Path "$stage\tools" | Out-Null
             Copy-Item -LiteralPath "$PSScriptRoot\COPYING.GPLv3" -Destination "$stage\licenses"
             Copy-Item -LiteralPath $FFmpeg -Destination "$stage\tools\ffmpeg.exe"
             & $FFmpeg -version | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
+            if ($pinned) { Get-Content -LiteralPath "$PSScriptRoot\ffmpeg\versions.txt" | Add-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt" }
             & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-license.txt"
         }
         $remove = Join-Path $build 'remove.nsh'
-        $output = Join-Path $dist "AnimationAgent-$version-windows-x64$suffix-setup.exe"
+        $output = Join-Path $dist "AnimationAgent-$version-windows-x64$editionSuffix$Suffix-setup.exe"
         $files = Get-ChildItem -LiteralPath $stage -Recurse -File
         $lines = foreach ($file in $files) {
             $rel = [IO.Path]::GetRelativePath($stage,$file.FullName).Replace('$','$$')

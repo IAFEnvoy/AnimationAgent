@@ -90,7 +90,7 @@ impl Chat {
             .filter_map(|r| r.change.clone())
             .collect::<Vec<_>>();
         if !changes.is_empty() && !s.work {
-            t.note = "对话模式未应用修改。切换到工作模式后可重新发送。".into();
+            t.note = "只读权限下未应用修改。选择「可编辑」后可重新发送。".into();
             return Ok(0);
         }
         if !changes.is_empty() {
@@ -381,45 +381,6 @@ impl Studio {
             });
             ui.add_space(5.);
         }
-        ui.add_enabled_ui(!locked, |ui| {
-            let w = ui.available_width().min(174.);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.;
-                ui.add_space(((width - w) * 0.5).max(0.));
-                e::Frame::new()
-                    .fill(INK)
-                    .inner_margin(3.)
-                    .corner_radius(18.)
-                    .show(ui, |ui| {
-                        let session = chat.current();
-                        for (work, label, tip) in [
-                            (false, "对话", "只讨论，不修改工程"),
-                            (true, "工作", "允许直接修改场景，可用 Ctrl+Z 撤销"),
-                        ] {
-                            let selected = session.work == work;
-                            let mut btn = e::Button::new(R::new(label).color(if selected {
-                                C::WHITE
-                            } else {
-                                appearance::MUTED
-                            }))
-                            .corner_radius(14.)
-                            .stroke(Stroke::NONE);
-                            if selected {
-                                btn = btn.fill(C::from_rgb(63, 71, 84));
-                            } else {
-                                btn = btn.frame_when_inactive(false);
-                            }
-                            if ui
-                                .add_sized([(w - 6.) / 2., 26.], btn)
-                                .on_hover_text(tip)
-                                .clicked()
-                            {
-                                session.work = work;
-                            }
-                        }
-                    });
-            });
-        });
         let space =
             (ui.available_height() - if chat.error.is_empty() { 156. } else { 181. }).max(26.);
         let mut retry = None;
@@ -450,9 +411,8 @@ impl Studio {
                         "这段适合怎么运镜？",
                     ]
                 };
-                let count = (((space - 32.) / 34.).floor() as usize).clamp(1, 4);
-                ui.add_space((space - 32. - count as f32 * 34.).max(0.));
-                ui.weak("为你推荐");
+                let count = (((space - 10.) / 34.).floor() as usize).clamp(1, 4);
+                ui.add_space((space - 10. - count as f32 * 34.).max(0.));
                 for text in options.iter().take(count) {
                     if ui
                         .add(
@@ -587,8 +547,12 @@ impl Studio {
                     });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().combo_width = 20.;
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    let permission_width = 78.;
+                    let reserved = permission_width + 29. + 15.;
+                    let model_width = (w - reserved - 95.).clamp(0., 92.);
                     e::ComboBox::from_id_salt("agent-targets")
-                        .width((w * 0.49).max(30.))
+                        .width((w - reserved - model_width).max(30.))
                         .truncate()
                         .selected_text(&current)
                         .show_ui(ui, |ui| {
@@ -621,6 +585,20 @@ impl Studio {
                         })
                         .response
                         .on_hover_text(current);
+                    ui.add_enabled_ui(!locked, |ui| {
+                        let permission = &mut chat.current().work;
+                        e::ComboBox::from_id_salt("agent-permission")
+                            .width(permission_width)
+                            .selected_text(if *permission { "可编辑" } else { "只读" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(permission, false, "只读")
+                                    .on_hover_text("仅讨论和提供建议，不修改工程");
+                                ui.selectable_value(permission, true, "可编辑")
+                                    .on_hover_text("允许自动应用场景修改，可用 Ctrl+Z 撤销");
+                            })
+                            .response
+                            .on_hover_text("当前对话的工程编辑权限");
+                    });
                     ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
                         let enabled = busy || (!locked && !chat.current().draft.trim().is_empty());
                         let (rect, response) =

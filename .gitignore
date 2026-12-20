@@ -7,5 +7,10 @@
 *.aaproj.lock
 
 assets
+!crates/app/assets/
+crates/app/assets/*
+!crates/app/assets/app.ico
+!crates/app/assets/app.rc
+!crates/app/assets/logo.png
 vendor
 research

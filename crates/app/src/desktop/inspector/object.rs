@@ -98,8 +98,10 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                 num(ui, o, "zIndex", "层级", 1., -99999., 99999., 1.);
             });
         });
-        let count=crate::library::frame_count(&d.p,&d.objs()[i]);
-        crate::library::layer_mouth(ui,&mut d.scene_mut()["setup"]["objects"][i],count);
+        if let Some(cfg)=crate::library::layer_mouth(ui,&d.objs()[i],&d.p,d.root()) {
+            let o=&mut d.scene_mut()["setup"]["objects"][i];
+            if cfg.is_null(){o.as_object_mut().unwrap().remove("aaMouth");}else{o["aaMouth"]=cfg;}
+        }
     } else if tab == 1 {
         let names = d
             .objs()

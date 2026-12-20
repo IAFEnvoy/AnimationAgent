@@ -237,12 +237,22 @@ impl Renderer {
         }
         list.extend(open.into_iter().rev());
 
-        let mut subtitle = json!({"type":"text","content":f.subtitle,"width":1370,"height":125,"fontSize":44,"fontWeight":"bold","color":"#ffffff","stroke":"#101019","strokeThickness":3,"id":"_subtitle"});
-        if !f.subtitle.is_empty() {
+        let mut subtitle;
+        if self.deferred_subtitle.is_none()
+            && !f.subtitle.is_empty()
+            && f.subtitle_style["enabled"] != false
+        {
+            let (style, dw, dh, y) = crate::timeline::subtitles::layout(
+                &f.subtitle_style,
+                &f.subtitle,
+                self.target.width(),
+                self.target.height(),
+            );
+            subtitle = style;
             subtitle["x"] = json!(n(&f.camera, "x", 0.));
-            subtitle["y"] = json!(n(&f.camera, "y", 0.) + 0.397 / cam.4);
-            subtitle["scaleX"] = json!(1. / (cam.0 * 1456.));
-            subtitle["scaleY"] = json!(1. / (cam.4 * 819.));
+            subtitle["y"] = json!(n(&f.camera, "y", 0.) + y / cam.4);
+            subtitle["scaleX"] = json!(1. / (cam.0 * dw));
+            subtitle["scaleY"] = json!(1. / (cam.4 * dh));
             list.push(&subtitle);
         }
         let world = |o: &V| {

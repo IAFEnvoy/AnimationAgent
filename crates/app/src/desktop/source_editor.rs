@@ -186,18 +186,20 @@ impl Tab {
         }
         if self.confirm {
             let mut save = false;
-            e::Modal::new(e::Id::unique("source-close")).show(ui.ctx(), |ui| {
-                ui.heading("素材有未保存的编辑");
-                ui.label("原始文件不会被覆盖。");
-                ui.horizontal(|ui| {
-                    save = ui.button("保存副本并关闭").clicked();
-                    close = ui.button("放弃编辑").clicked();
-                    if ui.button("取消").clicked() {
-                        self.confirm = false;
-                    }
+            e::Modal::new(e::Id::unique("source-close"))
+                .frame(egui::Frame::window(&ui.ctx().global_style()))
+                .show(ui.ctx(), |ui| {
+                    ui.heading("素材有未保存的编辑");
+                    ui.label("原始文件不会被覆盖。");
+                    ui.horizontal(|ui| {
+                        save = ui.button("保存副本并关闭").clicked();
+                        close = ui.button("放弃编辑").clicked();
+                        if ui.button("取消").clicked() {
+                            self.confirm = false;
+                        }
+                    });
+                    ui.label(&self.notice);
                 });
-                ui.label(&self.notice);
-            });
             if save {
                 close = Self::save(editor)?.is_some()
             }
@@ -706,48 +708,66 @@ impl Source {
 }
 impl Studio {
     pub(super) fn source_tabs(&mut self, ui: &mut Ui) -> Result<bool> {
-        if self.source_editor.tabs.is_empty() {
+        if self.source_editor.tabs.is_empty() && self.doc.p.is_null() {
             return Ok(false);
         }
         let mut open = false;
+        let available = !self.chat.busy() && self.worker.is_none() && self.importing.is_none();
         let src = &mut self.source_editor;
         let old = src.selected;
-        e::Panel::top("source-tabs").exact_size(32.).show(ui, |ui| {
-            ui.add_enabled_ui(!src.busy() && !src.tabs.iter().any(|t| t.confirm), |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(src.selected.is_none(), "主工程")
-                        .clicked()
-                    {
-                        src.selected = None;
-                    }
-                    open = ui.button("＋ 打开素材").clicked();
-                    e::ScrollArea::horizontal().show(ui, |ui| {
+        e::Panel::top("source-tabs")
+            .exact_size(workspace_layout::DOCUMENT_BAR_HEIGHT)
+            .frame(appearance::frame(appearance::SURFACE, 10, 3))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(
+                    available && !src.busy() && !src.tabs.iter().any(|t| t.confirm),
+                    |ui| {
                         ui.horizontal(|ui| {
-                            for (i, t) in src.tabs.iter().enumerate() {
-                                let dirty =
-                                    if t.editor.as_ref().is_some_and(|x| x.view().is_dirty()) {
-                                        " *"
-                                    } else {
-                                        ""
-                                    };
-                                let name = t.path.file_name().unwrap_or_default().to_string_lossy();
-                                if ui
-                                    .selectable_label(
-                                        src.selected == Some(i),
-                                        format!("{name}{dirty}"),
-                                    )
-                                    .on_hover_text(t.path.display().to_string())
-                                    .clicked()
-                                {
-                                    src.selected = Some(i);
-                                }
+                            if ui
+                                .selectable_label(src.selected.is_none(), "主工程")
+                                .clicked()
+                            {
+                                src.selected = None;
                             }
+                            open = ui.button("＋ 打开素材").clicked();
+                            e::ScrollArea::horizontal()
+                                .scroll_bar_visibility(
+                                    e::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        for (i, t) in src.tabs.iter().enumerate() {
+                                            let dirty = if t
+                                                .editor
+                                                .as_ref()
+                                                .is_some_and(|x| x.view().is_dirty())
+                                            {
+                                                " *"
+                                            } else {
+                                                ""
+                                            };
+                                            let name = t
+                                                .path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy();
+                                            if ui
+                                                .selectable_label(
+                                                    src.selected == Some(i),
+                                                    format!("{name}{dirty}"),
+                                                )
+                                                .on_hover_text(t.path.display().to_string())
+                                                .clicked()
+                                            {
+                                                src.selected = Some(i);
+                                            }
+                                        }
+                                    });
+                                });
                         });
-                    });
-                });
+                    },
+                );
             });
-        });
         if old != src.selected {
             self.stop();
             ui.ctx().request_repaint();

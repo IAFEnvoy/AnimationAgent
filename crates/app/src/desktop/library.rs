@@ -12,7 +12,7 @@ use std::{fs, path::Path};
 
 #[path = "lip_ui.rs"]
 mod lip_ui;
-pub(crate) use lip_ui::{frame_count, layer_mouth, lip_track};
+pub(crate) use lip_ui::{layer_mouth, lip_track};
 
 fn images(project: &Path) -> Result<Vec<V>> {
     let Some(mut files) = rfd::FileDialog::new()
@@ -337,7 +337,7 @@ pub fn actors(ui: &mut Ui, d: &mut Document) -> Result<bool> {
                         if let Some(template) =
                             templates.iter().find(|t| t["id"] == model["characterId"])
                         {
-                            lip_ui::model_mouth(ui, model, template, &d.p);
+                            lip_ui::model_mouth(ui, model, template, &d.p, d.root());
                         }
                     });
                 }

@@ -1,3 +1,4 @@
+mod acting;
 use super::*;
 use crate::project::cast::{bind, on_stage, speaker_actor};
 pub fn script_panel(
@@ -83,6 +84,9 @@ pub(in crate::desktop) fn script_detail(
         })
         .collect::<Vec<_>>();
     let selected_actor = speaker_actor(d.scene(), &d.scene()["script"][idx]).to_owned();
+    egui::CollapsingHeader::new("字幕 · 自动生成与样式")
+        .default_open(std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("inspector-script"))
+        .show(ui, |ui| subtitle_panel(ui, d, idx));
     let blocks = d.scene_mut()["script"].as_array_mut().unwrap();
     let mut edited = false;
     let mut destination = idx;
@@ -229,17 +233,24 @@ pub(in crate::desktop) fn script_detail(
                     &std::fs::read(&src)?,
                     src.extension().unwrap().to_str().unwrap_or("wav"),
                 )?;
-                let (ms,keys) = media::record_timing(&root, &url)?;
+                let (ms, keys) = media::record_timing(&root, &url)?;
+                let previous = b["ttsConfig"]["aaPerformance"].clone();
                 b["ttsConfig"] = json!({"duration":ms,"audioPath":url,"aaLipKeys":keys});
+                if previous.is_object() {
+                    b["ttsConfig"]["aaPerformance"] = previous;
+                }
             }
             if let Some(s) = b["ttsConfig"]["audioPath"].as_str() {
                 let file = root.join(s).display().to_string();
                 ui.add(egui::Label::new(&file).truncate())
                     .on_hover_text(&file);
-                crate::library::lip_track(ui,&root,&mut b["ttsConfig"])?;
+                crate::library::lip_track(ui, &root, &mut b["ttsConfig"])?;
                 if ui.button("移除录音").clicked() {
                     b.as_object_mut().unwrap().remove("ttsConfig");
                 }
+            }
+            if b["type"] == "dialogue" {
+                acting::panel(ui, b, &root, &objs);
             }
             Ok(())
         })
@@ -515,4 +526,140 @@ pub(in crate::desktop) fn script_detail(
     });
     });
     Ok(tts)
+}
+
+fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
+    let mut v = subtitles::style(&d.scene()["aaSubtitles"]);
+    let before = v.clone();
+    check(ui, &mut v, "enabled", "本场景显示字幕并烧录到视频", true);
+    text(
+        ui,
+        &mut v,
+        "fontFamily",
+        "系统字体名称（留空自动选择）",
+        false,
+    );
+    ui.horizontal_wrapped(|ui| {
+        num(ui, &mut v, "fontSize", "字号", 44., 12., 110., 1.);
+        choice(
+            ui,
+            &mut v,
+            "fontWeight",
+            "字重",
+            &[("normal", "常规"), ("bold", "粗体")],
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        color(ui, &mut v, "color", "文字");
+        color(ui, &mut v, "stroke", "描边");
+    });
+    ui.horizontal_wrapped(|ui| {
+        num(ui, &mut v, "strokeThickness", "描边宽度", 3., 0., 10., 1.);
+        check(ui, &mut v, "dropShadow", "投影", false);
+    });
+    num(ui, &mut v, "margin", "底部留白 %", 5., 0., 60., 0.5);
+    if ui.small_button("恢复默认样式").clicked() {
+        v = subtitles::style(&V::Null);
+        v["enabled"] = before["enabled"].clone();
+    }
+    if v != before {
+        d.scene_mut()["aaSubtitles"] = v;
+    }
+    if ui.button("导出本场景 SRT…").clicked()
+        && let Some(path) = rfd::FileDialog::new()
+            .add_filter("SubRip", &["srt"])
+            .set_file_name("字幕.srt")
+            .save_file()
+    {
+        let result = std::fs::write(path, subtitles::srt(d.root(), d.scene()));
+        if let Err(err) = result {
+            rfd::MessageDialog::new()
+                .set_title("字幕导出失败")
+                .set_description(err.to_string())
+                .show();
+        }
+    }
+    ui.separator();
+    let b = &d.scene()["script"][idx];
+    if b["type"] == "action" {
+        ui.weak("演出片段不生成字幕");
+        return;
+    }
+    let manual = b["aaSubtitleCues"].is_array();
+    let timing = if manual {
+        None
+    } else {
+        speech_timing(d.root(), b)
+    };
+    let data = timing.as_deref().unwrap_or(&V::Null);
+    let mut cues = subtitles::cues(b, data);
+    let dur = duration(b);
+    if !manual {
+        ui.strong(if arr(data, "speechSegments").is_empty() {
+            "自动 · 按台词和时长估算"
+        } else {
+            "自动 · 按配音停顿对齐"
+        });
+        for c in &cues {
+            ui.label(format!(
+                "{:.2} – {:.2} s   {}",
+                n(c, "startMs", 0.) / 1000.,
+                n(c, "endMs", 0.) / 1000.,
+                st(c, "text")
+            ));
+        }
+        if ui.button("转为手动编辑").clicked() {
+            d.scene_mut()["script"][idx]["aaSubtitleCues"] = V::Array(cues);
+        }
+    } else {
+        ui.weak("手动字幕 · 相对片段起点（毫秒），不跟随配音更新");
+        if ui.button("清除手动修改，恢复自动").clicked() {
+            d.scene_mut()["script"][idx]
+                .as_object_mut()
+                .unwrap()
+                .remove("aaSubtitleCues");
+            return;
+        }
+        let mut prev = 0.;
+        let mut remove = None;
+        for i in 0..cues.len() {
+            let next = cues
+                .get(i + 1)
+                .map_or(dur, |c| n(c, "startMs", dur).min(dur));
+            let c = &mut cues[i];
+            ui.push_id(i, |ui| {
+                text(ui, c, "text", &format!("字幕 {}", i + 1), false);
+                ui.horizontal_wrapped(|ui| {
+                    num(
+                        ui,
+                        c,
+                        "startMs",
+                        "起",
+                        0.,
+                        prev,
+                        (n(c, "endMs", dur).min(dur) - 1.).max(prev),
+                        10.,
+                    );
+                    let min = n(c, "startMs", 0.) + 1.;
+                    num(ui, c, "endMs", "止", dur, min, next.max(min), 10.);
+                    if ui.small_button("删除").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+            prev = n(c, "endMs", dur);
+        }
+        if let Some(i) = remove {
+            cues.remove(i);
+        }
+        if ui
+            .add_enabled(prev < dur, egui::Button::new("末尾添加字幕"))
+            .clicked()
+        {
+            cues.push(json!({"text":"","startMs":prev,"endMs":dur}));
+        }
+        if arr(b, "aaSubtitleCues") != cues {
+            d.scene_mut()["script"][idx]["aaSubtitleCues"] = V::Array(cues);
+        }
+    }
 }
