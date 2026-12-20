@@ -1,8 +1,15 @@
 use super::*;
 use std::f32::consts::{PI, TAU};
 
-fn pose(el: Node, center: [f32; 2], pivot: [f32; 2]) -> V {
-    let transform = matrix(el).mul(Aff(1., 0., center[0], 0., 1., center[1]));
+fn pose(key: Key<'_>, center: [f32; 2], pivot: [f32; 2]) -> V {
+    let el = key.el;
+    // Keep the group editable, but place its children in timeline coordinates.
+    let place = if el.has_tag_name("DOMGroup") {
+        ID
+    } else {
+        key.matrix
+    };
+    let transform = place.mul(Aff(1., 0., center[0], 0., 1., center[1]));
     let mut v = json!({"transformOriginX":pivot[0],"transformOriginY":pivot[1]});
     transform.apply_to(&mut v);
     let a = child(el, "color")
@@ -114,7 +121,7 @@ impl Builder<'_> {
             .map_or([-center[0], -center[1]], |p| {
                 [num(p, "x", 0.) - center[0], num(p, "y", 0.) - center[1]]
             });
-        let base = pose(first.el, center, pivot);
+        let base = pose(first, center, pivot);
         o.as_object_mut()
             .unwrap()
             .extend(base.as_object().unwrap().clone());
@@ -122,7 +129,7 @@ impl Builder<'_> {
         let mut points = vec![];
         let mut last_angle = None;
         for (i, key) in keys.iter().enumerate() {
-            let mut v = pose(key.el, center, pivot);
+            let mut v = pose(*key, center, pivot);
             let mut angle = n(&v, "rotation", 0.);
             if let Some(prev) = last_angle {
                 let prev: f32 = prev;
@@ -200,8 +207,10 @@ impl Builder<'_> {
                     && i + 1 < keys.len()
                     && let Some(mut paths) = shape::guide(
                         key,
-                        matrix(key.el).xy(center[0] + pivot[0], center[1] + pivot[1]),
-                        matrix(keys[i + 1].el).xy(center[0] + pivot[0], center[1] + pivot[1]),
+                        key.matrix.xy(center[0] + pivot[0], center[1] + pivot[1]),
+                        keys[i + 1]
+                            .matrix
+                            .xy(center[0] + pivot[0], center[1] + pivot[1]),
                     )
                 {
                     self.spend(paths.iter().map(|p| arr(p, "points").len()).sum())?;

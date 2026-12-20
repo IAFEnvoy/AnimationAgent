@@ -1,32 +1,60 @@
 use super::*;
+use crate::project::cast::{bind, on_stage, speaker_actor};
 pub fn script_panel(
     ui: &mut Ui,
     d: &mut Document,
     voice: &mut u32,
     endpoint: &mut String,
 ) -> Result<bool> {
-    let mut tts = false;
-    ui.horizontal_wrapped(|ui| {
-        for (k, name) in [
+    add_menu(ui, d);
+    script_detail(ui, d, voice, endpoint)
+}
+
+pub(super) fn kind_label(block: &V) -> &'static str {
+    match st(block, "type") {
+        "dialogue" => "对白",
+        "action" => "演出",
+        _ => "旁白",
+    }
+}
+
+pub(super) fn add_menu(ui: &mut Ui, d: &mut Document) -> bool {
+    let mut added = false;
+    ui.menu_button("＋ 新建片段", |ui| {
+        for (kind, name) in [
             ("narration", "旁白"),
             ("dialogue", "对白"),
             ("action", "演出"),
         ] {
-            if ui.button(format!("＋ {name}")).clicked() {
-                let mut b = json!({"type":k,"id":uid(),"actions":[]});
-                if k == "action" {
-                    b["duration"] = json!(2000)
+            if ui.button(name).clicked() {
+                let mut block = json!({"type":kind,"id":uid(),"actions":[]});
+                if kind == "action" {
+                    block["duration"] = json!(2000);
                 } else {
-                    b["text"] = json!("");
+                    block["text"] = json!("");
                 }
-                if k == "dialogue" {
-                    b["instanceId"] = json!(d.object)
+                if kind == "dialogue" {
+                    block["instanceId"] = json!(d.object);
+                    let actor = speaker_actor(d.scene(), &block).to_owned();
+                    bind(&mut block, &actor, &d.object);
                 }
-                push(d.scene_mut(), "script", b);
+                push(d.scene_mut(), "script", block);
                 d.block = arr(d.scene(), "script").len() - 1;
+                added = true;
+                ui.close();
             }
         }
     });
+    added
+}
+
+pub(in crate::desktop) fn script_detail(
+    ui: &mut Ui,
+    d: &mut Document,
+    voice: &mut u32,
+    endpoint: &mut String,
+) -> Result<bool> {
+    let mut tts = false;
     let idx = d.block;
     let count = arr(d.scene(), "script").len();
     if idx >= count {
@@ -42,24 +70,57 @@ pub fn script_panel(
     let root = d.root().to_owned();
     let path = d.asset_path();
     let cam = d.scene()["setup"]["camera"].clone();
+    let actors = arr(&d.p, "actors")
+        .iter()
+        .map(|actor| {
+            let id = st(actor, "id");
+            let instance = on_stage(d.scene(), id).map_or("", |obj| st(obj, "id"));
+            (
+                id.to_owned(),
+                st(actor, "name").to_owned(),
+                instance.to_owned(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let selected_actor = speaker_actor(d.scene(), &d.scene()["script"][idx]).to_owned();
     let blocks = d.scene_mut()["script"].as_array_mut().unwrap();
-    let mut del = false;
+    let mut edited = false;
+    let mut destination = idx;
     ui.horizontal(|ui| {
-        ui.label(format!("第 {} 段", idx + 1));
-        if ui.button("上移").clicked() && idx > 0 {
-            blocks.swap(idx, idx - 1);
-            del = true;
-        }
-        if ui.button("下移").clicked() && idx + 1 < count {
-            blocks.swap(idx, idx + 1);
-            del = true;
-        }
-        if ui.button("删除").clicked() {
-            blocks.remove(idx);
-            del = true;
-        }
+        ui.strong(kind_label(&blocks[idx]));
+        ui.weak(format!("{:.2} 秒", duration(&blocks[idx]) / 1000.));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.menu_button("⋯", |ui| {
+                if ui
+                    .add_enabled(idx > 0, egui::Button::new("上移片段"))
+                    .clicked()
+                {
+                    destination = idx - 1;
+                    blocks.swap(idx, destination);
+                    edited = true;
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(idx + 1 < count, egui::Button::new("下移片段"))
+                    .clicked()
+                {
+                    destination = idx + 1;
+                    blocks.swap(idx, destination);
+                    edited = true;
+                    ui.close();
+                }
+                if ui.button("删除片段").clicked() {
+                    blocks.remove(idx);
+                    edited = true;
+                    ui.close();
+                }
+            })
+            .response
+            .on_hover_text("移动或删除片段");
+        });
     });
-    if del {
+    if edited {
+        d.block = destination;
         d.normalize();
         return Ok(false);
     }
@@ -68,10 +129,67 @@ pub fn script_panel(
         num(ui, b, "duration", "时长 ms", 2000., 10., 600000., 10.);
     } else {
         if b["type"] == "dialogue" {
-            let old = b["instanceId"].clone();
-            choice(ui, b, "instanceId", "说话人", &opts);
-            if old != b["instanceId"] {
-                b.as_object_mut().unwrap().remove("ttsConfig");
+            let old = st(b, "instanceId").to_owned();
+            let display = actors
+                .iter()
+                .find(|(id, _, _)| id == &selected_actor)
+                .map(|(_, name, _)| name.as_str())
+                .or_else(|| {
+                    opts.iter()
+                        .find(|(id, _)| *id == old)
+                        .map(|(_, name)| *name)
+                })
+                .unwrap_or("未指定");
+            let mut picked = None;
+            ui.label("说话人");
+            egui::ComboBox::from_id_salt("dialogue-speaker")
+                .selected_text(display)
+                .width(ui.available_width().min(220.))
+                .truncate()
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(selected_actor.is_empty() && old.is_empty(), "未指定")
+                        .clicked()
+                    {
+                        picked = Some(("", ""));
+                    }
+                    if !actors.is_empty() {
+                        ui.separator();
+                        ui.weak("项目人物");
+                        for (actor, name, instance) in &actors {
+                            let label = if instance.is_empty() {
+                                format!("{name}（待选模型）")
+                            } else {
+                                name.clone()
+                            };
+                            if ui
+                                .selectable_label(*actor == selected_actor, label)
+                                .clicked()
+                            {
+                                picked = Some((actor.as_str(), instance.as_str()));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.weak("场景对象");
+                    for o in &objs {
+                        let id = st(o, "id");
+                        if o["extraInfo"]["actorId"].is_string() {
+                            continue;
+                        }
+                        if ui
+                            .selectable_label(selected_actor.is_empty() && id == old, st(o, "name"))
+                            .clicked()
+                        {
+                            picked = Some(("", id));
+                        }
+                    }
+                });
+            if let Some((actor, instance)) = picked {
+                if actor != selected_actor || (actor.is_empty() && instance != old) {
+                    b.as_object_mut().unwrap().remove("ttsConfig");
+                }
+                bind(b, actor, instance);
             }
             let exprs = expr
                 .as_object()
@@ -87,12 +205,16 @@ pub fn script_panel(
             b.as_object_mut().unwrap().remove("ttsConfig");
         }
         ui.horizontal(|ui| {
-            ui.label(format!("{:.2} 秒", duration(b) / 1000.));
-            if ui.button("合成配音").clicked() {
+            if ui.add(elegance::Button::new("合成配音")).clicked() {
                 tts = true;
             }
+            ui.weak(if b["ttsConfig"]["audioPath"].is_string() {
+                "已有配音"
+            } else {
+                "待配音"
+            });
         });
-        ui.collapsing("配音设置", |ui| -> Result<()> {
+        section(ui, "配音设置", false, |ui| -> Result<()> {
             ui.label("HTTP TTS 地址");
             ui.text_edit_singleline(endpoint);
             ui.add(DragValue::new(voice).prefix("音色 ID "));
@@ -107,22 +229,24 @@ pub fn script_panel(
                     &std::fs::read(&src)?,
                     src.extension().unwrap().to_str().unwrap_or("wav"),
                 )?;
-                let ms = media::record_timing(&root, &url)?;
-                b["ttsConfig"] = json!({"duration":ms,"audioPath":url});
+                let (ms,keys) = media::record_timing(&root, &url)?;
+                b["ttsConfig"] = json!({"duration":ms,"audioPath":url,"aaLipKeys":keys});
             }
             if let Some(s) = b["ttsConfig"]["audioPath"].as_str() {
-                ui.label(root.join(s).display().to_string());
+                let file = root.join(s).display().to_string();
+                ui.add(egui::Label::new(&file).truncate())
+                    .on_hover_text(&file);
+                crate::library::lip_track(ui,&root,&mut b["ttsConfig"])?;
                 if ui.button("移除录音").clicked() {
                     b.as_object_mut().unwrap().remove("ttsConfig");
                 }
             }
             Ok(())
         })
-        .body_returned
         .transpose()?;
     }
-    ui.separator();
-    ui.strong("动作与运镜");
+    ui.push_id(st(b, "id").to_owned(), |ui| {
+    section(ui, "动作与运镜", false, |ui| {
     let obj = objs.iter().find(|o| o["id"] == selected);
     ui.horizontal_wrapped(|ui|{
         for (kind,name) in [("set_transform","定位"),("tween_transform","补间"),("set_visual","显隐"),("set_mask","遮罩"),("set_composite","组合模式"),("set_scene_structure","改组"),("set_light","切换灯光"),("set_screen_effect","切换转场"),("camera_move","运镜"),("camera_cut","切镜"),("camera_shake","震屏"),("camera_follow","跟随"),("set_text","换字"),("tween_text","文字渐变"),("set_text_reveal","打字"),("set_lifecycle","出生 / 消失"),("set_anim","动画"),("set_material","换素材"),("set_audio","音效"),("tween_light","灯光"),("tween_screen_effect","转场")]{
@@ -388,5 +512,7 @@ pub fn script_panel(
             actions.remove(i);
         }
     }
+    });
+    });
     Ok(tts)
 }

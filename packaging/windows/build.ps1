@@ -56,6 +56,7 @@ try {
     foreach ($shader in 'abi2','pixel','mesh','graph') {
         Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\docs\effects\$shader.wgsl"
     }
+    Copy-Item -LiteralPath 'crates\animate-core\AniCraft-MIT.txt', 'crates\animate-core\AniCraft-APACHE.txt' -Destination "$stage\licenses"
     Copy-Item -LiteralPath 'vendor\langchain_rs\LICENSE' -Destination "$stage\licenses\langchain_rs.txt"
     Copy-Item -LiteralPath 'crates\app\data\LICENSE','crates\app\data\NOTICE','crates\app\data\calibration\LICENSE-glow','crates\app\data\calibration\LICENSE-motion-blur' -Destination "$stage\licenses"
     foreach ($dir in 'examples','effects') {

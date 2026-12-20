@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
 use std::{
     collections::HashMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -27,7 +26,7 @@ pub fn push(map: &mut V, key: &str, value: V) {
     }
     map[key].as_array_mut().unwrap().push(value)
 }
-fn remap(v: &mut V, ids: &HashMap<String, String>) {
+pub(super) fn remap(v: &mut V, ids: &HashMap<String, String>) {
     match v {
         V::String(s) => {
             if let Some(new) = ids.get(s) {
@@ -738,64 +737,14 @@ impl Document {
 }
 impl Document {
     pub fn save_copy(&mut self, path: &Path) -> Result<()> {
-        if crate::package::native(path) {
-            let mut copy = self.p.clone();
-            sync_legacy(&mut copy)?;
-            crate::package::write(path, &copy, Some(self.root()), false)?;
-            let mut next = Self::open(path)?;
-            next.select(self.ep, self.sc);
-            next.normalize();
-            *self = next;
-            return Ok(());
-        }
-        self.export_legacy(path)?;
+        ensure!(crate::package::native(path), "工程副本仅支持 .aaproj 格式");
+        let mut copy = self.p.clone();
+        sync_legacy(&mut copy)?;
+        crate::package::write(path, &copy, Some(self.root()), false)?;
         let mut next = Self::open(path)?;
         next.select(self.ep, self.sc);
         next.normalize();
         *self = next;
-        Ok(())
-    }
-    pub fn export_legacy(&self, path: &Path) -> Result<()> {
-        ensure!(
-            !path.exists()
-                && path
-                    .extension()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("anime")),
-            "请选择新的 .anime 文件名"
-        );
-        let dest = path
-            .parent()
-            .filter(|v| !v.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .canonicalize()?;
-        let mut copy = self.p.clone();
-        crate::package::visit(&mut copy, &mut crate::project::share::portable)?;
-        if dest != self.root() || copy != self.p {
-            for url in crate::package::refs(&self.p, Some(self.root()), &Default::default())? {
-                let from = crate::render::resolve(self.root(), &url)?;
-                let to = dest.join(crate::project::share::portable(&url)?);
-                let dir = to.parent().context("无效相对路径")?;
-                let mut cursor = dest.clone();
-                for component in dir.strip_prefix(&dest)?.components() {
-                    cursor.push(component);
-                    if !cursor.exists() {
-                        fs::create_dir(&cursor)?;
-                    }
-                    ensure!(cursor.canonicalize()?.starts_with(&dest), "素材目录越界");
-                }
-                if to.exists() {
-                    ensure!(
-                        to.canonicalize()?.starts_with(&dest) && fs::read(&to)? == fs::read(&from)?,
-                        "目标素材重名：{url}"
-                    );
-                } else {
-                    std::io::copy(&mut fs::File::open(&from)?, &mut fs::File::create_new(&to)?)?;
-                }
-            }
-        }
-        sync_legacy(&mut copy)?;
-        use std::io::Write;
-        fs::File::create_new(path)?.write_all(&serde_json::to_vec_pretty(&copy)?)?;
         Ok(())
     }
 }

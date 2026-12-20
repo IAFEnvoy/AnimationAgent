@@ -142,3 +142,79 @@ fn path_key_edits_undo_and_roundtrip() -> anyhow::Result<()> {
     assert_eq!(d.p, snapshot);
     Ok(())
 }
+
+#[test]
+fn mouth_seek_actor_isolation_and_override() {
+    use crate::{render::source, timeline::evaluate};
+    let p = json!({"actors":[{"id":"a","models":[{"id":"m","aaMouths":{"mouth":{"mode":"smart","rest":1,"open":2,"wide":3,"round":4,"closed":5}}}]}],"expressions":{"face":{"defaultFrame":{"url":"default"},"speakingFrames":[{"url":"rest"},{"url":"open"},{"url":"wide"},{"url":"round"},{"url":"closed"}]}}});
+    let mut s = json!({"setup":{"objects":[{"id":"actor","type":"composite","extraInfo":{"kind":"actor_cast","modelId":"m","actorId":"a"}},{"id":"face","type":"expression","refId":"face","aaTemplateLayer":"mouth","parentId":"actor"},{"id":"other","type":"prop","aaMouth":{"mode":"layer","pose":"open"}}]},"script":[{"type":"dialogue","instanceId":"actor","ttsConfig":{"duration":400,"aaLipKeys":[[0,"rest"],[40,"open"],[120,"wide"],[160,"round"],[200,"closed"]]}},{"type":"dialogue","instanceId":"other","ttsConfig":{"duration":100}}]});
+    let check = |s: &V, ms: f32, setup: bool, want: &str| {
+        let f = evaluate(std::path::Path::new("."), &p, s, ms, setup);
+        let face = f.objects.iter().find(|o| o["id"] == "face").unwrap();
+        assert_eq!(source(&p, face, &f), want, "{ms}");
+        if !setup {
+            assert_eq!(
+                f.objects.iter().find(|o| o["id"] == "other").unwrap()["visible"],
+                (400.0..500.0).contains(&ms)
+            );
+        }
+    };
+    for (ms, want) in [
+        (40., "open"),
+        (200., "closed"),
+        (160., "round"),
+        (120., "wide"),
+        (39., "rest"),
+        (400., "rest"),
+        (550., "rest"),
+    ] {
+        check(&s, ms, false, want);
+    }
+    check(&s, 40., true, "default");
+    s["setup"]["objects"][1]["aaMouth"] = json!({"mode":"simple","open":2,"rest":1});
+    check(&s, 160., false, "open");
+    check(&s, 200., false, "rest");
+}
+
+#[test]
+fn imported_audio_generates_reproducible_mouth_track() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("clip.wav"),
+        include_bytes!("../../../../examples/chimes.wav"),
+    )?;
+    let (duration, keys) = crate::media::record_timing(dir.path(), "clip.wav")?;
+    assert!(duration > 0);
+    assert_eq!(keys[0][0], 0);
+    assert_eq!(
+        keys,
+        crate::media::reanalyze_lips(dir.path(), "clip.wav", 0.08, 2)?
+    );
+    assert!(
+        keys.as_array()
+            .unwrap()
+            .windows(2)
+            .all(|w| w[0][0].as_u64() < w[1][0].as_u64() && w[0][1] != w[1][1])
+    );
+    assert_eq!(
+        aa_animate_core::lip_keys(vec![0.; 32000], 16000, 0.08, 2)?,
+        vec![(0, "rest")]
+    );
+    Ok(())
+}
+
+#[test]
+fn mouth_pins_only_the_nested_symbol_clock() {
+    use crate::timeline::evaluate;
+    let scene = json!({"setup":{"objects":[
+        {"id":"actor","type":"composite","aaSymbol":"body"},
+        {"id":"mouth","type":"composite","aaSymbol":"mouth","parentId":"actor","aaMouth":{"mode":"simple","rest":1,"open":2}},
+        {"id":"image","type":"prop","parentId":"mouth","initialAnimations":[{"name":"xfl"}],"animations":{"xfl":{"duration":80,"aaClock":[{"frame":40,"count":12},{"frame":40,"count":2,"mode":"single frame"}],"tracks":[{"trackType":"visibility","duration":80,"keyframes":[{"time":0,"alpha":0,"aaHold":true},{"time":0.5,"alpha":1}]}]}}}
+    ]},"script":[{"type":"dialogue","instanceId":"actor","ttsConfig":{"duration":200,"aaLipKeys":[[0,"rest"],[80,"open"]]}}]});
+    for (ms, alpha) in [(100., 1.), (50., 0.), (205., 0.), (80., 1.)] {
+        let f = evaluate(std::path::Path::new("."), &V::Null, &scene, ms, false);
+        let image = f.objects.iter().find(|o| o["id"] == "image").unwrap();
+        assert_eq!(image["alpha"].as_f64(), Some(alpha));
+        assert!(image["animations"]["xfl"]["aaClock"][0]["mode"].is_null());
+    }
+}

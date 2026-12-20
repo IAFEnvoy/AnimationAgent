@@ -783,3 +783,116 @@ fn advanced_xfl_editable_roundtrip() -> Result<()> {
     assert_eq!(&px[at..at + 3], &[16, 24, 42]);
     Ok(())
 }
+
+#[test]
+fn group_matrices_and_windows_library_paths() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let xfl = dir.path().join("xfl");
+    let lib = xfl.join("LIBRARY/角色");
+    fs::create_dir_all(&lib)?;
+    let dom = r#"<DOMDocument width="200" height="100"><symbols><Include href="角色\衣服.xml"/></symbols>
+    <timelines><DOMTimeline><layers><DOMLayer><frames><DOMFrame><elements>
+    <DOMSymbolInstance libraryItemName="角色\衣服"><matrix><Matrix tx="10"/></matrix></DOMSymbolInstance>
+    </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>"#;
+    let symbol = r##"<DOMSymbolItem name="角色/衣服"><timeline><DOMTimeline><layers><DOMLayer><frames><DOMFrame><elements>
+    <DOMGroup><matrix><Matrix tx="30" ty="20"/></matrix><members>
+      <DOMGroup><matrix><Matrix tx="30"/></matrix><members>
+        <DOMShape><matrix><Matrix tx="5" ty="20"/></matrix><fills><FillStyle index="1"><SolidColor color="#ff0000"/></FillStyle></fills>
+          <edges><Edge fillStyle1="1" edges="!0 0|400 0|400 400|0 400|0 0"/></edges></DOMShape>
+        <DOMShape><fills><FillStyle index="1"><SolidColor color="#008000"/></FillStyle></fills>
+          <edges><Edge fillStyle1="1" edges="!0 0|400 0|400 400|0 400|0 0"/></edges></DOMShape>
+      </members></DOMGroup>
+    </members></DOMGroup></elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>"##;
+    fs::write(xfl.join("DOMDocument.xml"), dom)?;
+    fs::write(lib.join("衣服.xml"), symbol)?;
+    let fla = dir.path().join("group.fla");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&fla)?);
+    use std::io::Write;
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("DOMDocument.xml", options)?;
+    zip.write_all(dom.as_bytes())?;
+    zip.start_file("LIBRARY\\角色\\衣服.xml", options)?;
+    zip.write_all(symbol.as_bytes())?;
+    zip.finish()?;
+    let mut gpu = Renderer::headless(200, 100)?;
+    for path in [xfl, fla] {
+        let batch = Batch::load(vec![path], false)?;
+        assert!(
+            batch.stages[0].notes.is_empty(),
+            "{:?}",
+            batch.stages[0].notes
+        );
+        let out = tempfile::tempdir()?;
+        let mut doc = new_doc(out.path())?;
+        batch.commit_stages(&mut doc, true)?;
+        gpu.clear();
+        gpu.draw_scene(doc.root(), &doc.p, doc.scene(), 0., false);
+        let pixels = gpu.pixels()?;
+        let rgb = |x: usize, y: usize| &pixels[(200 * y + x) * 4..][..3];
+        assert_eq!(rgb(25, 30), [255, 0, 0]); // explicit matrix, no group offset
+        assert_eq!(rgb(80, 30), [0, 128, 0]); // no matrix: inherit both group transforms
+        assert_eq!(rgb(115, 30), [255; 3]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "set AA_ANCIENT_FLA_PACK, AA_ANCIENT_FLA and AA_ANCIENT_XFL for the local character fixture"]
+fn ancient_character_stage() -> Result<()> {
+    let pack = std::env::var_os("AA_ANCIENT_FLA_PACK").context("AA_ANCIENT_FLA_PACK")?;
+    let fla = std::env::var_os("AA_ANCIENT_FLA").context("AA_ANCIENT_FLA")?;
+    let xfl = std::env::var_os("AA_ANCIENT_XFL").context("AA_ANCIENT_XFL")?;
+    let mut gpu = Renderer::headless(1280, 720)?;
+    let mut previous = None;
+    for path in [pack, fla, xfl] {
+        let batch = Batch::load(vec![path.into()], false)?;
+        assert_eq!(batch.stages.len(), 1);
+        let stage = &batch.stages[0];
+        assert_eq!(
+            (stage.width, stage.height, stage.fps, stage.frames),
+            (1280., 720., 30., 1)
+        );
+        println!(
+            "notices: {:?}; stage notes: {:?}",
+            batch.notices, stage.notes
+        );
+        let dir = tempfile::tempdir()?;
+        let mut doc = new_doc(dir.path())?;
+        batch.commit_stages(&mut doc, true)?;
+        assert!(
+            doc.objs()
+                .iter()
+                .filter(|o| o["aaVector"].is_object())
+                .count()
+                > 100
+        );
+        assert!(doc.objs().iter().any(|o| o["type"] == "mask"));
+        doc.save()?;
+        let mut doc = Document::open(&doc.path)?;
+        let last = arr(&doc.p["episodes"][0], "scenes").len() - 1;
+        doc.select(0, last);
+        gpu.clear();
+        gpu.draw_scene(doc.root(), &doc.p, doc.scene(), 0., false);
+        ensure!(gpu.warning.is_empty(), "{}", gpu.warning);
+        let pixels = gpu.pixels()?;
+        let nonwhite = pixels
+            .chunks_exact(4)
+            .filter(|c| c[..3] != [255; 3])
+            .count();
+        println!("{} objects; {nonwhite} non-white pixels", doc.objs().len());
+        assert!(nonwhite > 40000, "the character should be visible on stage");
+        for (x, y) in [(660, 225), (681, 524)] {
+            assert_ne!(&pixels[(y * 1280 + x) * 4..][..3], &[255; 3]);
+        }
+        assert_eq!(&pixels[(100 * 1280 + 25) * 4..][..3], &[255; 3]);
+        if let Some(first) = &previous {
+            assert!(*first == pixels, "ZIP, FLA, and XFL renders differ");
+        } else {
+            if let Some(path) = std::env::var_os("AA_ANCIENT_FRAME") {
+                image::save_buffer(path, &pixels, 1280, 720, image::ColorType::Rgba8)?;
+            }
+            previous = Some(pixels);
+        }
+    }
+    Ok(())
+}

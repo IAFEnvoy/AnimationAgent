@@ -22,6 +22,15 @@ fn baseline() -> Option<PathBuf> {
         .pick_file()
 }
 pub(super) fn extract(path: &Path) -> Result<Option<PathBuf>> {
+    let Some((dest, base)) = extract_options(path, share::needs_base(path)?)? else {
+        return Ok(None);
+    };
+    Ok(Some(share::unpack(path, &dest, base.as_deref())?))
+}
+pub(super) fn extract_options(
+    path: &Path,
+    needs_base: bool,
+) -> Result<Option<(PathBuf, Option<PathBuf>)>> {
     let Some(dir) = rfd::FileDialog::new()
         .set_title("选择解包位置，将在其中新建工程目录")
         .pick_folder()
@@ -29,7 +38,7 @@ pub(super) fn extract(path: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     };
     let dest = dir.join(path.file_stem().context("无效包名")?);
-    let base = if share::needs_base(path)? {
+    let base = if needs_base {
         let Some(base) = save_dialog()
             .set_title("选择含基准素材的本地工程")
             .pick_file()
@@ -40,7 +49,7 @@ pub(super) fn extract(path: &Path) -> Result<Option<PathBuf>> {
     } else {
         None
     };
-    Ok(Some(share::unpack(path, &dest, base.as_deref())?))
+    Ok(Some((dest, base)))
 }
 pub(super) fn merge_or_extract() -> Option<bool> {
     match MessageDialog::new()

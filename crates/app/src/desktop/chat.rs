@@ -1,0 +1,838 @@
+use super::*;
+use agent::{Config, Event, Input, Reply};
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Session {
+    work: bool,
+    turns: Vec<Turn>,
+    histories: HashMap<String, Vec<V>>,
+    draft: String,
+}
+impl Session {
+    fn title(&self) -> String {
+        self.turns
+            .first()
+            .map_or_else(|| "新对话".into(), |t| t.task.chars().take(12).collect())
+    }
+}
+struct Turn {
+    task: String,
+    replies: Vec<Row>,
+    note: String,
+    failed: bool,
+}
+#[derive(Default)]
+struct Row {
+    id: String,
+    title: String,
+    thinking: String,
+    tools: Vec<String>,
+    answer: String,
+}
+enum Update {
+    Tick,
+    Delta(Event),
+    End(Result<Vec<Reply>>),
+}
+#[derive(Default)]
+pub(super) struct Chat {
+    cfg: Config,
+    settings: Option<Config>,
+    sessions: Vec<Session>,
+    active: usize,
+    rx: Option<mpsc::Receiver<Update>>,
+    error: String,
+    config_error: String,
+}
+impl Chat {
+    pub fn settings(&mut self) {
+        self.settings = Some(self.cfg.clone());
+    }
+    pub(super) fn settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+    pub fn busy(&self) -> bool {
+        self.rx.is_some()
+    }
+    pub fn init(&mut self) {
+        self.settings = None;
+        self.sessions = vec![Session::default()];
+        self.active = 0;
+        self.error.clear();
+        match Config::load() {
+            Ok(c) => {
+                self.cfg = c;
+                self.config_error.clear()
+            }
+            Err(e) => {
+                self.cfg = Config::default();
+                self.config_error = format!("读取配置失败，请重新保存 · {e}");
+                self.settings = Some(self.cfg.clone())
+            }
+        }
+    }
+    fn current(&mut self) -> &mut Session {
+        &mut self.sessions[self.active]
+    }
+    fn finish(&mut self, result: Result<Vec<Reply>>, doc: &mut Document) -> Result<usize> {
+        let replies = result?;
+        let s = self.current();
+        let t = s.turns.last_mut().unwrap();
+        ensure!(replies.len() == t.replies.len(), "返回的场景数不匹配");
+        for (row, r) in t.replies.iter().zip(&replies) {
+            if let Some((before, _)) = &r.change {
+                ensure!(id(before)? == row.id, "返回了未选中的场景");
+            }
+        }
+        let changes = replies
+            .iter()
+            .filter_map(|r| r.change.clone())
+            .collect::<Vec<_>>();
+        if !changes.is_empty() && !s.work {
+            t.note = "对话模式未应用修改。切换到工作模式后可重新发送。".into();
+            return Ok(0);
+        }
+        if !changes.is_empty() {
+            doc.convert()?;
+            doc.save()?;
+            commit(&doc.path, &changes)?;
+            doc.accepted(&changes)?;
+            t.note = format!("已更新 {} 个场景 · Ctrl+Z 撤销", changes.len());
+        }
+        for (row, reply) in t.replies.iter_mut().zip(replies) {
+            if let Some((old, new)) = reply.change
+                && row.answer.is_empty()
+            {
+                let mut details = vec![];
+                if old["title"] != new["title"] {
+                    details.push(format!("标题改为「{}」", st(&new, "title")))
+                }
+                if old["script"] != new["script"] {
+                    details.push(format!("已更新剧本，共 {} 段", arr(&new, "script").len()))
+                }
+                if old["setup"] != new["setup"] {
+                    details.push("已更新场景布局".into())
+                }
+                row.answer = if details.is_empty() {
+                    "场景内容未变化".into()
+                } else {
+                    details.join("。")
+                };
+            }
+            s.histories.insert(row.id.clone(), reply.history);
+        }
+        Ok(changes.len())
+    }
+    fn failed(&mut self, message: String) {
+        self.rx = None;
+        let turn = self.current().turns.last_mut().unwrap();
+        turn.note = message;
+        turn.failed = true;
+    }
+    fn send(&mut self, doc: &Document, ids: &BTreeSet<String>) -> Result<()> {
+        ensure!(self.config_error.is_empty(), "请先修复 AI 配置");
+        self.cfg.endpoint()?;
+        self.cfg.token()?;
+        let mut targets = ids.clone();
+        if targets.is_empty() {
+            targets.insert(id(doc.scene())?.into());
+        }
+        ensure!(targets.len() <= 8, "最多同时处理 8 个场景");
+        let s = self.current();
+        let task = s.draft.trim().to_owned();
+        ensure!(!task.is_empty(), "请输入问题或任务");
+        let mut inputs = vec![];
+        let mut rows = vec![];
+        for key in targets {
+            let before = scene(&doc.p, &key)?;
+            inputs.push(Input {
+                before: before.clone(),
+                task: task.clone(),
+                history: s.histories.get(&key).cloned().unwrap_or_default(),
+            });
+            rows.push(Row {
+                id: key,
+                title: st(before, "title").into(),
+                ..Default::default()
+            });
+        }
+        s.draft.clear();
+        s.turns.push(Turn {
+            task,
+            replies: rows,
+            note: String::new(),
+            failed: false,
+        });
+        let (tx, rx) = mpsc::channel();
+        self.rx = Some(rx);
+        let mut cfg = self.cfg.clone();
+        if !self.current().work {
+            cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，不要调用 apply_commands，不要声称已修改工程。");
+        }
+        std::thread::spawn(move || {
+            let run = || -> Result<Vec<Reply>> {
+                let mut result = None;
+                crate::bridge::invoke("agent", 2, &(inputs, cfg), |tag, data| {
+                    match tag {
+                        0 => result = Some(serde_json::from_slice(data)?),
+                        1 => tx
+                            .send(Update::Delta(serde_json::from_slice(data)?))
+                            .map_err(|_| anyhow::anyhow!("已停止"))?,
+                        2 => tx
+                            .send(Update::Tick)
+                            .map_err(|_| anyhow::anyhow!("已停止"))?,
+                        _ => anyhow::bail!("未知 Agent 事件"),
+                    }
+                    Ok(())
+                })?;
+                result.context("没有收到回复")
+            };
+            let _ = tx.send(Update::End(run()));
+        });
+        Ok(())
+    }
+    fn configure(&mut self, ctx: &e::Context) {
+        let Some(c) = &mut self.settings else { return };
+        let mut save = false;
+        let mut close = false;
+        let settings = e::Window::new("AI 设置")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(440.)
+            .default_height(570.)
+            .anchor(e::Align2::CENTER_CENTER, e::Vec2::ZERO)
+            .vscroll(true);
+        settings.show(ctx, |ui| {
+            ui.visuals_mut().weak_text_alpha = 0.8;
+            ui.label("Base URL  ·  OpenAI 兼容 Chat Completions");
+            if ui
+                .add(e::TextEdit::singleline(&mut c.base).desired_width(f32::INFINITY))
+                .changed()
+            {
+                c.key.clear();
+            }
+            ui.label("API Key");
+            ui.add(
+                e::TextEdit::singleline(&mut c.key)
+                    .password(true)
+                    .desired_width(f32::INFINITY),
+            );
+            if c.official() {
+                ui.weak("留空使用 DEEPSEEK_API_KEY");
+            } else {
+                ui.weak("更改地址后需重填密钥。本机无鉴权服务可留空。");
+            }
+            ui.label("模型");
+            ui.add(e::TextEdit::singleline(&mut c.model).desired_width(f32::INFINITY));
+            if c.official() {
+                ui.checkbox(&mut c.thinking, "DeepSeek 思考模式");
+            }
+            ui.label("附加系统提示词");
+            ui.add(
+                e::TextEdit::multiline(&mut c.system)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.horizontal(|ui| {
+                ui.label("上下文上限");
+                ui.add(
+                    e::DragValue::new(&mut c.limit)
+                        .range(2000..=10_000_000)
+                        .speed(1000)
+                        .suffix(" tokens"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut c.compact, "自动压缩历史");
+                ui.add_enabled(
+                    c.compact,
+                    e::DragValue::new(&mut c.threshold)
+                        .range(30..=95)
+                        .suffix("%"),
+                );
+            });
+            ui.weak("按估算用量摘录较早的对话。配置由 Windows 当前用户加密保存。");
+            ui.weak("切换接口、模型或思考模式会清空本次会话列表。");
+            if !self.config_error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &self.config_error);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("恢复默认").clicked() {
+                    *c = Config::default()
+                }
+                close = ui.button("取消").clicked();
+                save = button(ui, "保存设置");
+            });
+        });
+        if save {
+            match c.save() {
+                Ok(()) => {
+                    if c.base != self.cfg.base
+                        || c.model != self.cfg.model
+                        || c.thinking != self.cfg.thinking
+                    {
+                        self.sessions = vec![Session::default()];
+                        self.active = 0;
+                    }
+                    self.cfg = c.clone();
+                    self.config_error.clear();
+                    self.error.clear();
+                    close = true;
+                }
+                Err(e) => self.config_error = e.to_string(),
+            }
+        }
+        if close {
+            self.settings = None;
+            self.config_error = Config::load()
+                .err()
+                .map(|e| format!("读取配置失败 · {e}"))
+                .unwrap_or_default();
+        }
+    }
+}
+impl Studio {
+    pub(super) fn chat_tick(&mut self, ui: &Ui) {
+        let chat = &mut self.chat;
+        while let Some(rx) = &chat.rx {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(35));
+            match rx.try_recv() {
+                Ok(Update::Tick) => {}
+                Ok(Update::Delta(ev)) => {
+                    let turn = chat.current().turns.last_mut().unwrap();
+                    let Some(row) = turn.replies.get_mut(ev.index) else {
+                        continue;
+                    };
+                    match ev.kind.as_str() {
+                        "answer" => row.answer.push_str(&ev.text),
+                        "thinking" => row.thinking.push_str(&ev.text),
+                        "tool" => row.tools.push(ev.text),
+                        _ => {}
+                    }
+                }
+                Ok(Update::End(r)) => {
+                    chat.rx = None;
+                    match chat.finish(r, &mut self.doc) {
+                        Ok(n) if n > 0 => {
+                            self.render_key.clear();
+                            self.status = format!("已更新 {n} 个场景，可以撤销")
+                        }
+                        Ok(_) => {}
+                        Err(e) => chat.failed(format!("{e:#}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => chat.failed("Agent 意外结束".into()),
+            }
+        }
+        chat.configure(ui.ctx());
+    }
+    pub(super) fn chat_ui(&mut self, ui: &mut Ui) {
+        let chat = &mut self.chat;
+        let busy = chat.busy();
+        let locked = busy || chat.settings.is_some();
+        ui.spacing_mut().item_spacing = vec2(5., 5.);
+        let width = ui.available_width();
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.horizontal(|ui| {
+                let id = chat.active;
+                ui.spacing_mut().combo_width = 40.;
+                e::ComboBox::from_id_salt("agent-session")
+                    .width((width - 74.).max(40.))
+                    .truncate()
+                    .selected_text(chat.current().title())
+                    .show_ui(ui, |ui| {
+                        for (i, s) in chat.sessions.iter().enumerate().rev() {
+                            ui.selectable_value(&mut chat.active, i, s.title());
+                        }
+                    });
+                if ui
+                    .add(e::Button::new("＋").frame(false))
+                    .on_hover_text("新建对话")
+                    .clicked()
+                {
+                    chat.sessions.push(Session::default());
+                    chat.active = chat.sessions.len() - 1;
+                }
+                if ui
+                    .add(e::Button::new("设置").frame(false))
+                    .on_hover_text("AI 设置")
+                    .clicked()
+                {
+                    chat.settings();
+                }
+                if chat.active != id {
+                    chat.error.clear();
+                }
+            });
+        });
+        let empty = chat.current().turns.is_empty();
+        let height = ui.available_height();
+        if empty && height > 325. {
+            ui.add_space(((height - 340.) * 0.23).clamp(5., 54.));
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    R::new("有什么我能帮你的吗？")
+                        .size((width / 11.).clamp(13., 20.))
+                        .strong(),
+                );
+            });
+            ui.add_space(5.);
+        }
+        ui.add_enabled_ui(!locked, |ui| {
+            let w = ui.available_width().min(174.);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                ui.add_space(((width - w) * 0.5).max(0.));
+                e::Frame::new()
+                    .fill(INK)
+                    .inner_margin(3.)
+                    .corner_radius(18.)
+                    .show(ui, |ui| {
+                        let session = chat.current();
+                        for (work, label, tip) in [
+                            (false, "对话", "只讨论，不修改工程"),
+                            (true, "工作", "允许直接修改场景，可用 Ctrl+Z 撤销"),
+                        ] {
+                            let selected = session.work == work;
+                            let mut btn = e::Button::new(R::new(label).color(if selected {
+                                C::WHITE
+                            } else {
+                                appearance::MUTED
+                            }))
+                            .corner_radius(14.)
+                            .stroke(Stroke::NONE);
+                            if selected {
+                                btn = btn.fill(C::from_rgb(63, 71, 84));
+                            } else {
+                                btn = btn.frame_when_inactive(false);
+                            }
+                            if ui
+                                .add_sized([(w - 6.) / 2., 26.], btn)
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                session.work = work;
+                            }
+                        }
+                    });
+            });
+        });
+        let space =
+            (ui.available_height() - if chat.error.is_empty() { 156. } else { 181. }).max(26.);
+        let mut retry = None;
+        let mut suggestion = None;
+        let active = chat.active;
+        let session = chat.current();
+        let log = e::ScrollArea::vertical()
+            .id_salt(("agent-log", active))
+            .max_height(space)
+            .auto_shrink([false, false])
+            .stick_to_bottom(true);
+        log.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.visuals_mut().weak_text_alpha = 0.77;
+            if session.turns.is_empty() {
+                let options = if session.work {
+                    [
+                        "给开场加一句幽默的旁白",
+                        "把对白改得更口语化",
+                        "为这一幕起个新标题",
+                        "在结尾加一个反转",
+                    ]
+                } else {
+                    [
+                        "概括这一幕的剧情",
+                        "哪些对白可以再精简？",
+                        "帮我想三个搞笑的转折",
+                        "这段适合怎么运镜？",
+                    ]
+                };
+                let count = (((space - 32.) / 34.).floor() as usize).clamp(1, 4);
+                ui.add_space((space - 32. - count as f32 * 34.).max(0.));
+                ui.weak("为你推荐");
+                for text in options.iter().take(count) {
+                    if ui
+                        .add(
+                            e::Button::new(*text)
+                                .truncate()
+                                .corner_radius(10.)
+                                .min_size(vec2(0., 29.))
+                                .fill(appearance::CHROME)
+                                .stroke(Stroke::new(1., C::from_rgb(67, 73, 84))),
+                        )
+                        .clicked()
+                    {
+                        suggestion = Some(text.to_string());
+                    }
+                }
+            }
+            for (i, t) in session.turns.iter().enumerate() {
+                let pending = busy && i + 1 == session.turns.len();
+                ui.add_space(6.);
+                e::Frame::new()
+                    .fill(C::from_rgb(43, 66, 94))
+                    .corner_radius(9.)
+                    .inner_margin(9.)
+                    .show(ui, |ui| {
+                        ui.add(e::Label::new(&t.task).wrap().selectable(true));
+                    });
+                for (j, r) in t.replies.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(LILAC, "助手");
+                        ui.add(e::Label::new(R::new(&r.title).small().weak()).truncate());
+                    });
+                    if !r.thinking.is_empty() {
+                        let live = pending && r.answer.is_empty() && r.tools.is_empty();
+                        e::CollapsingHeader::new(format!(
+                            "思考过程 · {} 字",
+                            r.thinking.chars().count()
+                        ))
+                        .id_salt((active, i, j, live))
+                        .default_open(live)
+                        .show(ui, |ui| {
+                            ui.add(
+                                e::Label::new(R::new(&r.thinking).weak().small())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    }
+                    if !r.tools.is_empty() {
+                        e::CollapsingHeader::new(format!("工具记录 · {}", r.tools.len()))
+                            .id_salt(("tools", active, i, j))
+                            .show(ui, |ui| {
+                                for line in &r.tools {
+                                    ui.label(line);
+                                }
+                            });
+                    }
+                    if !r.answer.is_empty() {
+                        answer(ui, &r.answer);
+                    }
+                }
+                if pending {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("正在处理…");
+                    });
+                }
+                if !t.note.is_empty() {
+                    ui.colored_label(if t.failed { C::LIGHT_RED } else { MINT }, &t.note);
+                }
+                if t.failed && !busy && ui.small_button("重新编辑").clicked() {
+                    retry = Some(t.task.clone());
+                }
+                ui.separator();
+            }
+        });
+        let id = ui.make_persistent_id(("agent-draft", active));
+        if let Some(text) = suggestion.or(retry) {
+            let draft = &mut chat.current().draft;
+            if !draft.is_empty() {
+                draft.push('\n');
+            }
+            draft.push_str(&text);
+            ui.memory_mut(|m| m.request_focus(id));
+        }
+        if !chat.error.is_empty() {
+            ui.add(e::Label::new(R::new(&chat.error).color(C::LIGHT_RED)).truncate())
+                .on_hover_text(&chat.error);
+        }
+        let mut send = ui.memory(|m| m.has_focus(id))
+            && ui.input_mut(|i| {
+                i.modifiers.is_none() && i.consume_key(e::Modifiers::NONE, e::Key::Enter)
+            });
+        let work = chat.current().work;
+        let current = if self.targets.is_empty() {
+            format!("当前场景 · {}", st(self.doc.scene(), "title"))
+        } else {
+            format!("已选 {} 个场景", self.targets.len())
+        };
+        let focused = ui.memory(|m| m.has_focus(id));
+        e::Frame::new()
+            .fill(C::from_rgb(29, 32, 38))
+            .corner_radius(16.)
+            .inner_margin(10.)
+            .stroke(Stroke::new(
+                1.,
+                if focused {
+                    appearance::ACCENT
+                } else {
+                    C::from_rgb(77, 92, 114)
+                },
+            ))
+            .show(ui, |ui| {
+                let w = ui.available_width();
+                e::ScrollArea::vertical()
+                    .id_salt(("draft-scroll", active))
+                    .max_height(44.)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            e::TextEdit::multiline(&mut chat.current().draft)
+                                .id(id)
+                                .frame(e::Frame::NONE)
+                                .desired_width(ui.available_width())
+                                .desired_rows(2)
+                                .hint_text(if work {
+                                    "描述要修改的内容…"
+                                } else {
+                                    "聊聊剧情、角色或分镜…"
+                                }),
+                        )
+                        .on_hover_text("Enter 发送 · Shift+Enter 换行");
+                    });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().combo_width = 20.;
+                    e::ComboBox::from_id_salt("agent-targets")
+                        .width((w * 0.49).max(30.))
+                        .truncate()
+                        .selected_text(&current)
+                        .show_ui(ui, |ui| {
+                            ui.set_max_width(260.);
+                            ui.add_enabled_ui(!locked, |ui| {
+                                if ui.button("仅当前场景").clicked() {
+                                    self.targets.clear();
+                                    ui.close();
+                                }
+                                for ep in arr(&self.doc.p, "episodes") {
+                                    for scene in arr(ep, "scenes") {
+                                        let key = st(scene, "id");
+                                        let mut on = self.targets.contains(key);
+                                        if ui
+                                            .add_enabled(
+                                                on || self.targets.len() < 8,
+                                                e::Checkbox::new(&mut on, st(scene, "title")),
+                                            )
+                                            .changed()
+                                        {
+                                            if on {
+                                                self.targets.insert(key.to_owned());
+                                            } else {
+                                                self.targets.remove(key);
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                        })
+                        .response
+                        .on_hover_text(current);
+                    ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                        let enabled = busy || (!locked && !chat.current().draft.trim().is_empty());
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(29., 29.), Sense::click());
+                        let c = rect.center();
+                        let painter = ui.painter();
+                        painter.circle_filled(
+                            c,
+                            14.,
+                            if enabled {
+                                appearance::ACCENT
+                            } else {
+                                C::from_rgb(61, 69, 81)
+                            },
+                        );
+                        let line = Stroke::new(1.8, if enabled { INK } else { appearance::MUTED });
+                        if busy {
+                            painter.rect_filled(Rect::from_center_size(c, vec2(10., 10.)), 2., INK);
+                        } else {
+                            painter.line_segment([c + vec2(0., 6.), c - vec2(0., 6.)], line);
+                            painter.add(e::Shape::line(
+                                vec![c + vec2(-5., -1.), c - vec2(0., 6.), c + vec2(5., -1.)],
+                                line,
+                            ));
+                        }
+                        if response
+                            .on_hover_text(if busy { "停止" } else { "发送 · Enter" })
+                            .clicked()
+                            && enabled
+                        {
+                            if busy {
+                                chat.failed("已停止，未提交本轮修改".into());
+                            } else {
+                                send = true;
+                            }
+                        }
+                        if ui.available_width() > 32.
+                            && ui
+                                .add_enabled(
+                                    !locked,
+                                    e::Button::new(R::new(&chat.cfg.model).small())
+                                        .truncate()
+                                        .frame(false),
+                                )
+                                .on_hover_text(format!("{} · AI 设置", chat.cfg.model))
+                                .clicked()
+                        {
+                            chat.settings();
+                        }
+                    });
+                });
+            });
+        ui.add(e::Label::new(R::new(if work{"修改自动应用 · Ctrl+Z 撤销 · 可能计费"}else{"只读对话 · 发送场景与上下文 · 可能计费"}).small().weak()).truncate()).on_hover_text("将发送所选场景和相关对话，可能产生费用。对话仅在当前工程窗口保留。Enter 发送，Shift+Enter 换行。");
+        if send && !locked && !chat.current().draft.trim().is_empty() {
+            chat.error.clear();
+            if let Err(e) = chat.send(&self.doc, &self.targets) {
+                chat.error = e.to_string();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+// Lightweight Markdown for streamed answers. Never load remote resources.
+fn answer(ui: &mut Ui, text: &str) {
+    let mut job = e::text::LayoutJob::default();
+    let mut code = false;
+    for line in text.lines() {
+        if line.starts_with("```") {
+            code = !code;
+            continue;
+        }
+        let heading =
+            !code && line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+        let line = if heading {
+            line.trim_start_matches('#').trim_start()
+        } else {
+            line
+        };
+        if !job.text.is_empty() {
+            job.append("\n", 0., Default::default())
+        }
+        for (i, span) in line.split("**").enumerate() {
+            let mut style = e::TextFormat::simple(
+                e::FontId::proportional(if heading { 16. } else { 14. }),
+                if heading || i % 2 == 1 {
+                    MINT
+                } else {
+                    C::from_gray(225)
+                },
+            );
+            if code {
+                style.font_id = e::FontId::monospace(13.);
+                style.background = INK
+            }
+            job.append(span, 0., style);
+        }
+    }
+    ui.add(e::Label::new(job).wrap().selectable(true));
+}
+
+#[test]
+fn agent_content_keeps_the_dragged_inspector_width() {
+    let long = "W".repeat(1024);
+    let mut app = Studio {
+        chat: Chat {
+            sessions: vec![Session {
+                turns: vec![Turn {
+                    task: long.clone(),
+                    replies: vec![Row {
+                        answer: long.clone(),
+                        ..Default::default()
+                    }],
+                    note: String::new(),
+                    failed: false,
+                }],
+                draft: long,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = e::Context::default();
+    appearance::install(&ctx);
+    let mut divider = Pos2::ZERO;
+    let change = vec2(-100., 0.);
+    for frame in 0..40 {
+        app.workspace.request(if (5..39).contains(&frame) {
+            PanelId::Agent
+        } else {
+            PanelId::Properties
+        });
+        app.workspace.update();
+        let pointer_button = |pos, pressed| e::Event::PointerButton {
+            pos,
+            button: e::PointerButton::Primary,
+            pressed,
+            modifiers: e::Modifiers::NONE,
+        };
+        let input = e::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 620.))),
+            events: match frame {
+                1 => vec![e::Event::PointerMoved(divider)],
+                2 => vec![pointer_button(divider, true)],
+                3 => vec![e::Event::PointerMoved(divider + change)],
+                4 => vec![pointer_button(divider + change, false)],
+                _ => vec![],
+            },
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            let bounds = ui.available_rect_before_wrap();
+            app.draw_dock(ui, workspace_layout::DockSide::Right, 600.)
+                .unwrap();
+            let edge = ui.available_rect_before_wrap().right();
+            if frame == 0 {
+                divider = pos2(edge, bounds.center().y);
+            }
+            let inspector_width = bounds.right() - edge;
+            let expected = INSPECTOR_DEFAULT + if frame >= 3 { 100. } else { 0. };
+            assert!(
+                (inspector_width - expected).abs() <= 1.,
+                "frame {frame}: {inspector_width}"
+            );
+        })
+        .drop_without_applying_deltas();
+    }
+}
+
+#[test]
+fn accepted_chat_edit_is_undoable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("chat.aaproj");
+    std::fs::write(&path, include_bytes!("../../../../examples/stage.aaproj"))?;
+    let mut doc = Document::open(&path)?;
+    let before = doc.scene().clone();
+    let mut after = before.clone();
+    after["title"] = json!("修改后的标题");
+    let key = id(&before)?.to_owned();
+    let mut chat = Chat {
+        sessions: vec![Session::default()],
+        ..Default::default()
+    };
+    chat.current().turns.push(Turn {
+        task: "改标题".into(),
+        replies: vec![Row {
+            id: key.clone(),
+            ..Default::default()
+        }],
+        note: String::new(),
+        failed: false,
+    });
+    let blocked = Reply {
+        history: vec![],
+        change: Some((before.clone(), after.clone())),
+    };
+    assert_eq!(chat.finish(Ok(vec![blocked]), &mut doc)?, 0);
+    assert_eq!(doc.scene(), &before);
+    assert!(chat.current().histories.is_empty());
+    chat.current().work = true;
+    let result = Reply {
+        history: vec![json!({"role":"assistant","reasoning_content":"mock","content":"ok"})],
+        change: Some((before.clone(), after.clone())),
+    };
+    assert_eq!(chat.finish(Ok(vec![result]), &mut doc)?, 1);
+    assert_eq!(doc.scene(), &after);
+    assert_eq!(
+        chat.current().histories[&key][0]["reasoning_content"],
+        "mock"
+    );
+    doc.history(false)?;
+    assert_eq!(doc.scene(), &before);
+    Ok(())
+}

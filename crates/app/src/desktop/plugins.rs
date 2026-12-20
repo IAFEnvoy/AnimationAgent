@@ -156,7 +156,7 @@ pub(super) fn shortcuts(ui: &mut Ui, o: &mut V) {
     }
 }
 impl Studio {
-    fn refresh_effects(&mut self) {
+    pub(super) fn refresh_effects(&mut self) {
         effects::reload();
         if let Some(view) = &mut self.view {
             view.gpu.reload_plugins();
@@ -171,158 +171,155 @@ impl Studio {
         );
     }
     pub(super) fn plugin_menu(&mut self, ui: &mut Ui) -> Result<()> {
-        ui.menu_button("特效插件", |ui| -> Result<()> {
-            let catalog = effects::snapshot();
-            ui.label(format!(
-                "{} 个旧版入口 · {} 个特效插件",
-                BUILTINS.len(),
-                catalog.plugins.len()
-            ));
-            if let Some(view) = &mut self.view {
-                let stats = view.preview.as_ref().map(|w| w.status());
-                let (frames, count, bytes) = stats
-                    .as_ref()
-                    .map_or_else(|| view.gpu.feedback_stats(), |s| s.stats);
-                if let Some(info) = &stats {
-                    if let Some(next) = info.restored {
-                        ui.weak(format!("上次磁盘恢复 · 从第 {} 帧继续", next + 1));
-                    }
-                    if info.busy {
-                        ui.weak(&info.message);
-                    }
-                    if ui
-                        .add_enabled(
-                            view.preview.as_ref().is_some_and(|w| !w.pending),
-                            e::Button::new("清空所有工程的反馈缓存"),
-                        )
-                        .on_hover_text("仅删除本机 AnimationAgent 反馈缓存，覆盖所有项目")
-                        .clicked()
-                        && let Some(w) = &mut view.preview
-                    {
-                        w.clear(true);
-                    }
+        ui.set_max_width(410.);
+        let catalog = effects::snapshot();
+        ui.label(format!(
+            "{} 个旧版入口 · {} 个特效插件",
+            BUILTINS.len(),
+            catalog.plugins.len()
+        ));
+        if let Some(view) = &mut self.view {
+            let stats = view.preview.as_ref().map(|w| w.status());
+            let (frames, count, bytes) = stats
+                .as_ref()
+                .map_or_else(|| view.gpu.feedback_stats(), |s| s.stats);
+            if let Some(info) = &stats {
+                if let Some(next) = info.restored {
+                    ui.weak(format!("上次磁盘恢复 · 从第 {} 帧继续", next + 1));
                 }
-                if count > 0 || frames > 0 {
-                    ui.separator();
-                    ui.label(format!(
-                        "反馈缓存 · {count} 份 · {:.1} MiB",
-                        bytes as f64 / 1048576.
-                    ))
-                    .on_hover_text(
-                        "按 RGBA8 像素估算，最多 128 份或 128 MiB。不含当前画面和其他渲染资源。",
-                    );
-                    ui.label(format!("上次反馈定位渲染 {frames} 帧"));
-                    if ui
-                        .add_enabled(
-                            count > 0 && view.preview.as_ref().is_none_or(|w| !w.pending),
-                            e::Button::new("清空内存检查点"),
-                        )
-                        .on_hover_text("保留磁盘缓存和当前播放画面")
-                        .clicked()
-                    {
-                        if let Some(w) = &mut view.preview {
-                            w.clear(false);
-                        } else {
-                            view.gpu.drop_checkpoints();
-                        }
-                    }
-                    ui.separator();
+                if info.busy {
+                    ui.weak(&info.message);
+                }
+                if ui
+                    .add_enabled(
+                        view.preview.as_ref().is_some_and(|w| !w.pending),
+                        e::Button::new("清空所有工程的反馈缓存"),
+                    )
+                    .on_hover_text("仅删除本机 AnimationAgent 反馈缓存，覆盖所有项目")
+                    .clicked()
+                    && let Some(w) = &mut view.preview
+                {
+                    w.clear(true);
                 }
             }
-            if ui.button("安装插件目录…").clicked()
-                && let Some(dir) = rfd::FileDialog::new().pick_folder()
-            {
-                let pixel = Plugin::read(&dir)?;
-                if super::sharing::confirm(
-                    "安装特效插件",
-                    format!(
-                        "{} · {} v{}\n{}\n仅安装可信来源。",
-                        pixel.name,
-                        pixel.id,
-                        pixel.version,
-                        dir.display()
-                    ),
-                ) {
-                    effects::install(&pixel)?;
-                    self.refresh_effects();
-                }
-                ui.close();
-            }
-            if ui.button("重新扫描并刷新预览").clicked() {
-                self.refresh_effects();
-                ui.close();
-            }
-            if let Ok(path) = effects::user_dir() {
-                ui.label(path.display().to_string());
-                #[cfg(windows)]
-                if ui.button("打开用户插件目录").clicked() {
-                    std::fs::create_dir_all(&path)?;
-                    std::process::Command::new("explorer.exe")
-                        .arg(&path)
-                        .spawn()?;
-                    ui.close();
-                }
-            }
-            ui.separator();
-            e::ScrollArea::vertical()
-                .max_height(300.)
-                .show(ui, |ui| -> Result<()> {
-                    for (label, path, enabled) in &catalog.users {
-                        let mut value = *enabled;
-                        if ui
-                            .push_id(path, |ui| ui.checkbox(&mut value, label).changed())
-                            .inner
-                        {
-                            let marker = path.join("disabled");
-                            if value {
-                                std::fs::remove_file(marker)?;
-                            } else {
-                                std::fs::File::create_new(marker)?;
-                            }
-                            self.refresh_effects();
-                            ui.close();
-                        }
-                    }
-                    ui.weak("当前可用");
-                    for p in catalog.plugins.values() {
-                        ui.label(format!(
-                            "{} · {} · {} v{}",
-                            p.name,
-                            category(p),
-                            p.id,
-                            p.version
-                        ))
-                        .on_hover_text(&p.digest);
-                    }
-                    for err in &catalog.errors {
-                        ui.colored_label(C::YELLOW, err);
-                    }
-                    Ok(())
-                })
-                .inner?;
-            if ui.button("核对工程依赖").clicked() {
-                let mut deps = BTreeSet::new();
-                effects::visit(&self.doc.p, &mut |q| {
-                    deps.insert(match catalog.resolve(q) {
-                        Ok(p) => format!("已安装 {} v{}", p.id, p.version),
-                        Err(e) => e.to_string(),
-                    });
-                    Ok(())
-                })?;
-                rfd::MessageDialog::new()
-                    .set_title("工程特效依赖")
-                    .set_description(if deps.is_empty() {
-                        "没有启用的特效插件".into()
+            if count > 0 || frames > 0 {
+                ui.separator();
+                ui.label(format!(
+                    "反馈缓存 · {count} 份 · {:.1} MiB",
+                    bytes as f64 / 1048576.
+                ))
+                .on_hover_text(
+                    "按 RGBA8 像素估算，最多 128 份或 128 MiB。不含当前画面和其他渲染资源。",
+                );
+                ui.label(format!("上次反馈定位渲染 {frames} 帧"));
+                if ui
+                    .add_enabled(
+                        count > 0 && view.preview.as_ref().is_none_or(|w| !w.pending),
+                        e::Button::new("清空内存检查点"),
+                    )
+                    .on_hover_text("保留磁盘缓存和当前播放画面")
+                    .clicked()
+                {
+                    if let Some(w) = &mut view.preview {
+                        w.clear(false);
                     } else {
-                        deps.into_iter().collect::<Vec<_>>().join("\n")
-                    })
-                    .show();
+                        view.gpu.drop_checkpoints();
+                    }
+                }
+                ui.separator();
+            }
+        }
+        if ui.button("安装插件目录…").clicked()
+            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+        {
+            let pixel = Plugin::read(&dir)?;
+            if super::sharing::confirm(
+                "安装特效插件",
+                format!(
+                    "{} · {} v{}\n{}\n仅安装可信来源。",
+                    pixel.name,
+                    pixel.id,
+                    pixel.version,
+                    dir.display()
+                ),
+            ) {
+                effects::install(&pixel)?;
+                self.refresh_effects();
+            }
+            ui.close();
+        }
+        commands::Command::RefreshEffects.menu(self, ui)?;
+        if let Ok(path) = effects::user_dir() {
+            ui.add(e::Label::new(path.display().to_string()).truncate())
+                .on_hover_text(path.display().to_string());
+            #[cfg(windows)]
+            if ui.button("打开用户插件目录").clicked() {
+                std::fs::create_dir_all(&path)?;
+                std::process::Command::new("explorer.exe")
+                    .arg(&path)
+                    .spawn()?;
                 ui.close();
             }
-            Ok(())
-        })
-        .inner
-        .transpose()?;
+        }
+        ui.separator();
+        e::ScrollArea::vertical()
+            .max_height(300.)
+            .show(ui, |ui| -> Result<()> {
+                for (label, path, enabled) in &catalog.users {
+                    let mut value = *enabled;
+                    if ui
+                        .push_id(path, |ui| ui.checkbox(&mut value, label).changed())
+                        .inner
+                    {
+                        let marker = path.join("disabled");
+                        if value {
+                            std::fs::remove_file(marker)?;
+                        } else {
+                            std::fs::File::create_new(marker)?;
+                        }
+                        self.refresh_effects();
+                        ui.close();
+                    }
+                }
+                ui.weak("当前可用");
+                for p in catalog.plugins.values() {
+                    ui.label(format!(
+                        "{} · {} · {} v{}",
+                        p.name,
+                        category(p),
+                        p.id,
+                        p.version
+                    ))
+                    .on_hover_text(&p.digest);
+                }
+                for err in &catalog.errors {
+                    ui.colored_label(C::YELLOW, err);
+                }
+                Ok(())
+            })
+            .inner?;
+        if ui
+            .add_enabled(!self.doc.p.is_null(), e::Button::new("核对工程依赖"))
+            .clicked()
+        {
+            let mut deps = BTreeSet::new();
+            effects::visit(&self.doc.p, &mut |q| {
+                deps.insert(match catalog.resolve(q) {
+                    Ok(p) => format!("已安装 {} v{}", p.id, p.version),
+                    Err(e) => e.to_string(),
+                });
+                Ok(())
+            })?;
+            rfd::MessageDialog::new()
+                .set_title("工程特效依赖")
+                .set_description(if deps.is_empty() {
+                    "没有启用的特效插件".into()
+                } else {
+                    deps.into_iter().collect::<Vec<_>>().join("\n")
+                })
+                .show();
+            ui.close();
+        }
         Ok(())
     }
 }

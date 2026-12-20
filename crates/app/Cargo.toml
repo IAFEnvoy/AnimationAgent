@@ -10,6 +10,7 @@ name = "aa_core"
 path = "src/runtime.rs"
 
 [dependencies]
+aa-animate-core = { path = "../animate-core" }
 libloading = "0.8.9"
 egui = "0.38"
 egui-wgpu = { version = "0.38", default-features = false }
@@ -44,7 +45,15 @@ sha2 = "0.10"
 zeno = "0.3"
 tiny-skia = { version = "0.11.4", default-features = false, features = ["std", "simd"] }
 encoding_rs = "0.8"
+elegance = { version = "0.22.0", package = "egui-elegance" }
+
+hyper = { version="1", features=["server","http1"] }
+hyper-util = { version="0.1", features=["tokio"] }
+http-body-util = "0.1"
+getrandom = "0.4"
 
 [dev-dependencies]
 symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4"] }
 png = "0.18"
+[target.'cfg(windows)'.dependencies]
+windows-sys = {version="0.61",features=["Win32_Security_Cryptography","Win32_Foundation","Win32_System_Console"]}

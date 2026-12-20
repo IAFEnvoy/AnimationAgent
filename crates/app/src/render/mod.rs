@@ -107,6 +107,20 @@ pub fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> &'a str {
             "frames"
         },
     );
+    if !f.setup
+        && let Some(index) = o["_lipFrame"].as_u64()
+    {
+        if let Some(frame) = frames
+            .get(index as usize)
+            .filter(|v| !st(v, "url").is_empty())
+        {
+            return st(frame, "url");
+        }
+        if expression {
+            return st(&a["defaultFrame"], "url");
+        }
+        return frames.first().map_or(st(a, "url"), |v| st(v, "url"));
+    }
     if f.setup
         && a["stillFrameSource"] == "frame"
         && let Some(still) = frames.get(n(a, "stillFrameIndex", 0.) as usize)

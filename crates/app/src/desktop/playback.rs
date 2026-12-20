@@ -11,7 +11,7 @@ impl Studio {
         let narrator = self.doc.p["narrator"].clone();
         let endpoint = self.endpoint.clone();
         let voice = self.voice;
-        self.job(move || {
+        self.job_as(TaskKind::Speech, move || {
             Ok(Finished::Edit(media::synthesize(
                 (&path, &root),
                 before,
@@ -35,7 +35,7 @@ impl Studio {
             let i = self.doc.ep;
             let root = self.doc.root().to_owned();
             let progress = self.progress.clone();
-            self.job(move || {
+            self.job_as(TaskKind::Export, move || {
                 media::export(&root, &p, &p["episodes"][i], &dest, progress)?;
                 Ok(Finished::Video(dest))
             });
@@ -58,7 +58,9 @@ impl Studio {
             .map(length)
             .sum::<f32>()
             + self.time;
-        match Mix::episode(self.doc.root(), &self.doc.p, ep).and_then(|m| m.play(offset)) {
+        match Mix::episode(self.doc.root(), &self.doc.p, ep)
+            .and_then(|m| m.play(offset, self.player.speed, self.player.audio_gain.clone()))
+        {
             Ok(stream) => self.audio = stream,
             Err(e) => self.status = format!("静音预览 · {e}"),
         }
@@ -67,7 +69,7 @@ impl Studio {
     }
     pub(super) fn tick(&mut self, ui: &Ui) -> Result<()> {
         if let Some((start, offset)) = self.playing {
-            let mut t = start.elapsed().as_secs_f32() * 1000. + offset;
+            let mut t = start.elapsed().as_secs_f32() * 1000. * self.player.speed + offset;
             let list = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
             let mut i = 0;
             while i + 1 < list.len() && t >= length(&list[i]) {
@@ -80,7 +82,12 @@ impl Studio {
             let end = length(self.doc.scene());
             self.time = t.min(end);
             if t >= end {
-                self.stop()
+                self.stop();
+                if self.player.looping {
+                    self.doc.select(self.doc.ep, 0);
+                    self.time = 0.;
+                    self.playback()?;
+                }
             }
             ui.ctx().request_repaint();
         }
@@ -89,7 +96,7 @@ impl Studio {
                 .request_repaint_after(std::time::Duration::from_millis(100));
             match rx.try_recv() {
                 Ok(r) => {
-                    self.worker = None;
+                    self.finish_task();
                     match r? {
                         Finished::Import(batch) => {
                             self.importing = Some(import::Dialog::new(batch, self.source));
@@ -106,7 +113,7 @@ impl Studio {
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.worker = None;
+                    self.finish_task();
                     self.status = "后台任务异常结束".into();
                 }
                 _ => {}

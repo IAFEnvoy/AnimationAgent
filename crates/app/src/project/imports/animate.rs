@@ -1,5 +1,14 @@
 use super::*;
+use std::borrow::Cow;
 use zip::ZipArchive;
+
+pub(super) fn library_key(name: &str) -> Cow<'_, str> {
+    if name.contains('\\') {
+        Cow::Owned(name.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(name)
+    }
+}
 fn take(data: impl Read, budget: &mut usize) -> Result<Vec<u8>> {
     let mut v = vec![];
     data.take(*budget as u64 + 1).read_to_end(&mut v)?;
@@ -65,8 +74,9 @@ impl Batch {
         .canonicalize()?;
         let mut budget = 256 * MB;
         self.library(|name| {
-            path(name)?;
-            let file = dir.join(name);
+            let key = library_key(name);
+            path(&key)?;
+            let file = dir.join(key.as_ref());
             if !file.exists() {
                 return Ok(None);
             }
@@ -89,16 +99,28 @@ impl Batch {
                 if f.is_dir() {
                     continue;
                 }
-                let name = f.name().to_owned();
+                let name = library_key(f.name()).into_owned();
+                path(&name)?;
                 ensure!(
                     files.insert(name, take(f, &mut budget)?).is_none(),
                     "重复 FLA 文件"
                 );
             }
         } else {
-            files = fla_data::unpack(Cursor::new(data))?;
+            for (name, data) in fla_data::unpack(Cursor::new(data))? {
+                let name = library_key(&name).into_owned();
+                if name.ends_with('/') && data.is_empty() {
+                    continue;
+                }
+                path(&name)?;
+                ensure!(files.insert(name, data).is_none(), "重复 FLA 文件");
+            }
         }
-        self.library(|key| Ok(files.get(key).cloned()))
+        self.library(|name| {
+            let key = library_key(name);
+            path(&key)?;
+            Ok(files.get(key.as_ref()).cloned())
+        })
     }
     fn library(&mut self, mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>>) -> Result<()> {
         let bytes = fetch("DOMDocument.xml")?.context("缺少 DOMDocument.xml")?;
@@ -143,7 +165,7 @@ impl Batch {
                 .collect::<Vec<_>>();
             if refs.len() == 1 {
                 aliases
-                    .entry(refs[0].into())
+                    .entry(library_key(refs[0]).into_owned())
                     .or_default()
                     .push(sym.root_element().attribute("name").unwrap_or(href).into());
             } else if let Some(frames) = bitmap_timeline(&sym, fps) {
@@ -181,12 +203,16 @@ impl Batch {
                 skipped += 1;
                 continue;
             };
-            let label = if let Some(names) = aliases.get(id) {
+            let key = library_key(id);
+            let label = if let Some(names) = aliases.get(key.as_ref()) {
                 format!("{} · {id}", names.join(" / "))
             } else {
                 id.to_owned()
             };
-            lookup.insert(id, pic.clone());
+            ensure!(
+                lookup.insert(key.into_owned(), pic.clone()).is_none(),
+                "重名位图 {id}"
+            );
             self.still(label, pic, "FLA/XFL")?;
         }
         for (name, keys) in clips {
@@ -194,7 +220,7 @@ impl Batch {
                 .into_iter()
                 .map(|(key, ms)| {
                     Some(Frame {
-                        image: lookup.get(key.as_str())?.clone(),
+                        image: lookup.get(library_key(&key).as_ref())?.clone(),
                         ms,
                     })
                 })
@@ -209,6 +235,7 @@ impl Batch {
             .iter()
             .map(|data| parse(data))
             .collect::<Result<Vec<_>>>()?;
+        let stage_start = self.stages.len();
         match stage::build(&doc, &symbols, &lookup, fps) {
             Ok(mut stages) => self.stages.append(&mut stages),
             Err(err) if self.items.len() > start => self
@@ -216,7 +243,17 @@ impl Batch {
                 .push(format!("场景无法转换，仍可导入位图 · {err:#}")),
             Err(err) => return Err(err),
         }
-        self.notices.push(format!("Animate 位图库 {} 项，素材模式跳过 {skipped} 个缺失资源或复合元件。可切换至新场景模式保留层级。",self.items.len()-start));
+        let count = self.items.len() - start;
+        let notice = if count == 0 && self.stages.len() > stage_start {
+            format!(
+                "没有可单独导入的位图；请选择「导入为新场景」保留矢量与元件层级（位图模式未列出 {skipped} 项）。"
+            )
+        } else {
+            format!(
+                "Animate 位图库 {count} 项，素材模式未列出 {skipped} 个缺失资源或复合元件。可切换至新场景模式保留层级。"
+            )
+        };
+        self.notices.push(notice);
         Ok(())
     }
 }

@@ -39,11 +39,7 @@ fn ungroup_preserves_shear_flip_and_pivot() -> anyhow::Result<()> {
     let path = dir.path().join("transform.aaproj");
     d.save_copy(&path)?;
     same_affine(expected, Aff::local(&d.objs()[0]));
-    d.export_legacy(&dir.path().join("transform.anime"))?;
-    same_affine(
-        expected,
-        Aff::local(&Document::open(&dir.path().join("transform.anime"))?.objs()[0]),
-    );
+    same_affine(expected, Aff::local(&Document::open(&path)?.objs()[0]));
     Ok(())
 }
 #[test]

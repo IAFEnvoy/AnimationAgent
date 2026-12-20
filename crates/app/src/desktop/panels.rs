@@ -1,178 +1,5 @@
 use super::*;
 impl Studio {
-    pub(super) fn top(&mut self, ui: &mut Ui) -> Result<()> {
-        ui.horizontal_centered(|ui| -> Result<()> {
-            ui.label(R::new("AnimationAgent").size(19.).strong().color(MINT));
-            ui.separator();
-            let dirty = self.doc.dirty();
-            if ui.button("新建").clicked()
-                && let Some(p) = save_dialog().set_file_name("新工程.aaproj").save_file()
-            {
-                self.open(&p, true)?;
-            }
-            if ui.button("打开").clicked()
-                && let Some(p) = anime_dialog().pick_file()
-            {
-                self.open(&p, false)?;
-            }
-            self.plugin_menu(ui)?;
-            if self.doc.p.is_null() {
-                return Ok(());
-            }
-            if ui.button(if dirty { "保存 *" } else { "保存" }).clicked() {
-                self.doc.convert()?;
-                self.doc.save()?;
-                self.status = format!("已保存 {}", self.doc.path.display());
-            }
-            if ui
-                .button("另存")
-                .on_hover_text("保存工程副本并重新计算相对路径，素材保留在原位")
-                .clicked()
-                && let Some(path) = save_dialog()
-                    .set_directory(self.doc.path.parent().unwrap())
-                    .set_file_name("副本.aaproj")
-                    .save_file()
-            {
-                self.doc.save_copy(&path)?;
-                self.status = "已切换到副本".into();
-            }
-            if ui
-                .button("导出旧版")
-                .on_hover_text("导出 .anime 和相对路径素材，不切换当前工程")
-                .clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("旧版兼容工程", &["anime"])
-                    .set_file_name("兼容副本.anime")
-                    .save_file()
-            {
-                let mut plugins = false;
-                crate::effects::visit(&self.doc.p, &mut |_| {
-                    plugins = true;
-                    Ok(())
-                })?;
-                if plugins
-                    && !sharing::confirm(
-                        "导出旧版",
-                        "原版编辑器无法播放独立特效插件。仍然导出兼容副本？".into(),
-                    )
-                {
-                    return Ok(());
-                }
-                self.doc.export_legacy(&path)?;
-                self.status = format!("已导出 {}", path.display());
-            }
-            ui.menu_button("分享", |ui| -> Result<()> {
-                for (label, delta) in [
-                    ("完整打包 .aapack", false),
-                    ("差量打包 · 选择双方共同基准", true),
-                ] {
-                    if ui.button(label).clicked() {
-                        ui.close();
-                        self.share(delta)?;
-                    }
-                }
-                ui.separator();
-                if ui.button("合并差量包到当前工程…").clicked() {
-                    ui.close();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("差量包", &["aapack"])
-                        .pick_file()
-                    {
-                        self.merge_pack(&path)?;
-                    }
-                }
-                if ui.button("核对并更新素材指纹").clicked() {
-                    ui.close();
-                    self.verify_assets()?;
-                }
-                Ok(())
-            })
-            .inner
-            .transpose()?;
-            if ui.button("刷新").clicked() {
-                self.stop();
-                self.doc.reload()?;
-                self.render_key.clear();
-                if let Some(view) = &mut self.view {
-                    view.preview = None;
-                    view.gpu.clear();
-                }
-            }
-            if ui
-                .add_enabled(!self.doc.undo.is_empty() || dirty, e::Button::new("撤销"))
-                .clicked()
-            {
-                self.stop();
-                self.doc.history(false)?;
-            }
-            if ui
-                .add_enabled(!self.doc.redo.is_empty(), e::Button::new("重做"))
-                .clicked()
-            {
-                self.stop();
-                self.doc.history(true)?;
-            }
-            ui.separator();
-            ui.label(
-                R::new(
-                    st(&self.doc.p["meta"], "name")
-                        .chars()
-                        .take(16)
-                        .collect::<String>(),
-                )
-                .strong(),
-            )
-            .on_hover_text(self.doc.path.display().to_string());
-            if !self.doc.scene().is_null() {
-                ui.with_layout(
-                    e::Layout::right_to_left(e::Align::Center),
-                    |ui| -> Result<()> {
-                        if button(ui, "  导出本集  ") {
-                            self.stop();
-                            self.export()?
-                        }
-                        if ui.button("保存画帧").clicked()
-                            && let Some(dest) = rfd::FileDialog::new()
-                                .add_filter("PNG", &["png"])
-                                .set_file_name("画帧.png")
-                                .save_file()
-                        {
-                            ensure!(!dest.exists(), "文件已存在");
-                            let res = &self.doc.p["meta"]["resolution"];
-                            let w = n(res, "w", 1920.).clamp(2., 7680.) as u32;
-                            let h = n(res, "h", 1080.).clamp(2., 4320.) as u32;
-
-                            let mut gpu = Renderer::headless(w, h)?;
-                            gpu.sequential_export();
-                            gpu.draw_scene(
-                                self.doc.root(),
-                                &self.doc.p,
-                                self.doc.scene(),
-                                self.time,
-                                self.setup,
-                            );
-                            ensure!(gpu.warning.is_empty(), "{}", gpu.warning);
-                            let mut file =
-                                std::io::BufWriter::new(std::fs::File::create_new(dest)?);
-                            use image::ImageEncoder;
-                            image::codecs::png::PngEncoder::new(&mut file).write_image(
-                                &gpu.pixels()?,
-                                w,
-                                h,
-                                image::ExtendedColorType::Rgba8,
-                            )?;
-                            std::io::Write::flush(&mut file)?;
-                            self.status = "已保存 PNG".into();
-                        }
-                        Ok(())
-                    },
-                )
-                .inner?
-            }
-            Ok(())
-        })
-        .inner
-    }
     pub(super) fn project(&mut self, ui: &mut Ui) -> Result<()> {
         if ui.button("＋ 新增分集").clicked() {
             let idx = arr(&self.doc.p, "episodes").len();
@@ -290,99 +117,158 @@ impl Studio {
         Ok(())
     }
     pub(super) fn layers(&mut self, ui: &mut Ui) -> Result<()> {
-        ui.horizontal_wrapped(|ui| {
-            for (kind, name) in [
-                ("text", "文字"),
-                ("prop", "色块"),
-                ("mask", "遮罩"),
-                ("symbol", "元件"),
-                ("light", "灯光"),
-                ("screen_effect", "转场"),
-            ] {
-                if ui.button(format!("＋{name}")).clicked() {
-                    let mut o = self.doc.make(kind, name);
-                    if kind == "prop" {
-                        o["color"] = json!("#63dabb");
-                    }
-                    if kind == "text" {
-                        o["content"] = json!("输入文字");
-                    }
-                    self.doc.insert(o);
-                    self.setup = true;
-                    self.right = 0;
-                }
-            }
-        });
-        if ui.button("镜头与视频设置").clicked() {
-            self.doc.object.clear();
-            self.right = 0;
-        }
-        ui.separator();
-        let mut folded = None;
-        for (i, depth, branch) in layer_rows(self.doc.objs()) {
-            if folded.is_some_and(|d| depth > d) {
-                continue;
-            }
-            folded = None;
-            let o = &self.doc.objs()[i];
-            let name = st(o, "name").to_owned();
-            let key = st(o, "id").to_owned();
-
-            let visible = o["visible"] != false;
-            ui.push_id(&key, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(depth.min(10) as f32 * 9.);
-                    if branch {
-                        let id = ui.scope_id().with("fold");
-                        let mut closed = ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default());
-                        if ui.small_button(if closed { "▶" } else { "▼" }).clicked() {
-                            closed = !closed;
-                            ui.data_mut(|d| d.insert_temp(id, closed));
+        use transport::{Icon, icon};
+        let ids: BTreeSet<_> = self
+            .doc
+            .objs()
+            .iter()
+            .map(|object| st(object, "id"))
+            .collect();
+        self.group.retain(|id| ids.contains(id.as_str()));
+        ui.horizontal(|ui| {
+            ui.weak(format!("{} 个图层", self.doc.objs().len()));
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                ui.menu_button("＋", |ui| {
+                    for (kind, name) in [
+                        ("text", "文字"),
+                        ("prop", "色块"),
+                        ("mask", "遮罩"),
+                        ("symbol", "元件"),
+                        ("light", "灯光"),
+                        ("screen_effect", "转场"),
+                    ] {
+                        if ui.button(name).clicked() {
+                            let mut object = self.doc.make(kind, name);
+                            if kind == "prop" {
+                                object["color"] = json!("#63dabb");
+                            }
+                            if kind == "text" {
+                                object["content"] = json!("输入文字");
+                            }
+                            self.doc.insert(object);
+                            self.layer_filter.clear();
+                            self.setup = true;
+                            self.workspace.request(PanelId::Properties);
+                            self.inspector_hidden = false;
+                            ui.close();
                         }
-                        if closed {
-                            folded = Some(depth);
-                        }
-                    }
-                    if ui
-                        .small_button(if visible { "显" } else { "隐" })
-                        .on_hover_text("显示 / 隐藏")
-                        .clicked()
-                    {
-                        self.doc.scene_mut()["setup"]["objects"][i]["visible"] = json!(!visible);
-                    }
-                    let mut flag = self.group.contains(&key);
-                    if ui
-                        .checkbox(&mut flag, "")
-                        .on_hover_text("加入组合")
-                        .changed()
-                    {
-                        if flag {
-                            self.group.insert(key.clone());
-                        } else {
-                            self.group.remove(&key);
-                        }
-                    }
-                    if ui.selectable_label(self.doc.object == key, name).clicked() {
-                        self.doc.object = key.clone();
-                        self.right = 0;
                     }
                 })
+                .response
+                .on_hover_text("新建图层");
+                if icon(ui, Icon::Camera, "镜头与视频设置", false, false).clicked() {
+                    self.doc.object.clear();
+                    self.workspace.request(PanelId::Properties);
+                    self.inspector_hidden = false;
+                }
             });
+        });
+        ui.add(
+            e::TextEdit::singleline(&mut self.layer_filter)
+                .hint_text("搜索图层")
+                .desired_width(f32::INFINITY),
+        );
+        if !self.group.is_empty() {
+            self.layer_selection_tools(ui)?;
         }
-        self.group
-            .retain(|id| self.doc.objs().iter().any(|o| o["id"] == *id));
+        ui.separator();
+        let query = self.layer_filter.trim().to_lowercase();
+        let rows = layer_rows(self.doc.objs());
+        let matches = matching_layers(self.doc.objs(), &rows, &query);
+        e::ScrollArea::vertical().id_salt("scene-layers").show(ui, |ui| {
+            if rows.is_empty() {
+                ui.weak("本场暂无图层");
+            } else if !matches.iter().any(|&matched| matched) {
+                ui.weak("没有匹配的图层");
+            }
+            ui.spacing_mut().item_spacing = vec2(3., 2.);
+            let mut folded = None;
+            for ((index, depth, branch), matched) in rows.into_iter().zip(matches) {
+                if !matched || folded.is_some_and(|parent| depth > parent) { continue; }
+                folded = None;
+                let object = &self.doc.objs()[index];
+                let name = st(object, "name").to_owned();
+                let id = st(object, "id").to_owned();
+                let visible = object["visible"] != false;
+                ui.push_id(&id, |ui| {
+                    let selected = self.doc.object == id;
+                    e::Frame::new().corner_radius(5.).fill(if selected { ui.visuals().selection.bg_fill } else { C::TRANSPARENT }).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_space(depth.min(5) as f32 * 8.);
+                            let fold_id = ui.scope_id().with("fold");
+                            let mut closed = ui.data(|data| data.get_temp::<bool>(fold_id).unwrap_or_default());
+                            if branch && query.is_empty() {
+                                if icon(ui, Icon::Chevron(closed), if closed { "展开组" } else { "折叠组" }, false, false).clicked() {
+                                    closed = !closed;
+                                    ui.data_mut(|data| data.insert_temp(fold_id, closed));
+                                }
+                                if closed { folded = Some(depth); }
+                            } else {
+                                ui.add_space(24.);
+                            }
+                            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                                let (eye, hint) = if visible { (Icon::Eye, "隐藏图层") } else { (Icon::EyeOff, "显示图层") };
+                                if icon(ui, eye, hint, false, false).clicked() {
+                                    self.doc.scene_mut()["setup"]["objects"][index]["visible"] = json!(!visible);
+                                }
+                                let checked = self.group.contains(&id);
+                                if icon(ui, Icon::CheckBox(checked), if checked { "取消勾选" } else { "勾选图层" }, checked, false).clicked() {
+                                    if checked { self.group.remove(&id); } else { self.group.insert(id.clone()); }
+                                }
+                                ui.with_layout(e::Layout::left_to_right(e::Align::Center), |ui| {
+                                    let label = if visible { R::new(&name) } else { R::new(&name).weak() };
+                                    if ui.add(e::Label::new(label).truncate().sense(Sense::click())).on_hover_text(&name).clicked() {
+                                        self.doc.object = id.clone();
+                                        self.workspace.request(PanelId::Properties);
+                                        self.inspector_hidden = false;
+                                    }
+                                });
+                            });
+                        });
+                    });
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn layer_selection_tools(&mut self, ui: &mut Ui) -> Result<()> {
+        use transport::{Icon, icon};
+        ui.horizontal(|ui| -> Result<()> {
+            ui.weak(format!("已勾选 {} 层", self.group.len()));
+            ui.with_layout(
+                e::Layout::right_to_left(e::Align::Center),
+                |ui| -> Result<()> {
+                    if icon(ui, Icon::Clear, "清空勾选", false, false).clicked() {
+                        self.group.clear();
+                    }
+                    let grouped = ui
+                        .add_enabled_ui(self.group.len() > 1, |ui| {
+                            icon(ui, Icon::Group, "组合勾选图层", false, false)
+                        })
+                        .inner;
+                    if grouped.clicked() {
+                        self.doc
+                            .group(&self.group.iter().cloned().collect::<Vec<_>>())?;
+                        self.group.clear();
+                    }
+                    Ok(())
+                },
+            )
+            .inner
+        })
+        .inner?;
         if self.group.len() > 1 {
-            ui.label(format!("已选 {} 层", self.group.len()));
             for (axis, labels) in [
                 ["左对齐", "水平居中", "右对齐", "水平分布"],
                 ["顶对齐", "垂直居中", "底对齐", "垂直分布"],
             ]
-            .iter()
+            .into_iter()
             .enumerate()
             {
-                ui.horizontal_wrapped(|ui| -> Result<()> {
-                    for (mode, label) in labels.iter().enumerate() {
-                        if ui.small_button(*label).clicked() {
+                ui.horizontal(|ui| -> Result<()> {
+                    for (mode, label) in labels.into_iter().enumerate() {
+                        if icon(ui, Icon::Align(axis, mode), label, false, false).clicked() {
                             crate::workbench::arrange(&mut self.doc, &self.group, axis, mode)?;
                             self.setup = true;
                         }
@@ -392,16 +278,27 @@ impl Studio {
                 .inner?;
             }
         }
-        if !self.group.is_empty() && ui.small_button("清空勾选").clicked() {
-            self.group.clear();
-        }
-        if !self.group.is_empty() && ui.button("组合勾选图层").clicked() {
-            self.doc
-                .group(&self.group.iter().cloned().collect::<Vec<_>>())?;
-            self.group.clear();
-        }
         Ok(())
     }
+}
+
+fn matching_layers(objects: &[V], rows: &[(usize, usize, bool)], query: &str) -> Vec<bool> {
+    if query.is_empty() {
+        return vec![true; rows.len()];
+    }
+    let mut matching = vec![false; rows.len()];
+    let mut ancestors = Vec::new();
+    for (row, &(index, depth, _)) in rows.iter().enumerate() {
+        ancestors.truncate(depth);
+        if st(&objects[index], "name").to_lowercase().contains(query) {
+            matching[row] = true;
+            for &ancestor in &ancestors {
+                matching[ancestor] = true;
+            }
+        }
+        ancestors.push(row);
+    }
+    matching
 }
 
 fn layer_rows(objects: &[V]) -> Vec<(usize, usize, bool)> {

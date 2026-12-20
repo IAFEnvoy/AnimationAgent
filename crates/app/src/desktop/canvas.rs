@@ -1,30 +1,58 @@
 use super::*;
 impl Studio {
+    pub(super) fn fit_canvas(&mut self) {
+        self.zoom = 1.;
+        self.pan = e::Vec2::ZERO;
+    }
     pub(super) fn canvas(&mut self, ui: &mut Ui, state: &egui_wgpu::RenderState) -> Result<()> {
         if self.doc.scene().is_null() {
             ui.centered_and_justified(|ui| ui.label("在左侧工程面板中添加场景"));
             return Ok(());
         }
-        ui.horizontal(|ui| {
-            ui.strong(st(self.doc.scene(), "title"));
-            ui.separator();
-            if ui.button("−").clicked() {
-                self.zoom = (self.zoom / 1.2).max(0.25);
-            }
-            if ui
-                .button(format!("{:.0}%  适配", self.zoom * 100.))
-                .clicked()
-            {
-                self.zoom = 1.;
-                self.pan = e::Vec2::ZERO
-            }
-            if ui.button("＋").clicked() {
-                self.zoom = (self.zoom * 1.2).min(6.);
-            }
-            ui.weak("中键平移 · Alt 拖中心 · Shift 等比缩放或 15° 吸附");
-        });
+        ui.horizontal(|ui| -> Result<()> {
+            ui.with_layout(
+                e::Layout::right_to_left(e::Align::Center),
+                |ui| -> Result<()> {
+                    if ui
+                        .selectable_label(!self.inspector_hidden, "检查器")
+                        .on_hover_text("显示或隐藏右侧检查器")
+                        .clicked()
+                    {
+                        commands::Command::Inspector.run(self)?;
+                    }
+                    if ui.button("＋").on_hover_text("放大").clicked() {
+                        self.zoom = (self.zoom * 1.2).min(6.);
+                    }
+                    if ui
+                        .button(format!("{:.0}%", self.zoom * 100.))
+                        .on_hover_text("适配画布")
+                        .clicked()
+                    {
+                        self.fit_canvas();
+                    }
+                    if ui.button("−").on_hover_text("缩小").clicked() {
+                        self.zoom = (self.zoom / 1.2).max(0.25);
+                    }
+                    ui.separator();
+                    ui.add(e::Label::new(R::new("操作提示").small().weak()).sense(Sense::hover()))
+                        .on_hover_text(
+                            "滚轮缩放 · 中键平移 · Alt 拖中心 · Shift 等比缩放或 15° 吸附",
+                        );
+                    ui.with_layout(e::Layout::left_to_right(e::Align::Center), |ui| {
+                        appearance::eyebrow(ui, "画布");
+                        ui.add(
+                            e::Label::new(R::new(st(self.doc.scene(), "title")).strong())
+                                .truncate(),
+                        );
+                    });
+                    Ok(())
+                },
+            )
+            .inner
+        })
+        .inner?;
         if self.playing.is_some()
-            || self.right != 2
+            || !self.workspace.visible(PanelId::Motion)
             || self
                 .path_editor
                 .as_mut()
@@ -32,6 +60,11 @@ impl Studio {
         {
             self.path_editor = None;
         }
+        e::Panel::bottom("player_tools")
+            .exact_size(88.)
+            .resizable(false)
+            .show(ui, |ui| self.player_tools(ui))
+            .inner?;
         let res = &self.doc.p["meta"]["resolution"];
         let aspect = (n(res, "w", 1920.) / n(res, "h", 1080.).max(1.)).clamp(0.2, 5.);
         let w = (1280. * aspect.min(1.)) as u32;
@@ -182,8 +215,16 @@ impl Studio {
             Sense::click_and_drag(),
         );
         let paint = ui.painter_at(area);
-        paint.rect_filled(area, 6., C::from_rgb(12, 15, 21));
-        if response.dragged_by(e::PointerButton::Middle) {
+        paint.rect(
+            area,
+            8.,
+            INK,
+            Stroke::new(1., appearance::LINE),
+            e::StrokeKind::Inside,
+        );
+        if response.dragged_by(e::PointerButton::Middle)
+            || (self.workspace.hand && response.dragged_by(e::PointerButton::Primary))
+        {
             self.pan += response.drag_delta();
         }
         if response.hovered() {
@@ -197,6 +238,12 @@ impl Studio {
         let size = vec2(width, width / aspect);
         let rect = Rect::from_center_size(area.center() + self.pan, size);
         let screen = |xy: [f32; 2]| rect.min + size * vec2(xy[0], xy[1]);
+        if !pending
+            && view.gpu.warning.is_empty()
+            && (!async_display || view.preview.as_ref().is_some_and(|w| w.published))
+        {
+            self.timings.preview();
+        }
         paint.image(
             view.id,
             rect,
@@ -209,6 +256,28 @@ impl Studio {
             Stroke::new(1., C::from_rgb(70, 78, 89)),
             e::StrokeKind::Outside,
         );
+        if self.workspace.grid {
+            let grid = paint.with_clip_rect(rect.intersect(area));
+            for i in 1..=15 {
+                let x = rect.left() + size.x * i as f32 / 16.;
+                grid.vline(x, rect.y_range(), Stroke::new(1., C::from_white_alpha(65)));
+                if i < 9 {
+                    let y = rect.top() + size.y * i as f32 / 9.;
+                    grid.hline(rect.x_range(), y, Stroke::new(1., C::from_white_alpha(65)));
+                }
+            }
+        }
+        if self.player.safe_area {
+            for margin in [0.05, 0.1] {
+                let guides = Rect::from_min_max(rect.min + size * margin, rect.max - size * margin);
+                paint.rect_stroke(
+                    guides,
+                    0.,
+                    Stroke::new(1., C::WHITE.gamma_multiply(0.65)),
+                    e::StrokeKind::Inside,
+                );
+            }
+        }
         if !view.gpu.warning.is_empty() {
             paint.text(
                 area.left_bottom() + vec2(6., -5.),
@@ -244,6 +313,10 @@ impl Studio {
                 e::FontId::proportional(13.),
                 C::LIGHT_RED,
             );
+        }
+        if self.workspace.hand {
+            response.on_hover_cursor(e::CursorIcon::Grab);
+            return Ok(());
         }
         if playing || pending || draft.is_some() {
             return Ok(());
@@ -323,11 +396,11 @@ impl Studio {
                 if !self.group.remove(&h.id) {
                     self.group.insert(h.id.clone());
                 }
-                self.left = 1;
+                self.workspace.request(PanelId::Layers);
                 return Ok(());
             }
             self.doc.object = hit.map(|h| h.id.clone()).unwrap_or_default();
-            self.right = 0;
+            self.workspace.request(PanelId::Properties);
             if let Some(hit) = hit
                 && let Some(i) = self.doc.selected()
             {

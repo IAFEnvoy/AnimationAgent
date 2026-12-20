@@ -266,6 +266,8 @@ impl Builder<'_> {
                             .find(|x| x.has_tag_name("BitmapFill"))
                             .unwrap();
                         let id = fill.attribute("bitmapPath").unwrap_or("");
+                        let id = animate::library_key(id);
+                        let id = id.as_ref();
                         let Some(pic) = self.pics.get(id) else {
                             self.warn("位图填充素材缺失");
                             continue;
@@ -400,16 +402,14 @@ pub(super) fn guide(key: &Key, start: [f32; 2], end: [f32; 2]) -> Option<Vec<V>>
 
     let mut lines = vec![];
     for shape in frame.descendants().filter(|s| s.has_tag_name("DOMShape")) {
-        let mut transform = matrix(shape);
-        for parent in shape
-            .ancestors()
-            .skip(1)
-            .take_while(|n| !n.has_tag_name("DOMFrame"))
-        {
-            if parent.has_tag_name("DOMGroup") {
-                transform = matrix(parent).mul(transform);
-            }
-        }
+        let transform = element_matrix(shape).unwrap_or_else(|| {
+            shape
+                .ancestors()
+                .skip(1)
+                .take_while(|n| !n.has_tag_name("DOMFrame"))
+                .filter(|n| n.has_tag_name("DOMGroup"))
+                .fold(ID, |nested, group| matrix(group).mul(nested))
+        });
         for mut line in segments(shape).unwrap_or_default() {
             if lines.len() >= 2048 {
                 return None;

@@ -1,3 +1,4 @@
+use crate::timeline::st;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as V, json};
@@ -201,7 +202,8 @@ fn validate(s: &V) -> Result<()> {
         ensure!(blocks.insert(id(b)?), "重复剧本块");
         match b["type"].as_str() {
             Some("dialogue") => ensure!(
-                b["text"].is_string() && seen.contains(b["instanceId"].as_str().unwrap_or("")),
+                b["text"].is_string()
+                    && (st(b, "instanceId").is_empty() || seen.contains(st(b, "instanceId"))),
                 "角色不存在或对白无效"
             ),
             Some("narration") => ensure!(b["text"].is_string(), "旁白无效"),

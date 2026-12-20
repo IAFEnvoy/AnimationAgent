@@ -11,6 +11,7 @@ use crate::{
 use anyhow::Result;
 use egui::{ComboBox, DragValue, TextEdit, Ui};
 pub use script::script_panel;
+pub(super) mod sidebar;
 use serde_json::{Value as V, json};
 pub(crate) fn text(ui: &mut Ui, o: &mut V, k: &str, label: &str, multi: bool) -> bool {
     ui.label(label);
@@ -129,4 +130,21 @@ pub(crate) fn easing(ui: &mut Ui, item: &mut V) {
             ("easeInOutBounce", "弹跳进出"),
         ],
     );
+}
+
+fn section<R>(ui: &mut Ui, title: &str, open: bool, body: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    use crate::desktop::appearance;
+    egui::Frame::new()
+        .fill(appearance::CHROME)
+        .stroke(egui::Stroke::new(1., appearance::LINE))
+        .corner_radius(6)
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+                .default_open(open)
+                .show(ui, body)
+                .body_returned
+        })
+        .inner
 }

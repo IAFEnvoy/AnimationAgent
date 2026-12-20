@@ -1,96 +1,88 @@
 use super::*;
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) -> Result<()> {
+        self.timeline_tools(ui)?;
+        if self.timeline_script {
+            if e::ScrollArea::vertical()
+                .id_salt("script-workspace")
+                .show(ui, |ui| {
+                    inspector::script_panel(ui, &mut self.doc, &mut self.voice, &mut self.endpoint)
+                })
+                .inner?
+            {
+                self.synth(false)?;
+            }
+            return Ok(());
+        }
         let total = length(self.doc.scene());
         self.time = self.time.clamp(0., total);
-        ui.horizontal(|ui| -> Result<()> {
-            if button(
-                ui,
-                if self.playing.is_some() {
-                    "暂停"
-                } else {
-                    "播放"
-                },
-            ) {
-                self.playback()?
-            }
-            if ui.button("回到开头").clicked() {
-                self.stop();
-                self.time = 0.;
-                self.setup = false;
-            }
-            if ui.selectable_label(self.setup, "布景").clicked() {
-                self.stop();
-                self.setup = true;
-            }
-            if ui.selectable_label(!self.setup, "演出").clicked() {
-                self.setup = false;
-            }
-            ui.label(
-                R::new(format!(
-                    "{:06.2}  /  {:.2} s",
-                    self.time / 1000.,
-                    total / 1000.
-                ))
-                .monospace()
-                .color(MINT),
-            );
-            ui.separator();
-            for (k, label) in [
-                ("narration", "＋ 旁白"),
-                ("dialogue", "＋ 对白"),
-                ("action", "＋ 演出"),
-            ] {
-                if ui.button(label).clicked() {
-                    self.stop();
-                    let mut b = json!({"type":k,"id":uid(),"actions":[]});
-                    if k == "action" {
-                        b["duration"] = json!(2000)
-                    } else {
-                        b["text"] = json!("新台词");
-                    }
-                    if k == "dialogue" {
-                        b["instanceId"] = json!(self.doc.object);
-                    }
-                    push(self.doc.scene_mut(), "script", b);
-                    self.doc.block = arr(self.doc.scene(), "script").len() - 1;
-                    self.time = total.min(length(self.doc.scene()) - 1.);
-                    self.right = 1;
-                    self.setup = false;
-                }
-            }
-            Ok(())
-        })
-        .inner?;
         let size = vec2(ui.available_width(), ui.available_height().max(76.));
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 5., INK);
+        painter.rect(
+            rect,
+            7.,
+            INK,
+            Stroke::new(1., appearance::LINE),
+            e::StrokeKind::Inside,
+        );
+        for row in [19., 74.] {
+            let lane = Rect::from_min_max(
+                pos2(rect.left() + 1., rect.top() + row),
+                pos2(rect.right() - 1., rect.top() + row + 27.),
+            );
+            painter.rect_filled(lane, 0., appearance::SURFACE);
+        }
         let left = rect.left() + 65.;
         let w = (rect.width() - 72.).max(1.);
         let x = |ms: f32| left + ms / total * w;
         let y = rect.top();
-        for i in 0..=10 {
-            let px = left + w * i as f32 / 10.;
+        let ticks = if w < 640. { 5 } else { 10 };
+        if self.timeline_grid {
+            for i in 1..ticks * 4 {
+                if i % 4 == 0 {
+                    continue;
+                }
+                let px = left + w * i as f32 / (ticks * 4) as f32;
+                painter.line_segment(
+                    [pos2(px, y + 17.), pos2(px, rect.bottom())],
+                    Stroke::new(1., PANEL.gamma_multiply(0.55)),
+                );
+            }
+        }
+        for i in 0..=ticks {
+            let px = left + w * i as f32 / ticks as f32;
             painter.line_segment(
                 [pos2(px, y + 17.), pos2(px, rect.bottom())],
                 Stroke::new(1., PANEL),
             );
             painter.text(
                 pos2(px, y + 2.),
-                e::Align2::LEFT_TOP,
-                format!("{:.1}", total * i as f32 / 10000.),
+                if i == ticks {
+                    e::Align2::RIGHT_TOP
+                } else {
+                    e::Align2::LEFT_TOP
+                },
+                format!("{:.1}", total * i as f32 / ticks as f32 / 1000.),
                 e::FontId::monospace(10.),
-                C::GRAY,
+                appearance::MUTED,
             );
         }
-        for (i, label) in ["剧本", "动作", "音频"].iter().enumerate() {
+        let lips = rect.height() >= 126.
+            && arr(self.doc.scene(), "script")
+                .iter()
+                .any(|b| b["type"] == "dialogue" && !arr(&b["ttsConfig"], "aaLipKeys").is_empty());
+        for (i, label) in ["剧本", "动作", "音频", "口型"]
+            .iter()
+            .take(if lips { 4 } else { 3 })
+            .enumerate()
+        {
             painter.text(
                 pos2(rect.left() + 12., y + 32. + i as f32 * 28.),
                 e::Align2::LEFT_CENTER,
                 label,
                 e::FontId::proportional(13.),
-                C::LIGHT_GRAY,
+                appearance::MUTED,
             );
         }
         if (resp.clicked() || resp.dragged())
@@ -98,9 +90,26 @@ impl Studio {
         {
             self.stop();
             self.setup = false;
-            self.time = ((pos.x - left) / w).clamp(0., 1.) * total;
+            let mut target = ((pos.x - left) / w).clamp(0., 1.) * total;
+            if self.timeline_snap {
+                let boundaries =
+                    arr(self.doc.scene(), "script")
+                        .iter()
+                        .scan(0., |position, block| {
+                            *position += duration(block);
+                            Some(*position)
+                        });
+                if let Some(nearest) = std::iter::once(0.)
+                    .chain(boundaries)
+                    .min_by(|a, b| (*a - target).abs().total_cmp(&(*b - target).abs()))
+                    .filter(|boundary| (*boundary - target).abs() / total * w <= 7.)
+                {
+                    target = nearest;
+                }
+            }
+            self.time = target;
             if resp.clicked() {
-                self.right = 1;
+                self.workspace.request(PanelId::Script);
             }
         }
         let mut start = 0.;
@@ -114,7 +123,7 @@ impl Studio {
             let d = duration(b);
             if (resp.clicked() || resp.dragged() || self.playing.is_some())
                 && self.time >= start
-                && self.time < start + d
+                && (self.time < start + d || start + d >= total)
             {
                 self.doc.block = i;
             }
@@ -123,9 +132,9 @@ impl Studio {
                 clip.shrink(1.),
                 4.,
                 if self.doc.block == i {
-                    MINT
+                    appearance::ACCENT
                 } else {
-                    C::from_rgb(62, 96, 104)
+                    C::from_rgb(67, 57, 110)
                 },
             );
             let label = if b["type"] == "action" {
@@ -151,7 +160,7 @@ impl Studio {
                 painter.rect_filled(
                     Rect::from_min_max(pos2(px, y + 51.), pos2(end, y + 66.)),
                     3.,
-                    LILAC,
+                    MINT,
                 );
             }
             if b["ttsConfig"]["audioPath"].is_string() {
@@ -161,6 +170,46 @@ impl Studio {
                     C::from_rgb(68, 123, 180),
                 );
             }
+            if lips && b["type"] == "dialogue" {
+                let keys = arr(&b["ttsConfig"], "aaLipKeys");
+                let mut last = f32::NEG_INFINITY;
+                for (index, key) in keys.iter().enumerate() {
+                    let ms = key[0].as_u64().unwrap_or(0) as f32;
+                    let px = x(start + ms);
+                    if ms >= d || px - last < 1. {
+                        continue;
+                    }
+                    last = px;
+                    let end = keys
+                        .get(index + 1)
+                        .and_then(|v| v[0].as_u64())
+                        .map_or(d, |v| v as f32)
+                        .clamp(ms, d);
+                    let (name, color) = match key[1].as_str() {
+                        Some("open") => ("张嘴", C::from_rgb(96, 168, 236)),
+                        Some("wide") => ("横嘴", C::from_rgb(99, 197, 177)),
+                        Some("round") => ("圆嘴", C::from_rgb(179, 145, 232)),
+                        Some("closed") => ("闭唇", C::from_rgb(239, 177, 117)),
+                        _ => ("待机", C::from_rgb(87, 97, 111)),
+                    };
+                    let span =
+                        Rect::from_min_max(pos2(px, y + 106.), pos2(x(start + end), y + 123.));
+                    painter.rect_filled(span, 2., color);
+                    if span.width() > 34. {
+                        painter.text(
+                            span.center(),
+                            e::Align2::CENTER_CENTER,
+                            name,
+                            e::FontId::proportional(11.),
+                            if name == "待机" { C::WHITE } else { INK },
+                        );
+                    }
+                    if resp.hover_pos().is_some_and(|pos| span.contains(pos)) {
+                        resp.clone()
+                            .on_hover_text(format!("{name} · 台词内 {ms:.0} ms"));
+                    }
+                }
+            }
             start += d;
         }
         if start == 0. {
@@ -169,14 +218,184 @@ impl Studio {
                 e::Align2::CENTER_CENTER,
                 "点击上方「＋ 旁白」或「＋ 演出」开始编排",
                 e::FontId::proportional(15.),
-                C::GRAY,
+                appearance::MUTED,
             );
         }
         let px = x(self.time);
+        let playhead = C::from_rgb(248, 92, 106);
         painter.line_segment(
             [pos2(px, y + 15.), pos2(px, rect.bottom())],
-            Stroke::new(2., C::WHITE),
+            Stroke::new(1.5, playhead),
         );
+        painter.add(e::Shape::convex_polygon(
+            vec![
+                pos2(px - 4., y + 15.),
+                pos2(px + 4., y + 15.),
+                pos2(px, y + 21.),
+            ],
+            playhead,
+            Stroke::NONE,
+        ));
         Ok(())
     }
+
+    fn timeline_tools(&mut self, ui: &mut Ui) -> Result<()> {
+        use transport::{Icon, icon};
+        ui.scope(|ui| -> Result<()> {
+            ui.spacing_mut().item_spacing = vec2(4., 2.);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.timeline_script, false, "时间轴");
+                if ui
+                    .selectable_value(&mut self.timeline_script, true, "剧本工作台")
+                    .clicked()
+                {
+                    self.stop();
+                }
+            });
+            ui.separator();
+            if self.timeline_script {
+                return Ok(());
+            }
+            ui.horizontal(|ui| -> Result<()> {
+                appearance::eyebrow(ui, "时间轴");
+                if icon(ui, Icon::Cursor, "选择片段 / 定位播放头", true, false).clicked() {
+                    self.inspector_hidden = false;
+                    self.workspace.request(PanelId::Script);
+                }
+                if icon(ui, Icon::Snap, "吸附到片段边界", self.timeline_snap, false).clicked()
+                {
+                    self.timeline_snap = !self.timeline_snap;
+                }
+                if icon(ui, Icon::Grid, "显示细分网格", self.timeline_grid, false).clicked() {
+                    self.timeline_grid = !self.timeline_grid;
+                }
+                ui.separator();
+                let index = self.doc.block;
+                let blocks = arr(self.doc.scene(), "script");
+                let split_at = self.time - blocks.iter().take(index).map(duration).sum::<f32>();
+                let can_split = blocks.get(index).is_some_and(|block| {
+                    block["type"] == "action"
+                        && arr(block, "actions").is_empty()
+                        && split_at >= 1.
+                        && duration(block) - split_at >= 1.
+                });
+                if ui
+                    .add_enabled_ui(can_split, |ui| {
+                        icon(
+                            ui,
+                            Icon::Scissors,
+                            "在播放头处切分无动作的演出片段",
+                            false,
+                            false,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.stop();
+                    if let Some(blocks) = self.doc.scene_mut()["script"].as_array_mut() {
+                        let current = &mut blocks[index];
+                        let mut tail = current.clone();
+                        tail["id"] = json!(uid());
+                        tail["duration"] = json!(duration(current) - split_at);
+                        current["duration"] = json!(split_at);
+                        blocks.insert(index + 1, tail);
+                        self.doc.block = index + 1;
+                    }
+                }
+                if ui
+                    .add_enabled_ui(index < blocks_len(&self.doc), |ui| {
+                        icon(ui, Icon::Trash, "删除所选剧本片段", false, false)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    self.stop();
+                    if let Some(blocks) = self.doc.scene_mut()["script"].as_array_mut() {
+                        blocks.remove(index);
+                    }
+                    self.doc.normalize();
+                }
+                if icon(
+                    ui,
+                    Icon::Layers,
+                    "打开图层列表",
+                    self.workspace.visible(PanelId::Layers),
+                    false,
+                )
+                .clicked()
+                {
+                    self.workspace.request(PanelId::Layers);
+                }
+                ui.menu_button("＋", |ui| {
+                    for (kind, label) in [
+                        ("narration", "旁白"),
+                        ("dialogue", "对白"),
+                        ("action", "演出"),
+                    ] {
+                        if ui.button(label).clicked() {
+                            self.stop();
+                            let previous_end = arr(self.doc.scene(), "script")
+                                .iter()
+                                .map(duration)
+                                .sum::<f32>();
+                            let mut block = json!({"type": kind, "id": uid(), "actions": []});
+                            if kind == "action" {
+                                block["duration"] = json!(2000);
+                            } else {
+                                block["text"] = json!("新台词");
+                            }
+                            if kind == "dialogue" {
+                                block["instanceId"] = json!(self.doc.object);
+                            }
+                            push(self.doc.scene_mut(), "script", block);
+                            self.doc.block = blocks_len(&self.doc) - 1;
+                            self.time = previous_end;
+                            self.workspace.request(PanelId::Script);
+                            self.inspector_hidden = false;
+                            self.setup = false;
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("添加剧本片段");
+                ui.separator();
+                if icon(ui, Icon::Settings, "打开场景属性", false, false).clicked() {
+                    self.inspector_hidden = false;
+                    self.workspace.request(PanelId::Properties);
+                }
+                for (glyph, label, command) in [
+                    (Icon::Undo, "撤销", commands::Command::Undo),
+                    (Icon::Redo, "重做", commands::Command::Redo),
+                ] {
+                    if ui
+                        .add_enabled_ui(command.available(self), |ui| {
+                            icon(ui, glyph, label, false, false)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        command.run(self)?;
+                    }
+                }
+                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                    if ui.selectable_label(!self.setup, "演出").clicked() {
+                        self.setup = false;
+                    }
+                    if ui.selectable_label(self.setup, "布景").clicked() {
+                        self.stop();
+                        self.setup = true;
+                    }
+                });
+                Ok(())
+            })
+            .inner
+        })
+        .inner
+    }
+}
+
+fn blocks_len(doc: &Document) -> usize {
+    arr(doc.scene(), "script").len()
 }

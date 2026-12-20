@@ -21,18 +21,28 @@ fn num(x: Node, k: &str, d: f32) -> f32 {
         .filter(|n| n.is_finite() && n.abs() < 1e8)
         .unwrap_or(d)
 }
-fn matrix(x: Node) -> Aff {
-    let Some(m) = child(x, "matrix").and_then(|m| child(m, "Matrix")) else {
-        return ID;
-    };
-    Aff(
+fn element_matrix(x: Node) -> Option<Aff> {
+    let m = child(x, "matrix").and_then(|m| child(m, "Matrix"))?;
+    Some(Aff(
         num(m, "a", 1.),
         num(m, "c", 0.),
         num(m, "tx", 0.),
         num(m, "b", 0.),
         num(m, "d", 1.),
         num(m, "ty", 0.),
-    )
+    ))
+}
+fn matrix(x: Node) -> Aff {
+    element_matrix(x).unwrap_or(ID)
+}
+// An explicit member matrix is already in the timeline's coordinate space.
+// Only members without one inherit the composed DOMGroup matrices.
+fn group_member_matrix(el: Node, inherited: Aff) -> Aff {
+    if el.has_tag_name("DOMGroup") {
+        inherited.mul(matrix(el))
+    } else {
+        element_matrix(el).unwrap_or(inherited)
+    }
 }
 fn extent(t: Node) -> u32 {
     child(t, "layers")
@@ -153,7 +163,7 @@ impl Batch {
 }
 struct Builder<'a> {
     symbols: &'a HashMap<String, Node<'a>>,
-    pics: &'a HashMap<&'a str, Pic>,
+    pics: &'a HashMap<String, Pic>,
     indices: HashMap<String, usize>,
     objects: Vec<V>,
     stage: Stage,
@@ -163,7 +173,7 @@ struct Builder<'a> {
 pub(super) fn build<'a>(
     doc: &'a roxmltree::Document<'a>,
     lib: &'a [roxmltree::Document<'a>],
-    pics: &'a HashMap<&'a str, Pic>,
+    pics: &'a HashMap<String, Pic>,
     fps: f32,
 ) -> Result<Vec<Stage>> {
     let root = doc.root_element();
@@ -177,7 +187,9 @@ pub(super) fn build<'a>(
             && let Some(t) = x.descendants().find(|n| n.has_tag_name("DOMTimeline"))
         {
             ensure!(
-                symbols.insert(name.to_owned(), t).is_none(),
+                symbols
+                    .insert(animate::library_key(name).into_owned(), t)
+                    .is_none(),
                 "重名元件 {name}"
             );
         }
@@ -252,6 +264,7 @@ struct Key<'a> {
     end: u32,
     frame: Node<'a>,
     el: Node<'a>,
+    matrix: Aff,
 }
 impl<'a> Builder<'a> {
     fn warn(&mut self, s: &str) {
@@ -341,7 +354,13 @@ impl<'a> Builder<'a> {
                     .enumerate()
                 {
                     self.spend(1)?;
-                    let key = Key { at, end, frame, el };
+                    let key = Key {
+                        at,
+                        end,
+                        frame,
+                        el,
+                        matrix: matrix(el),
+                    };
                     let tag = el.tag_name().name();
                     let signature = (
                         slot,
@@ -444,7 +463,8 @@ impl<'a> Builder<'a> {
         self.spend(1)?;
         let first = keys[0];
         let el = first.el;
-        let id = el.attribute("libraryItemName").unwrap_or("");
+        let id = animate::library_key(el.attribute("libraryItemName").unwrap_or(""));
+        let id = id.as_ref();
         let name = el
             .attribute("name")
             .filter(|s| !s.is_empty())
@@ -479,6 +499,7 @@ impl<'a> Builder<'a> {
                 };
                 o = object("composite", name, 0., 0.);
                 o["aaSymbol"] = json!(id);
+                o["aaSymbolFrames"] = json!(extent(timeline));
                 let mut nested = clock.to_vec();
                 let step = 1000. / self.stage.fps;
                 nested.push(json!({"start":first.at as f32*step,"frame":step,"count":extent(timeline),"first":num(el,"firstFrame",0.),"mode":el.attribute("loop").unwrap_or("loop")}));
@@ -496,6 +517,7 @@ impl<'a> Builder<'a> {
                     self.instance(
                         &[Key {
                             el: member,
+                            matrix: group_member_matrix(member, first.matrix),
                             at: 0,
                             end: total,
                             ..first

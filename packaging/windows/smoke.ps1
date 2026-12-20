@@ -47,6 +47,11 @@ try {
     } finally {
         Move-Item -LiteralPath $held -Destination $import
     }
+    $env:ANIMATION_AGENT_SMOKE='menu-文件'
+    Invoke-CheckedProcess $app ('desktop "'+$dest+'\examples\stage.aaproj"')
+    $env:ANIMATION_AGENT_SMOKE='ai-settings'
+    Invoke-CheckedProcess $app ('desktop "'+$dest+'\examples\stage.aaproj"')
+    $env:ANIMATION_AGENT_SMOKE='1'
     $audio=Join-Path $dest 'aa_audio.dll'
     $voice=Join-Path $work '测试 音频.wav'
     Copy-Item -LiteralPath "$dest\examples\chimes.wav" -Destination $voice

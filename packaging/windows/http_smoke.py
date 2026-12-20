@@ -1,0 +1,96 @@
+"""Real Streamable HTTP clients, disposable projects, no paid model calls."""
+import asyncio
+import os
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+try:
+    import httpx2 as httpx
+except ImportError:
+    import httpx
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp_smoke import EXE, call, field
+
+
+async def exercise(root, kind, live):
+    path = root / ('素材.fla' if kind == 'source' else '测试 工程.aaproj')
+    shutil.copy(sys.argv[1] if kind == 'source' else 'examples/stage.aaproj', path)
+    original = path.read_bytes()
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+    token = secrets.token_hex(32)
+    url = f'http://127.0.0.1:{port}/mcp'
+    args = ['desktop-http', path] if live else ['mcp-http', path, kind]
+    proc = subprocess.Popen([EXE, *args, str(port)], env=dict(os.environ, AA_MCP_TOKEN=token),
+                            creationflags=subprocess.CREATE_NO_WINDOW, cwd=root)
+    try:
+        async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
+            for _ in range(150):
+                assert proc.poll() is None, proc.returncode
+                try:
+                    assert (await client.get(url)).status_code == 401
+                    break
+                except httpx.ConnectError:
+                    await asyncio.sleep(.1)
+            else:
+                raise RuntimeError('listener not ready')
+            client.headers['Authorization'] = 'Bearer ' + token
+            assert (await client.get(url)).status_code == 405
+            assert (await client.get(url, headers={'Origin':'https://example.invalid'})).status_code == 403
+            init_msg = dict(jsonrpc='2.0',id=1,method='initialize',params=dict(protocolVersion='2025-11-25',capabilities={},clientInfo=dict(name='test',version='1')))
+            headers = {'Accept':'application/json, text/event-stream'}
+            handshake = await client.post(url,json=init_msg,headers=headers)
+            headers['Mcp-Session-Id']=handshake.headers['mcp-session-id']
+            notification = dict(jsonrpc='2.0',method='notifications/initialized')
+            assert (await client.post(url,json=notification,headers=headers)).status_code==202
+            assert (await client.delete(url,headers=headers)).status_code==204
+            assert (await client.post(url,json=notification,headers=headers)).status_code==404
+            async with streamable_http_client(url, http_client=client) as streams:
+                async with ClientSession(*streams[:2]) as session:
+                    init = await session.initialize()
+                    await session.send_ping()
+                    tools = [t.name for t in (await session.list_tools()).tools]
+                    print(args[0], kind, field(init,'protocol_version','protocolVersion'),tools,flush=True)
+                    if kind == 'editor':
+                        scene = (await call(session,'list_scenes'))['episodes'][0]['scenes'][0]['id']
+                        snap = await call(session,'read_scene',scene=scene)
+                        data = dict(scene=scene,revision=snap['revision'],commands=[dict(op='title',text='HTTP 测试')])
+                        await call(session,'apply_commands',**data)
+                        assert (await call(session,'read_scene',scene=scene))['scene']['title']=='HTTP 测试'
+                        assert field(await session.call_tool('apply_commands',data),'is_error','isError')
+                        assert path.read_bytes()!=original
+                    elif kind == 'source':
+                        snap = await call(session,'read_source')
+                        scope = {k:snap[k] for k in ('document','revision','frame')}
+                        op = dict(op='rename_layer', layer=snap['layers'][0]['id'], name='HTTP 测试')
+                        result = await call(session,'apply_source_edits',**scope,edits=[op])
+                        assert result['layers'][0]['name']=='HTTP 测试'
+                        scope['revision']=result['revision']
+                        copy = await call(session,'save_source_copy',**scope)
+                        assert Path(copy['copy']).is_file() and path.read_bytes()==original
+                    else:
+                        assert tools==['delegate_scenes']
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        proc.wait(timeout=10)
+
+
+async def main(root):
+    shutil.copy('examples/chimes.wav', root)
+    for live in (False, True):
+        for kind in ('editor','source') if live else ('editor','source','agent'):
+            await exercise(root,kind,live)
+
+
+if __name__=='__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        asyncio.run(asyncio.wait_for(main(Path(tmp)),120))
+    print('Streamable HTTP smoke passed')

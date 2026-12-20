@@ -598,6 +598,7 @@ pub fn evaluate_with(
     setup: bool,
     registry: &crate::effects::Registry,
 ) -> Frame {
+    let mut mouth = ("", "rest", None);
     let mut speech = None;
     let mut objects = arr(&s["setup"], "objects").to_vec();
     let mut camera = s["setup"]["camera"].clone();
@@ -619,6 +620,18 @@ pub fn evaluate_with(
             if local < dur {
                 speech = speech_clock(root, b, local);
                 let speaker = st(b, "instanceId").to_string();
+                if b["type"] == "dialogue" {
+                    let keys = arr(&b["ttsConfig"], "aaLipKeys");
+                    let pos = keys.partition_point(|k| k[0].as_f64().unwrap_or(0.) <= local as f64);
+                    let pose = if keys.is_empty() {
+                        if speech.is_some() { "open" } else { "rest" }
+                    } else {
+                        pos.checked_sub(1)
+                            .and_then(|i| keys[i][1].as_str())
+                            .unwrap_or("rest")
+                    };
+                    mouth = (st(b, "instanceId"), pose, speech);
+                }
                 subtitle = slots(b)
                     .into_iter()
                     .rev()
@@ -769,6 +782,18 @@ pub fn evaluate_with(
             elapsed += dur;
         }
     }
+    let mouths = if setup {
+        vec![]
+    } else {
+        mouth_bindings(p, &objects, &lookup, mouth)
+    };
+    for binding in &mouths {
+        if let Some(index) = binding.frame
+            && objects[binding.layer]["aaSymbol"].is_string()
+        {
+            pin_symbol(&mut objects, &lookup, binding.layer, index);
+        }
+    }
     if !setup
         || objects
             .iter()
@@ -784,6 +809,9 @@ pub fn evaluate_with(
             registry,
         );
     }
+    for binding in mouths {
+        binding.apply(&mut objects[binding.layer]);
+    }
     order_layers(&mut objects, &s["setup"]);
     Frame {
         setup,
@@ -791,6 +819,144 @@ pub fn evaluate_with(
         camera,
         subtitle,
         time: t,
+    }
+}
+
+// A scene override wins over a stage preset. Match template IDs, never display names.
+fn mouth_bindings(
+    p: &V,
+    objects: &[V],
+    lookup: &HashMap<String, usize>,
+    (speaker, pose, speech): (&str, &str, Option<f32>),
+) -> Vec<MouthBinding> {
+    let mut result = Vec::new();
+    let mut bindings = HashMap::new();
+    for root in objects
+        .iter()
+        .filter(|o| o["extraInfo"]["kind"] == "actor_cast")
+    {
+        let info = &root["extraInfo"];
+        let Some(actor) = arr(p, "actors").iter().find(|a| a["id"] == info["actorId"]) else {
+            continue;
+        };
+        let Some(model) = arr(actor, "models")
+            .iter()
+            .find(|m| m["id"] == info["modelId"])
+        else {
+            continue;
+        };
+        if let Some(layers) = model["aaMouths"].as_object() {
+            for (layer, config) in layers {
+                bindings.insert((st(root, "id").to_owned(), layer.as_str()), config);
+            }
+        }
+    }
+    for i in 0..objects.len() {
+        let o = &objects[i];
+        let layer = st(o, "aaTemplateLayer");
+        if !o["aaMouth"].is_object() && (layer.is_empty() || bindings.is_empty()) {
+            continue;
+        }
+        let mut config = o.get("aaMouth");
+        let mut ancestor = o;
+        let mut active = false;
+        for _ in 0..=objects.len() {
+            let id = st(ancestor, "id");
+            active |= !speaker.is_empty() && speaker == id;
+            if config.is_none() && ancestor["extraInfo"]["kind"] == "actor_cast" {
+                config = bindings.get(&(id.to_owned(), layer)).copied();
+            }
+            let Some(&j) = lookup.get(st(ancestor, "parentId")) else {
+                break;
+            };
+            ancestor = &objects[j];
+        }
+        let Some(cfg) = config else { continue };
+        let shape = if active { pose } else { "rest" };
+        let mode = st(cfg, "mode").to_owned();
+        let frame = match mode.as_str() {
+            "simple" | "smart" => {
+                let key = if mode == "simple" {
+                    if matches!(shape, "rest" | "closed") {
+                        "rest"
+                    } else {
+                        "open"
+                    }
+                } else {
+                    shape
+                };
+                Some(cfg[key].as_u64().unwrap_or(1).saturating_sub(1))
+            }
+            _ => None,
+        };
+        let visible = st(cfg, "pose") == shape;
+        result.push(MouthBinding {
+            layer: i,
+            frame,
+            visible,
+            mode,
+            time: if active { speech } else { None },
+        });
+    }
+    result
+}
+struct MouthBinding {
+    layer: usize,
+    frame: Option<u64>,
+    mode: String,
+    visible: bool,
+    time: Option<f32>,
+}
+impl MouthBinding {
+    fn apply(&self, o: &mut V) {
+        if let Some(index) = self.frame {
+            o["_lipFrame"] = json!(index);
+        }
+        match self.mode.as_str() {
+            "layer" => o["visible"] = json!(self.visible),
+            "loop" => {
+                o["_speaking"] = json!(self.time.is_some());
+                o["_frameTime"] = json!(self.time.unwrap_or(0.));
+                o["_loop"] = json!(true);
+            }
+            "off" => {
+                o["_speaking"] = json!(false);
+                o["_frameTime"] = json!(0.);
+            }
+            _ => {}
+        }
+    }
+}
+// Imported timelines are flattened. Pin only the mouth's clock, not its parent transforms.
+fn pin_symbol(objects: &mut [V], lookup: &HashMap<String, usize>, root: usize, frame: u64) {
+    for i in 0..objects.len() {
+        let depth = arr(&objects[i]["animations"]["xfl"], "aaClock").len();
+        if depth == 0 {
+            continue;
+        }
+        let mut level = depth;
+        let mut node = i;
+        for _ in 0..objects.len() {
+            let Some(&parent) = lookup.get(st(&objects[node], "parentId")) else {
+                break;
+            };
+            node = parent;
+            if !objects[node]["aaSymbol"].is_string() {
+                continue;
+            }
+            if level == 0 {
+                break;
+            }
+            level -= 1;
+            if node == root {
+                let clock = &mut objects[i]["animations"]["xfl"]["aaClock"][level];
+                if clock.is_object() {
+                    clock["mode"] = json!("single frame");
+                    clock["first"] = json!(frame);
+                }
+                break;
+            }
+        }
     }
 }
 

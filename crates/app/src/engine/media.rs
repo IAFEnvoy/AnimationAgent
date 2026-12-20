@@ -92,11 +92,23 @@ pub fn analyze(file: &Path, url: &str) -> Result<V> {
     let (samples, rate) = decode(file)?;
     Ok(timing(&samples, rate, url))
 }
-pub fn record_timing(root: &Path, url: &str) -> Result<u64> {
+pub fn reanalyze_lips(root: &Path, url: &str, threshold: f32, hold: u32) -> Result<V> {
+    let (samples, rate) = decode(&resolve(root, url)?)?;
+    Ok(json!(aa_animate_core::lip_keys(
+        samples,
+        rate as u32,
+        threshold,
+        hold
+    )?))
+}
+pub fn record_timing(root: &Path, url: &str) -> Result<(u64, V)> {
     let file = resolve(root, url)?;
-    let data = analyze(&file, url)?;
+    let (samples, rate) = decode(&file)?;
+    let data = timing(&samples, rate, url);
+    // Keep the recording usable even when it exceeds the analyzer's limits.
+    let keys = aa_animate_core::lip_keys(samples, rate as u32, 0.08, 2).ok();
     File::create_new(file.with_extension("timing.json"))?.write_all(&serde_json::to_vec(&data)?)?;
-    Ok(data["audioDurationMs"].as_u64().unwrap())
+    Ok((data["audioDurationMs"].as_u64().unwrap(), json!(keys)))
 }
 #[test]
 fn pause_thresholds() {
@@ -292,7 +304,12 @@ impl Mix {
         }
         Ok(mix)
     }
-    pub fn play(self, t: f32) -> Result<Option<cpal::Stream>> {
+    pub fn play(
+        self,
+        t: f32,
+        speed: f32,
+        gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Option<cpal::Stream>> {
         if self.0.is_empty() {
             return Ok(None);
         }
@@ -301,9 +318,15 @@ impl Mix {
             .context("没有音频设备")?;
         let config = device.default_output_config()?;
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => self.stream::<f32>(&device, &config.into(), t)?,
-            cpal::SampleFormat::I16 => self.stream::<i16>(&device, &config.into(), t)?,
-            cpal::SampleFormat::U16 => self.stream::<u16>(&device, &config.into(), t)?,
+            cpal::SampleFormat::F32 => {
+                self.stream::<f32>(&device, &config.into(), t, speed, gain)?
+            }
+            cpal::SampleFormat::I16 => {
+                self.stream::<i16>(&device, &config.into(), t, speed, gain)?
+            }
+            cpal::SampleFormat::U16 => {
+                self.stream::<u16>(&device, &config.into(), t, speed, gain)?
+            }
             _ => bail!("不支持当前音频设备格式"),
         };
         stream.play()?;
@@ -314,17 +337,20 @@ impl Mix {
         dev: &cpal::Device,
         cfg: &cpal::StreamConfig,
         start: f32,
+        speed: f32,
+        gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
     ) -> Result<cpal::Stream> {
         let channels = cfg.channels as usize;
         let mut t = start as f64 / 1000.;
-        let step = 1. / cfg.sample_rate as f64;
+        let step = f64::from(speed) / f64::from(cfg.sample_rate);
         Ok(dev.build_output_stream(
             cfg,
             move |out: &mut [T], _| {
+                let gain = f32::from_bits(gain.load(std::sync::atomic::Ordering::Relaxed));
                 for frame in out.chunks_mut(channels) {
                     let lr = self.sample(t);
                     for (i, c) in frame.iter_mut().enumerate() {
-                        *c = T::from_sample(lr[i % 2]);
+                        *c = T::from_sample(lr[i % 2] * gain);
                     }
                     t += step;
                 }
@@ -487,11 +513,7 @@ pub fn synthesize(
         let config = if b["type"] == "narration" {
             &narrator["voice"]
         } else {
-            let actor = arr(&before["setup"], "objects")
-                .iter()
-                .find(|o| o["id"] == b["instanceId"])
-                .map(|o| st(&o["extraInfo"], "actorId"))
-                .unwrap_or("");
+            let actor = crate::project::cast::speaker_actor(&before, b);
             actors
                 .as_array()
                 .and_then(|list| list.iter().find(|a| !actor.is_empty() && a["id"] == actor))
@@ -516,11 +538,14 @@ pub fn synthesize(
             "mp3"
         };
         let url = write_asset(&root.join("project.aaproj"), bytes, ext)?;
-        let ms = record_timing(root, &url)?;
+        let (ms, keys) = record_timing(root, &url)?;
         let cfg = &mut after["script"][i]["ttsConfig"];
         if !cfg.is_object() {
             *cfg = json!({});
         }
+        cfg["aaLipKeys"] = keys;
+        cfg["aaLipThreshold"] = json!(0.08);
+        cfg["aaLipHold"] = json!(2);
         cfg["audioPath"] = json!(url);
         cfg["duration"] = json!(ms);
         cfg["voiceId"] = json!(voice.to_string());

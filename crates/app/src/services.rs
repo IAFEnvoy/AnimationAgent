@@ -71,6 +71,14 @@ pub fn agent(op: u32, input: &[u8], sink: &mut Sink<'_>) -> Result<()> {
                 Ok(())
             });
     }
+    if op == 2 {
+        let (inputs, cfg) = from_slice(input)?;
+        let results = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(agent::chat(inputs, cfg, sink))?;
+        return reply(sink, &results);
+    }
     ensure!(op == 0, "未知 Agent 请求");
     let (path, jobs): (PathBuf, Vec<agent::Job>) = from_slice(input)?;
     let result = tokio::runtime::Runtime::new()?.block_on(agent::execute(&path, jobs))?;

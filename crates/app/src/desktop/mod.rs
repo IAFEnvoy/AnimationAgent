@@ -1,16 +1,30 @@
+mod appearance;
 mod assets;
 mod canvas;
+mod chat;
+mod commands;
 mod import;
 pub(crate) mod inspector;
 pub(crate) mod library;
+mod mcp_status;
+mod menu;
+mod menu_edit;
 pub(crate) mod motion;
 mod nodes;
 mod panels;
 mod playback;
 mod plugins;
 mod sharing;
+mod source_editor;
+mod startup;
+mod startup_view;
 mod timeline_panel;
+mod tool_column;
+mod tool_icons;
+mod transport;
 pub(crate) mod workbench;
+mod workspace;
+mod workspace_layout;
 use crate::{
     agent,
     document::*,
@@ -33,15 +47,91 @@ use std::{
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+use workspace_layout::PanelId;
 const MINT: C = C::from_rgb(98, 221, 187);
 const LILAC: C = C::from_rgb(176, 156, 245);
-const INK: C = C::from_rgb(16, 19, 26);
+const INK: C = C::from_rgb(25, 27, 32);
 const PANEL: C = C::from_rgb(29, 33, 43);
+const LIBRARY_MIN: f32 = 180.;
+
+const INSPECTOR_DEFAULT: f32 = 332.;
+const INSPECTOR_MIN: f32 = 230.;
+const PLAYER_MIN_WIDTH: f32 = 384.;
+const PLAYER_MIN_HEIGHT: f32 = 348.;
+const TIMELINE_MIN: f32 = 175.;
+const TASK_PROGRESS_DELAY: Duration = Duration::from_millis(180);
+const TASK_TEXT_SIZE: f32 = 12.;
+const TASK_ICON_SIZE: f32 = 14.;
+const TASK_BAR_MAX_WIDTH: f32 = 160.;
+const TASK_BAR_MIN_WIDTH: f32 = 48.;
+const TASK_BAR_HEIGHT: f32 = 10.;
+const TASK_STATUS_MIN_WIDTH: f32 = 80.;
+const TASK_ENCODING_LABEL: &str = "等待编码完成…";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskKind {
+    Generic,
+    Speech,
+    Export,
+}
+
+impl TaskKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Generic => "正在处理…",
+            Self::Speech => "正在合成语音…",
+            Self::Export => "正在渲染视频",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveTask {
+    kind: TaskKind,
+    started: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskDisplay {
+    Hidden,
+    Indeterminate(TaskKind),
+    Export(u32),
+    WaitingForEncoder,
+}
+
+fn task_display(kind: TaskKind, elapsed: Duration, progress: u32, running: bool) -> TaskDisplay {
+    if !running || elapsed < TASK_PROGRESS_DELAY {
+        return TaskDisplay::Hidden;
+    }
+    match kind {
+        TaskKind::Generic | TaskKind::Speech => TaskDisplay::Indeterminate(kind),
+        TaskKind::Export if progress >= 100 => TaskDisplay::WaitingForEncoder,
+        TaskKind::Export => TaskDisplay::Export(progress),
+    }
+}
+
+fn text_width(ui: &Ui, text: &str, font: e::FontId) -> f32 {
+    ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(text.to_owned(), font, C::WHITE)
+            .size()
+            .x
+    })
+}
+
+fn bounded_panel_content<R>(ui: &mut Ui, show: impl FnOnce(&mut Ui) -> R) -> R {
+    // Only the splitter determines the size. Long labels and expanded sections
+    // can use a scroll area, but must never move the splitter by themselves.
+    let bounds = ui.available_rect_before_wrap();
+    ui.take_available_space();
+    let mut content = ui.new_child(e::UiBuilder::new().id_salt("contents").max_rect(bounds));
+    content.shrink_clip_rect(bounds);
+    show(&mut content)
+}
 fn button(ui: &mut Ui, label: &str) -> bool {
-    ui.add(e::Button::new(R::new(label).color(INK).strong()).fill(MINT))
-        .clicked()
+    ui.add(elegance::Button::new(label)).clicked()
 }
 fn save_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("AnimationAgent", &["aaproj"])
@@ -66,22 +156,39 @@ struct View {
 }
 #[derive(Default)]
 struct Studio {
+    pending_http: Option<(PathBuf, u16)>,
+    mcp_status: mcp_status::Status,
+    startup: Option<startup::Startup>,
+    source_editor: source_editor::Source,
+    startup_smoke_frame: Option<u64>,
+    timings: startup::Timings,
     doc: Document,
     importing: Option<import::Dialog>,
     view: Option<View>,
-    left: usize,
-    right: usize,
+    workspace: workspace::Workspace,
     filter: String,
+    layer_filter: String,
     status: String,
     targets: BTreeSet<String>,
+    clipboard: Option<V>,
+    recent: Vec<PathBuf>,
     group: BTreeSet<String>,
-    task: String,
+    chat: chat::Chat,
+    about_open: bool,
+    palette: commands::Palette,
+    inspector_hidden: bool,
+    player: transport::PreviewControls,
+    timeline_script: bool,
+    script_search: String,
+    timeline_snap: bool,
+    timeline_grid: bool,
     time: f32,
     playing: Option<(Instant, f32)>,
     audio: Option<cpal::Stream>,
     setup: bool,
     worker: Option<mpsc::Receiver<Result<Finished>>>,
     progress: Arc<AtomicU32>,
+    task: Option<ActiveTask>,
     voice: u32,
     endpoint: String,
     last_change: Option<Instant>,
@@ -120,7 +227,21 @@ impl Studio {
         } else {
             path
         };
-        self.doc = Document::open_desktop(path)?;
+        let doc = Document::open_desktop(path)?;
+        self.chat.init();
+        self.install_document(doc);
+        Ok(())
+    }
+    fn install_document(&mut self, doc: Document) {
+        if !doc.path.as_os_str().is_empty() {
+            self.recent.retain(|p| p != &doc.path);
+            self.recent.insert(0, doc.path.clone());
+            self.recent.truncate(8);
+        }
+        self.clipboard = None;
+        self.doc = doc;
+        self.script_search.clear();
+        self.layer_filter.clear();
         self.stop();
         self.reset();
         self.targets.clear();
@@ -130,13 +251,13 @@ impl Studio {
             "已打开"
         }
         .into();
-        self.left = 0;
-        self.right = 0;
+        self.workspace.hand = false;
+        self.drag = None;
+        self.path_editor = None;
         if let Some(v) = &mut self.view {
             v.preview = None;
             v.gpu.clear();
         }
-        Ok(())
     }
     fn reset(&mut self) {
         self.time = 0.;
@@ -153,96 +274,305 @@ impl Studio {
         self.playing = None;
     }
     fn job(&mut self, work: impl FnOnce() -> Result<Finished> + Send + 'static) {
+        self.job_as(TaskKind::Generic, work);
+    }
+    fn job_as(&mut self, kind: TaskKind, work: impl FnOnce() -> Result<Finished> + Send + 'static) {
+        if self.worker.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
-        self.progress.store(0, Ordering::Relaxed);
+        self.begin_task(kind);
         std::thread::spawn(move || {
             let _ = tx.send(work());
         });
     }
-    fn dispatch(&mut self) -> Result<()> {
-        self.doc.convert()?;
-        self.doc.save()?;
-        let path = self.doc.path.clone();
-        let mut ids = self.targets.clone();
-        if ids.is_empty() {
-            ids.insert(id(self.doc.scene())?.into());
-        }
-        let jobs = ids
-            .into_iter()
-            .map(|scene| agent::Job {
-                scene,
-                task: self.task.clone(),
-            })
-            .collect();
-        self.job(move || Ok(Finished::Edit(agent::batch_with_history(&path, jobs)?)));
-        Ok(())
-    }
-    fn right_side(&mut self, ui: &mut Ui) -> Result<()> {
-        ui.horizontal(|ui| {
-            for (i, name) in ["属性", "剧本", "动作", "Agent"].iter().enumerate() {
-                ui.selectable_value(&mut self.right, i, *name);
-            }
+    fn begin_task(&mut self, kind: TaskKind) {
+        self.progress.store(0, Ordering::Relaxed);
+        self.task = Some(ActiveTask {
+            kind,
+            started: Instant::now(),
         });
-        ui.separator();
-        e::ScrollArea::vertical().id_salt("details").show(ui,|ui|->Result<()>{
-            if self.doc.scene().is_null(){ui.label("请先新增场景");return Ok(())}
-            match self.right{
-                0=>inspector::object_panel(ui,&mut self.doc)?,
-                1=>{if ui.button("为本场缺少配音的台词批量合成").clicked(){self.synth(true)?;}else if inspector::script_panel(ui,&mut self.doc,&mut self.voice,&mut self.endpoint)?{self.synth(false)?}},
-                2=>crate::motion::panel(ui,&mut self.doc,&mut self.path_editor)?,
-                _=>{
-                    ui.heading("DeepSeek Flash");ui.label("在工程列表勾选场景，留空将处理当前场景。场景内容与指令会发送至官方 API。");
-                    ui.add(e::TextEdit::multiline(&mut self.task).desired_rows(7).hint_text("请把这一段改成两句对话…"));
-                    if button(ui,&format!("派发任务  × {}",self.targets.len().max(1))){self.dispatch()?}
-                    if ui.button("清空勾选").clicked(){self.targets.clear();}
+    }
+    fn finish_task(&mut self) {
+        self.worker = None;
+        self.task = None;
+        self.progress.store(0, Ordering::Relaxed);
+    }
+    fn task_view(&self) -> TaskDisplay {
+        let Some(task) = self.task.as_ref() else {
+            return TaskDisplay::Hidden;
+        };
+        task_display(
+            task.kind,
+            task.started.elapsed(),
+            self.progress.load(Ordering::Relaxed),
+            self.worker.is_some(),
+        )
+    }
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            let display = self.task_view();
+            let chatting = self.chat.busy();
+            let gap = ui.spacing().item_spacing.x;
+            let task_font = e::FontId::proportional(TASK_TEXT_SIZE);
+            let body_font = ui
+                .style()
+                .text_styles
+                .get(&e::TextStyle::Body)
+                .cloned()
+                .unwrap_or_else(|| e::FontId::proportional(14.));
+            let task_width = if chatting {
+                TASK_ICON_SIZE + gap + text_width(ui, "Agent 回复中", body_font.clone())
+            } else {
+                match display {
+                    TaskDisplay::Hidden => 0.,
+                    TaskDisplay::Indeterminate(kind) => {
+                        TASK_ICON_SIZE + gap + text_width(ui, kind.label(), task_font.clone())
+                    }
+                    TaskDisplay::WaitingForEncoder => {
+                        TASK_ICON_SIZE
+                            + gap
+                            + text_width(ui, TASK_ENCODING_LABEL, task_font.clone())
+                    }
+                    TaskDisplay::Export(percent) => {
+                        let percent = format!("{percent}%");
+                        text_width(ui, TaskKind::Export.label(), task_font.clone())
+                            + gap
+                            + TASK_BAR_MIN_WIDTH
+                            + gap
+                            + text_width(ui, &percent, task_font.clone())
+                    }
                 }
-            }Ok(())
-        }).inner
+            };
+            let stats = (!self.doc.p.is_null()).then(|| {
+                format!(
+                    "{} fps   ·   {} 图层",
+                    self.doc.p["meta"]["fps"],
+                    self.doc.objs().len()
+                )
+            });
+            let stats_width = stats
+                .as_deref()
+                .map_or(0., |text| text_width(ui, text, body_font.clone()));
+            let full_width = (ui.available_width() - 88.).max(0.);
+            let show_stats = stats.is_some()
+                && full_width >= stats_width + gap + task_width + gap + TASK_STATUS_MIN_WIDTH;
+            let left_width = if show_stats {
+                (full_width - stats_width - gap).max(0.)
+            } else {
+                full_width
+            };
+            ui.allocate_ui_with_layout(
+                vec2(left_width, ui.available_height()),
+                e::Layout::left_to_right(e::Align::Center),
+                |ui| {
+                    if chatting {
+                        ui.add(e::Spinner::new().size(TASK_ICON_SIZE));
+                        ui.label("Agent 回复中");
+                    } else {
+                        match display {
+                            TaskDisplay::Hidden => {}
+                            TaskDisplay::Indeterminate(kind) => {
+                                ui.add(e::Spinner::new().size(TASK_ICON_SIZE));
+                                ui.label(R::new(kind.label()).size(TASK_TEXT_SIZE));
+                            }
+                            TaskDisplay::WaitingForEncoder => {
+                                ui.add(e::Spinner::new().size(TASK_ICON_SIZE));
+                                ui.label(R::new(TASK_ENCODING_LABEL).size(TASK_TEXT_SIZE));
+                            }
+                            TaskDisplay::Export(percent) => {
+                                ui.label(R::new(TaskKind::Export.label()).size(TASK_TEXT_SIZE));
+                                let percent_text = format!("{percent}%");
+                                let available = ui.available_width();
+                                let percent_width =
+                                    text_width(ui, &percent_text, task_font.clone());
+                                let bar_space =
+                                    available - gap - percent_width - gap - TASK_STATUS_MIN_WIDTH;
+                                if bar_space >= TASK_BAR_MIN_WIDTH {
+                                    ui.add(
+                                        e::ProgressBar::new(percent as f32 / 100.)
+                                            .desired_width(bar_space.min(TASK_BAR_MAX_WIDTH))
+                                            .desired_height(TASK_BAR_HEIGHT)
+                                            .fill(appearance::ACCENT),
+                                    );
+                                }
+                                ui.label(R::new(percent_text).size(TASK_TEXT_SIZE));
+                            }
+                        }
+                    }
+                    if !chatting && matches!(display, TaskDisplay::Hidden) {
+                        ui.add(e::Label::new(R::new(&self.status).size(12.)).truncate())
+                            .on_hover_text(&self.status);
+                    }
+                },
+            );
+            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+                self.mcp_status.button(ui, &self.doc.path, false);
+                if show_stats && let Some(stats) = stats {
+                    ui.weak(stats);
+                }
+            });
+        });
+    }
+    fn inspector_content(&mut self, ui: &mut Ui, panel: PanelId) -> Result<()> {
+        if panel == PanelId::Agent {
+            self.chat_ui(ui);
+            return Ok(());
+        }
+        if self.doc.scene().is_null() {
+            ui.weak("请先新增场景");
+            return Ok(());
+        }
+        if panel == PanelId::Script {
+            let (selection, batch) =
+                inspector::sidebar::script_list(ui, &mut self.doc, &mut self.script_search);
+            if let Some(selection) = selection {
+                self.stop();
+                self.doc.block = selection.index;
+                self.time = selection.start;
+                self.setup = false;
+            }
+            if batch {
+                self.synth(true)?;
+            }
+            ui.separator();
+            let key = st(&self.doc.scene()["script"][self.doc.block], "id").to_owned();
+            if e::ScrollArea::vertical()
+                .id_salt(("script-detail", key))
+                .show(ui, |ui| {
+                    inspector::sidebar::script_detail(
+                        ui,
+                        &mut self.doc,
+                        &mut self.voice,
+                        &mut self.endpoint,
+                    )
+                })
+                .inner?
+            {
+                self.synth(false)?;
+            }
+            return Ok(());
+        }
+        e::ScrollArea::vertical()
+            .id_salt(("details", panel))
+            .show(ui, |ui| match panel {
+                PanelId::Properties | PanelId::Parameters => {
+                    inspector::object_panel(ui, &mut self.doc)
+                }
+                PanelId::Motion => crate::motion::panel(ui, &mut self.doc, &mut self.path_editor),
+                _ => unreachable!(),
+            })
+            .inner
     }
     fn welcome(&mut self, ui: &mut Ui) -> Result<()> {
-        ui.add_space(ui.available_height() * 0.19);
-        ui.vertical_centered(|ui| -> Result<()> {
-            ui.label(R::new("A / A").size(54.).color(MINT));
-            ui.label(R::new("AnimationAgent").strong().size(32.));
-            ui.add_space(6.);
-            ui.label("原生动画工作台    /    手动编排与 AI 分镜");
-            ui.add_space(22.);
-            if button(ui, "    新建动画工程    ")
-                && let Some(p) = save_dialog().set_file_name("新工程.aaproj").save_file()
-            {
-                self.open(&p, true)?;
-            }
-            if button(ui, "    试用可编辑示例    ") {
-                let dir = std::env::temp_dir().join(uid());
-                std::fs::create_dir(&dir)?;
-                std::fs::write(
-                    dir.join("chimes.wav"),
-                    include_bytes!("../../../../examples/chimes.wav"),
-                )?;
-                let path = dir.join("stage.aaproj");
-                use std::io::Write;
-                std::fs::File::create_new(&path)?
-                    .write_all(include_bytes!("../../../../examples/stage.aaproj"))?;
-                self.open(&path, false)?;
-                self.left = 1;
-                self.status = "示例位于临时目录，长期保留请使用分享 → 完整打包。".into();
-            }
-            if ui
-                .button("    打开 .aaproj / .aapack / .anime    ")
-                .clicked()
-                && let Some(p) = anime_dialog().pick_file()
-            {
-                self.open(&p, false)?;
-            }
-            ui.add_space(12.);
-            ui.weak("也可以将工程文件拖到这里");
-            Ok(())
-        })
+        const CARD_WIDTH: f32 = 642.;
+        let bounds = ui.available_rect_before_wrap();
+        let top_left = pos2(
+            (bounds.center().x - CARD_WIDTH / 2.).max(bounds.left()),
+            (bounds.center().y - 145.).max(bounds.top()),
+        );
+        ui.scope_builder(
+            e::UiBuilder::new().max_rect(Rect::from_min_max(
+                top_left,
+                pos2(top_left.x + CARD_WIDTH, bounds.bottom()),
+            )),
+            |ui| {
+                elegance::Card::new()
+                    .padding(24)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| -> Result<()> {
+                            ui.spacing_mut().item_spacing.x = 24.;
+                            ui.vertical(|ui| -> Result<()> {
+                                ui.set_width(292.);
+                                ui.label(
+                                    R::new("ANIMATIONAGENT  /  STUDIO")
+                                        .size(12.)
+                                        .strong()
+                                        .color(appearance::ACCENT),
+                                );
+                                ui.add_space(7.);
+                                ui.label(R::new("动画工作台").size(36.).strong());
+                                ui.weak("编排场景、为角色配音，用 AI 辅助分镜。");
+                                ui.add_space(18.);
+                                if ui
+                                    .add(
+                                        elegance::Button::new("新建动画工程")
+                                            .size(elegance::ButtonSize::Large)
+                                            .full_width(),
+                                    )
+                                    .clicked()
+                                    && let Some(p) =
+                                        save_dialog().set_file_name("新工程.aaproj").save_file()
+                                {
+                                    self.open(&p, true)?;
+                                }
+                                if ui
+                                    .add(
+                                        elegance::Button::new("打开已有工程")
+                                            .size(elegance::ButtonSize::Large)
+                                            .outline()
+                                            .full_width(),
+                                    )
+                                    .clicked()
+                                    && let Some(p) = anime_dialog().pick_file()
+                                {
+                                    self.open(&p, false)?;
+                                }
+                                if ui
+                                    .add(
+                                        e::Button::new(
+                                            R::new("体验示例：月亮也加班")
+                                                .color(appearance::ACCENT),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_example()?;
+                                }
+                                ui.label(
+                                    R::new("也可拖入 .aaproj / .aapack / .anime")
+                                        .size(11.)
+                                        .color(appearance::MUTED),
+                                );
+                                Ok(())
+                            })
+                            .inner?;
+                            appearance::welcome_art(ui);
+                            Ok(())
+                        })
+                        .inner
+                    })
+                    .inner
+            },
+        )
         .inner
     }
+    fn open_example(&mut self) -> Result<()> {
+        let dir = std::env::temp_dir().join(uid());
+        std::fs::create_dir(&dir)?;
+        std::fs::write(
+            dir.join("chimes.wav"),
+            include_bytes!("../../../../examples/chimes.wav"),
+        )?;
+        let path = dir.join("stage.aaproj");
+        use std::io::Write;
+        std::fs::File::create_new(&path)?
+            .write_all(include_bytes!("../../../../examples/stage.aaproj"))?;
+        self.open(&path, false)?;
+        self.workspace.request(PanelId::Layers);
+        self.status = "示例位于临时目录，长期保留请使用文件 → 打包与分享 → 完整打包。".into();
+        Ok(())
+    }
     fn work(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) -> Result<()> {
+        self.poll_http(ui);
+        if self.source_tabs(ui)? {
+            return Ok(());
+        }
         self.tick(ui)?;
+        self.chat_tick(ui);
         if !self.doc.warnings.is_empty() {
             e::Panel::top("asset_changes").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -264,7 +594,9 @@ impl Studio {
         if busy {
             ui.disable();
         }
-        if !busy {
+        let chatting = self.chat.busy();
+        let busy = busy || chatting;
+        if !busy && !self.palette.is_open() {
             let mut imports = vec![];
             for file in ui.input(|i| i.raw.dropped_files.clone()) {
                 {
@@ -282,8 +614,8 @@ impl Studio {
                         }
                         self.doc
                             .import(path, ["prop", "background", "expression"][self.source])?;
-                        self.left = 1;
-                        self.right = 0;
+                        self.workspace.request(PanelId::Layers);
+                        self.workspace.request(PanelId::Properties);
                         self.setup = true;
                     }
                 }
@@ -293,47 +625,29 @@ impl Studio {
             }
         }
         e::Panel::top("header")
-            .exact_size(44.)
-            .show(ui, |ui| self.top(ui))
-            .inner?;
-        e::Panel::bottom("status").exact_size(26.).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if busy {
-                    ui.spinner();
-                    ui.label(format!(
-                        "处理中   {}%",
-                        self.progress.load(Ordering::Relaxed)
-                    ));
+            .exact_size(workspace_layout::TOP_BAR_HEIGHT)
+            .frame(appearance::frame(appearance::CHROME, 12, 4))
+            .show(ui, |ui| {
+                if chatting {
+                    ui.disable()
                 }
-                ui.label(R::new(&self.status).color(MINT).size(12.));
-                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                    ui.weak("Rust   /   wgpu");
-                    if !self.doc.p.is_null() {
-                        ui.weak(format!(
-                            "{} fps   ·   {} 图层",
-                            self.doc.p["meta"]["fps"],
-                            self.doc.objs().len()
-                        ));
-                    }
-                });
-            });
-        });
+                self.top(ui)
+            })
+            .inner?;
+        let overlay_active = self.about_dialog(ui) || self.palette_ui(ui)?;
+        e::Panel::bottom("status")
+            .exact_size(workspace_layout::STATUS_BAR_HEIGHT)
+            .frame(appearance::frame(appearance::CHROME, 12, 2))
+            .show(ui, |ui| self.status_bar(ui));
+        if !overlay_active && self.can_run_commands() && !ui.ctx().egui_wants_keyboard_input() {
+            self.command_shortcuts(ui)?;
+        }
         if self.doc.p.is_null() {
             return e::CentralPanel::default()
                 .show(ui, |ui| self.welcome(ui))
                 .inner;
         }
-        if !busy && !ui.ctx().egui_wants_keyboard_input() {
-            if ui.input(|i| i.modifiers.command && i.key_pressed(e::Key::S)) {
-                self.doc.convert()?;
-                self.doc.save()?;
-            }
-            if ui.input(|i| i.modifiers.command && i.key_pressed(e::Key::Z)) {
-                self.doc.history(ui.input(|i| i.modifiers.shift))?;
-            }
-            if ui.input(|i| i.key_pressed(e::Key::Space)) && !self.doc.scene().is_null() {
-                self.playback()?;
-            }
+        if !overlay_active && self.can_run_commands() && !ui.ctx().egui_wants_keyboard_input() {
             if let Some(path) = &mut self.path_editor {
                 let (dx, dy, delete, exit) = ui.input(|i| {
                     let amount = if i.modifiers.shift { 10. } else { 1. };
@@ -377,49 +691,18 @@ impl Studio {
                 }
             }
         }
-        if !self.doc.scene().is_null() {
-            e::Panel::bottom("timeline")
-                .default_size(160.)
-                .min_size(143.)
-                .show(ui, |ui| self.timeline(ui))
-                .inner?;
-        }
-        e::Panel::left("library")
-            .default_size(223.)
-            .min_size(180.)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (i, label) in ["工程", "图层", "素材"].iter().enumerate() {
-                        ui.selectable_value(&mut self.left, i, *label);
-                    }
-                });
-                ui.separator();
-                e::ScrollArea::vertical()
-                    .id_salt("library-scroll")
-                    .show(ui, |ui| {
-                        if self.doc.scene().is_null() {
-                            self.left = 0;
-                        }
-                        match self.left {
-                            0 => self.project(ui),
-                            1 => self.layers(ui),
-                            _ => self.assets(ui),
-                        }
-                    })
-                    .inner
-            })
-            .inner?;
+        self.workspace_ui(ui)?;
         nodes::display(ui, self.view.as_mut());
-        e::Panel::right("properties")
-            .default_size(277.)
-            .min_size(220.)
-            .show(ui, |ui| self.right_side(ui))
-            .inner?;
         e::CentralPanel::default()
+            .frame(appearance::frame(INK, 12, 9))
             .show(ui, |ui| {
+                if self.chat.busy() {
+                    ui.disable()
+                }
                 self.canvas(ui, frame.wgpu_render_state().context("无法使用 wgpu")?)
             })
             .inner?;
+        self.save_layout(ui);
         if self.doc.dirty() {
             let timer = self.last_change.get_or_insert_with(Instant::now);
             if ui.input(|i| i.pointer.any_down() || !i.events.is_empty()) {
@@ -438,15 +721,38 @@ impl Studio {
     }
 }
 impl eframe::App for Studio {
+    fn clear_color(&self, _visuals: &e::Visuals) -> [f32; 4] {
+        appearance::CHROME.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
-        if let Err(e) = self.work(ui, frame) {
+        self.timings.first_ui();
+        let loading = self.poll_startup(ui);
+        if loading && !(self.smoke && self.startup.as_ref().is_some_and(|s| s.failed())) {
+            return;
+        }
+        if loading {
+            // A startup smoke test may also capture the recovery screen.
+        } else if let Err(e) = self.work(ui, frame) {
             assert!(!self.smoke, "桌面验证失败 {e:#}");
             self.status = format!("{e:#}");
             ui.colored_label(C::LIGHT_RED, &self.status);
+        } else {
+            self.timings.interactive();
         }
-        if self.smoke {
+        if self.smoke && !self.source_editor.busy() {
             static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if ui.ctx().cumulative_frame_nr() == 3
+            let is_menu =
+                std::env::var("ANIMATION_AGENT_SMOKE").is_ok_and(|s| s.starts_with("menu-"));
+            let frame_nr = ui.ctx().cumulative_frame_nr();
+            let frame_nr = if self.source_editor.active()
+                || std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("startup")
+            {
+                frame_nr - *self.startup_smoke_frame.get_or_insert(frame_nr)
+            } else {
+                frame_nr
+            };
+            if frame_nr == if is_menu { 30 } else { 3 }
                 && let Some(path) = std::env::var_os("ANIMATION_AGENT_CAPTURE")
             {
                 ui.ctx().request_screenshot(move |image| {
@@ -500,7 +806,7 @@ impl eframe::App for Studio {
                 assert!(ready || frame < 1800, "feedback preview did not complete");
             }
             if ready
-                && ui.ctx().cumulative_frame_nr() > 9
+                && frame_nr > 9
                 && (DONE.load(Ordering::SeqCst)
                     || std::env::var_os("ANIMATION_AGENT_CAPTURE").is_none()
                     || ui.ctx().cumulative_frame_nr() > 4000)
@@ -510,7 +816,10 @@ impl eframe::App for Studio {
             ui.ctx().request_repaint();
         }
         if ui.input(|i| i.viewport().close_requested())
-            && (self.worker.is_some() || self.doc.save().is_err())
+            && (self.source_editor.block_close()
+                || self.worker.is_some()
+                || self.chat.busy()
+                || self.doc.save().is_err())
         {
             ui.ctx().send_viewport_cmd(e::ViewportCommand::CancelClose);
             self.status = "任务未完成或保存冲突，暂无法关闭".into();
@@ -518,7 +827,19 @@ impl eframe::App for Studio {
     }
 }
 pub fn start(path: Option<&String>) -> Result<()> {
+    launch(path, None)
+}
+pub fn start_http(path: &Path, port: u16) -> Result<()> {
+    let target = path.canonicalize()?;
+    let name = target.to_str().context("路径编码无效")?.to_owned();
+    launch(Some(&name), Some((target, port)))
+}
+fn launch(path: Option<&String>, pending_http: Option<(PathBuf, u16)>) -> Result<()> {
     let mut app = Studio {
+        about_open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("about"),
+        pending_http,
+        timings: startup::Timings::new(),
+        workspace: workspace::Workspace::load(std::env::var_os("ANIMATION_AGENT_SMOKE").is_some()),
         zoom: 1.,
         voice: 101026,
         endpoint: "http://127.0.0.1:7860/synthesize".into(),
@@ -527,12 +848,89 @@ pub fn start(path: Option<&String>) -> Result<()> {
         status: "就绪".into(),
         ..Default::default()
     };
-    if let Some(path) = path {
+    app.restore_layout();
+    if let Some(file) = path.filter(|p| {
+        Path::new(p)
+            .extension()
+            .and_then(|x| x.to_str())
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "fla" | "xfl" | "anicraft"))
+    }) {
+        app.source_editor.open(PathBuf::from(file))?;
+        app.startup = Some(startup::Startup::new(None));
+    } else if !app.smoke || std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("startup") {
+        app.startup = Some(startup::Startup::new(path.map(PathBuf::from)));
+    } else if let Some(path) = path {
         app.open(Path::new(path), false)?
+    } else {
+        app.chat.init()
     }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("command-palette") {
+        app.open_palette();
+    }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("inspector-script") {
+        app.workspace.request(PanelId::Script);
+        app.doc.block = 1;
+    }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("inspector-layer")
+        && let Some(layer) = app.doc.objs().iter().find(|layer| layer["type"] == "text")
+    {
+        app.doc.object = st(layer, "id").to_owned();
+    }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("cast") {
+        app.workspace.request(PanelId::Actors);
+        app.workspace.request(PanelId::Script);
+    }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("layers") {
+        app.workspace.request(PanelId::Layers);
+    }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("chat") {
+        app.workspace.request(PanelId::Agent);
+    }
+    if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("ai-settings") {
+        app.workspace.request(PanelId::Agent);
+        app.chat.settings();
+    }
+    let size = if app.smoke && std::env::var_os("ANIMATION_AGENT_NARROW").is_some() {
+        [1000., 620.]
+    } else {
+        [1360., 850.]
+    };
+    let mut wgpu_options = egui_wgpu::WgpuConfiguration::default();
+    if cfg!(windows) {
+        // Keep desktop presentation synchronized when mouse input arrives in bursts.
+        wgpu_options.surface.present_mode = wgpu::PresentMode::Fifo;
+    }
+    // Release builds have no console. Opt-in diagnostics capture the graphics backend
+    // and swapchain failures without recording project data or mouse input.
+    let diagnostics = if let Some(path) = std::env::var_os("ANIMATION_AGENT_GPU_LOG") {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .context("无法打开 GPU 诊断日志")?;
+        let log = Arc::new(std::sync::Mutex::new(log));
+        let surface_log = log.clone();
+        let previous = wgpu_options.on_surface_status.clone();
+        let start = Instant::now();
+        wgpu_options.on_surface_status = Arc::new(move |status| {
+            use std::io::Write;
+            let action = previous(status);
+            if !matches!(status, wgpu::CurrentSurfaceTexture::Occluded)
+                && let Ok(mut log) = surface_log.lock()
+            {
+                let _ = writeln!(log, "[+{:?}] surface={status:?}", start.elapsed());
+            }
+            action
+        });
+        Some(log)
+    } else {
+        None
+    };
+    let present_mode = wgpu_options.surface.present_mode;
     let opts = eframe::NativeOptions {
+        wgpu_options,
         viewport: e::ViewportBuilder::default()
-            .with_inner_size([1360., 850.])
+            .with_inner_size(size)
             .with_min_inner_size([1000., 620.]),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
@@ -540,7 +938,20 @@ pub fn start(path: Option<&String>) -> Result<()> {
     eframe::run_native(
         "AnimationAgent",
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
+            app.timings.mark("window_created");
+            if let Some(log) = diagnostics
+                && let Some(render) = &cc.wgpu_render_state
+                && let Ok(mut log) = log.lock()
+            {
+                use std::io::Write;
+                let info = render.adapter.get_info();
+                let _ = writeln!(
+                    log,
+                    "backend={:?} adapter={} driver={} present={present_mode:?}",
+                    info.backend, info.name, info.driver_info,
+                );
+            }
             let mut fonts = e::FontDefinitions::default();
             if let Ok(data) = std::fs::read("C:/Windows/Fonts/msyh.ttc") {
                 fonts
@@ -551,18 +962,170 @@ pub fn start(path: Option<&String>) -> Result<()> {
                 }
                 cc.egui_ctx.set_fonts(fonts);
             }
-            cc.egui_ctx.global_style_mut(|style| {
-                style.visuals.panel_fill = PANEL;
-                style.visuals.window_fill = PANEL;
-                style.visuals.extreme_bg_color = INK;
-                style.visuals.selection.bg_fill = C::from_rgb(44, 95, 91);
-                style.visuals.selection.stroke = Stroke::new(1., MINT);
-                style.visuals.widgets.inactive.bg_fill = C::from_rgb(42, 48, 61);
-                style.spacing.item_spacing = vec2(7., 7.);
-                style.spacing.button_padding = vec2(8., 5.);
-            });
+            appearance::install(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn display(kind: TaskKind, ms: u64, progress: u32, running: bool) -> TaskDisplay {
+        task_display(kind, Duration::from_millis(ms), progress, running)
+    }
+
+    #[test]
+    fn task_progress_waits_180ms() {
+        assert_eq!(
+            display(TaskKind::Generic, 179, 0, true),
+            TaskDisplay::Hidden
+        );
+        assert_eq!(
+            display(TaskKind::Export, 179, 50, true),
+            TaskDisplay::Hidden
+        );
+        assert_eq!(
+            display(TaskKind::Generic, 180, 0, true),
+            TaskDisplay::Indeterminate(TaskKind::Generic)
+        );
+        assert_eq!(
+            display(TaskKind::Export, 180, 0, true),
+            TaskDisplay::Export(0)
+        );
+    }
+
+    #[test]
+    fn generic_and_speech_never_fake_percentages() {
+        for kind in [TaskKind::Generic, TaskKind::Speech] {
+            for progress in [0, 50, 99, 100] {
+                assert_eq!(
+                    display(kind, 180, progress, true),
+                    TaskDisplay::Indeterminate(kind)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn export_reports_real_percentages_until_encode() {
+        assert_eq!(
+            display(TaskKind::Export, 180, 0, true),
+            TaskDisplay::Export(0)
+        );
+        assert_eq!(
+            display(TaskKind::Export, 180, 50, true),
+            TaskDisplay::Export(50)
+        );
+        assert_eq!(
+            display(TaskKind::Export, 180, 99, true),
+            TaskDisplay::Export(99)
+        );
+        assert_eq!(
+            display(TaskKind::Export, 180, 100, true),
+            TaskDisplay::WaitingForEncoder
+        );
+        assert_eq!(
+            display(TaskKind::Export, 180, 100, false),
+            TaskDisplay::Hidden
+        );
+    }
+
+    #[test]
+    fn finished_worker_hides_progress() {
+        assert_eq!(
+            display(TaskKind::Export, 180, 50, false),
+            TaskDisplay::Hidden
+        );
+        assert_eq!(
+            display(TaskKind::Generic, 180, 0, false),
+            TaskDisplay::Hidden
+        );
+        assert_eq!(
+            display(TaskKind::Speech, 180, 100, false),
+            TaskDisplay::Hidden
+        );
+    }
+
+    #[test]
+    fn failed_job_clears_task_before_returning() {
+        let mut studio = Studio::default();
+        let (tx, rx) = mpsc::channel();
+        assert!(tx.send(Err(anyhow::anyhow!("boom"))).is_ok());
+        studio.worker = Some(rx);
+        studio.task = Some(ActiveTask {
+            kind: TaskKind::Export,
+            started: Instant::now(),
+        });
+        studio.progress.store(80, Ordering::Relaxed);
+        let ctx = e::Context::default();
+        let mut failed = false;
+        ctx.run_ui(e::RawInput::default(), |ui| {
+            failed = studio.tick(ui).is_err();
+        })
+        .drop_without_applying_deltas();
+        assert!(failed);
+        assert!(studio.worker.is_none());
+        assert!(studio.task.is_none());
+        assert_eq!(studio.progress.load(Ordering::Relaxed), 0);
+        assert_eq!(studio.task_view(), TaskDisplay::Hidden);
+    }
+
+    #[test]
+    fn disconnected_worker_clears_task() {
+        let mut studio = Studio::default();
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        studio.worker = Some(rx);
+        studio.task = Some(ActiveTask {
+            kind: TaskKind::Generic,
+            started: Instant::now(),
+        });
+        studio.progress.store(30, Ordering::Relaxed);
+        let ctx = e::Context::default();
+        let mut ok = false;
+        ctx.run_ui(e::RawInput::default(), |ui| {
+            ok = studio.tick(ui).is_ok();
+        })
+        .drop_without_applying_deltas();
+        assert!(ok);
+        assert!(studio.worker.is_none());
+        assert!(studio.task.is_none());
+        assert_eq!(studio.progress.load(Ordering::Relaxed), 0);
+        assert_eq!(studio.status, "后台任务异常结束");
+    }
+
+    #[test]
+    fn new_task_starts_without_previous_progress() {
+        let mut studio = Studio::default();
+        studio.progress.store(87, Ordering::Relaxed);
+        studio.task = Some(ActiveTask {
+            kind: TaskKind::Export,
+            started: Instant::now(),
+        });
+        studio.begin_task(TaskKind::Speech);
+        assert_eq!(studio.progress.load(Ordering::Relaxed), 0);
+        assert_eq!(studio.task.map(|task| task.kind), Some(TaskKind::Speech));
+        assert_eq!(studio.task_view(), TaskDisplay::Hidden);
+    }
+
+    #[test]
+    fn running_task_is_not_replaced_by_another_start() {
+        let mut studio = Studio::default();
+        let (_tx, rx) = mpsc::channel();
+        studio.worker = Some(rx);
+        studio.task = Some(ActiveTask {
+            kind: TaskKind::Export,
+            started: Instant::now(),
+        });
+        studio.progress.store(42, Ordering::Relaxed);
+        studio.job_as(TaskKind::Speech, || {
+            Ok(Finished::Video(PathBuf::from("unexpected.mp4")))
+        });
+        assert_eq!(studio.task.map(|task| task.kind), Some(TaskKind::Export));
+        assert_eq!(studio.progress.load(Ordering::Relaxed), 42);
+        assert!(studio.worker.is_some());
+    }
 }

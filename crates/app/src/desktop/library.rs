@@ -10,6 +10,10 @@ use egui::Ui;
 use serde_json::{Value as V, json};
 use std::{fs, path::Path};
 
+#[path = "lip_ui.rs"]
+mod lip_ui;
+pub(crate) use lip_ui::{frame_count, layer_mouth, lip_track};
+
 fn images(project: &Path) -> Result<Vec<V>> {
     let Some(mut files) = rfd::FileDialog::new()
         .add_filter("帧图片", &["png", "jpg", "jpeg", "gif", "webp"])
@@ -259,67 +263,164 @@ pub fn voice(ui: &mut Ui, v: &mut V) {
     num(ui, v, "speed", "默认语速", 1., 0.5, 2., 0.05);
     num(ui, v, "volume", "音量", 0., -10., 10., 1.);
 }
-pub fn actors(ui: &mut Ui, d: &mut Document) {
-    ui.collapsing("旁白配音", |ui| {
-        let mut v = d.p["narrator"]["voice"].clone();
-        let before = v.clone();
-        voice(ui, &mut v);
-        if v != before {
-            d.p["narrator"]["voice"] = v;
-        }
-    });
-    let actors = arr(&d.p, "actors").to_vec();
-    for (i, a) in actors.iter().enumerate() {
-        ui.push_id(st(a, "id"), |ui| {
-            ui.collapsing(format!("演员 · {}", st(a, "name")), |ui| {
-                let actor = &mut d.p["actors"][i];
-                text(ui, actor, "name", "演员名称", false);
-                text(ui, actor, "alias", "别名", false);
-                let mut v = actor["voice"].clone();
-                let before = v.clone();
-                voice(ui, &mut v);
-                if v != before {
-                    actor["voice"] = v;
-                }
-                if ui.button("放入本场景").clicked()
-                    && let Some(ch) = arr(&d.p, "compositeCharacters")
-                        .iter()
-                        .find(|ch| ch["id"] == a["characterId"])
-                        .cloned()
-                {
-                    d.instantiate(&ch);
-                    if let Some(index) = d.selected() {
-                        let o = &mut d.scene_mut()["setup"]["objects"][index];
-                        o["extraInfo"] = json!({"kind":"actor","actorId":a["id"]});
-                        o["name"] = a["name"].clone();
-                    }
-                }
-            });
-        });
+pub fn actors(ui: &mut Ui, d: &mut Document) -> Result<bool> {
+    use crate::project::cast::{models, on_stage, speaker_actor};
+
+    if ui.button("＋ 新建人物").clicked() {
+        let count = arr(&d.p, "actors").len() + 1;
+        push(
+            &mut d.p,
+            "actors",
+            json!({"id":uid(),"name":format!("人物 {count}"),"models":[],"voice":{}}),
+        );
     }
+    let templates = arr(&d.p, "compositeCharacters").to_vec();
+    let actors = arr(&d.p, "actors").to_vec();
+    if actors.is_empty() {
+        ui.weak("创建人物后，可在剧本里选作说话人。");
+    }
+    let mut placement = None;
+    let mut visibility = None;
+    for (i, person) in actors.iter().enumerate() {
+        let actor_id = st(person, "id");
+        let stage = on_stage(d.scene(), actor_id);
+        let stage_id = stage.map(|o| st(o, "id").to_owned());
+        let active = stage.map(|o| st(&o["extraInfo"], "modelId").to_owned());
+        let visible = stage.is_some_and(|o| o["visible"] != false);
+        let lines = arr(d.scene(), "script")
+            .iter()
+            .filter(|b| b["type"] == "dialogue" && speaker_actor(d.scene(), b) == actor_id)
+            .count();
+        let variants = models(person);
+        let state = if visible { "已上场" } else { "未上场" };
+        egui::CollapsingHeader::new(format!("{} · {state}", st(person, "name")))
+            .id_salt(actor_id)
+            .default_open(actors.len() == 1)
+            .show(ui, |ui| {
+                let mut updated = variants.clone();
+                let actor = &mut d.p["actors"][i];
+                text(ui, actor, "name", "人物名称", false);
+                if lines > 0 {
+                    ui.weak(format!("本场 {lines} 段对白"));
+                }
+                if visible
+                    && let Some(id) = &stage_id
+                    && ui.small_button("从本场隐藏").clicked()
+                {
+                    visibility = Some(id.clone());
+                }
+                if variants.is_empty() {
+                    ui.weak("暂无模型。可在素材页把选中的图层存为模型。");
+                }
+                for model in &mut updated {
+                    let id = st(model, "id").to_owned();
+                    ui.push_id(&id, |ui| {
+                        text(ui, model, "name", "模型名称", false);
+                        ui.horizontal_wrapped(|ui| {
+                            let current = active.as_deref() == Some(&id) && visible;
+                            let label = if current {
+                                "本场使用中"
+                            } else if visible {
+                                "切换到此模型"
+                            } else {
+                                "放入本场"
+                            };
+                            let source = templates.iter().find(|t| t["id"] == model["characterId"]);
+                            if ui
+                                .add_enabled(!current && source.is_some(), egui::Button::new(label))
+                                .clicked()
+                            {
+                                placement = Some((actor_id.to_owned(), id.clone()));
+                            }
+                            ui.weak(source.map_or("模型模板缺失", |t| st(t, "name")));
+                        });
+                        if let Some(template) =
+                            templates.iter().find(|t| t["id"] == model["characterId"])
+                        {
+                            lip_ui::model_mouth(ui, model, template, &d.p);
+                        }
+                    });
+                }
+                let actor = &mut d.p["actors"][i];
+                ui.add_enabled_ui(!templates.is_empty(), |ui| {
+                    ui.menu_button("＋ 绑定模型", |ui| {
+                        for template in &templates {
+                            if ui.button(st(template, "name")).clicked() {
+                                let name = format!("阶段 {}", updated.len() + 1);
+                                updated.push(
+                                    json!({"id":uid(),"name":name,"characterId":template["id"]}),
+                                );
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                if updated != variants {
+                    actor["models"] = json!(updated);
+                    actor.as_object_mut().unwrap().remove("characterId");
+                }
+                ui.collapsing("人物配音", |ui| {
+                    text(ui, actor, "alias", "别名", false);
+                    voice(ui, &mut actor["voice"]);
+                });
+            });
+    }
+    ui.separator();
+    ui.collapsing("旁白配音", |ui| {
+        voice(ui, &mut d.p["narrator"]["voice"])
+    });
+    if let Some(id) = visibility
+        && let Some(layer) = d.scene_mut()["setup"]["objects"]
+            .as_array_mut()
+            .and_then(|objects| objects.iter_mut().find(|o| o["id"] == id))
+    {
+        layer["visible"] = json!(false);
+    }
+    if let Some((actor, model)) = placement {
+        d.cast_model(&actor, &model)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
-pub fn add_actor(p: &mut V, a: &V) {
+
+pub fn add_actor(p: &mut V, template: &V) {
     push(
         p,
         "actors",
-        json!({"id":uid(),"name":a["name"],"characterId":a["id"],"voice":{}}),
+        json!({"id":uid(),"name":template["name"],"models":[{"id":uid(),"name":"默认模型","characterId":template["id"]}],"voice":{}}),
     );
 }
+
 pub fn character_template(scene: &V, selected: &str) -> Result<V> {
     let objs = arr(&scene["setup"], "objects");
-    let key = objs
+    let selected = objs
         .iter()
-        .find(|v| v["id"] == selected && v["type"] == "composite" && st(v, "parentId").is_empty())
-        .context("请先选中人物的根组合")?;
-    let children = objs
-        .iter()
-        .filter(|o| within(objs, o, st(key, "id")))
-        .collect::<Vec<_>>();
+        .find(|v| v["id"] == selected)
+        .context("请先选中要保存的模型图层")?;
+    let key = st(selected, "id");
     ensure!(
-        children.iter().any(|o| o["type"] == "expression"),
-        "人物需要一个表情图层"
+        !matches!(
+            st(selected, "type"),
+            "audio" | "background" | "mask" | "light" | "screen_effect"
+        ) && selected["extraInfo"]["kind"] != "actor_cast",
+        "请选择人物模型的组合或可见图层"
     );
+    let mut layers = objs
+        .iter()
+        .filter(|o| within(objs, o, key))
+        .cloned()
+        .collect::<Vec<_>>();
+    let root = layers
+        .iter_mut()
+        .find(|o| o["id"] == key)
+        .context("找不到模型根图层")?;
+    root.as_object_mut().unwrap().remove("parentId");
+    if root["extraInfo"]["kind"] == "cast_model" {
+        root.as_object_mut().unwrap().remove("extraInfo");
+    }
+    root["visible"] = json!(true);
+    root["spawned"] = json!(true);
     Ok(
-        json!({"name":key["name"],"id":uid(),"objects":children,"tags":[],"gender":"other","createdAt":now(),"rootCompositeId":key["id"],"renderChain":[key["id"]]}),
+        json!({"name":selected["name"],"id":uid(),"objects":layers,"tags":[],"gender":"other","createdAt":now(),"rootCompositeId":key,"renderChain":[key]}),
     )
 }

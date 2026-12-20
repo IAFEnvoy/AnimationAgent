@@ -14,7 +14,7 @@ pub fn tools(delegate: bool) -> Vec<V> {
     if delegate {
         return vec![tool(
             "delegate_scenes",
-            "Run independent DeepSeek agents on distinct scenes in parallel. All jobs commit together. Each job requires scene and task.",
+            "Run independent configured agents on distinct scenes in parallel. All jobs commit together. Each job requires scene and task.",
             json!({"jobs":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{"scene":string,"task":string},"required":["scene","task"],"additionalProperties":false}}}),
             &["jobs"],
         )];
@@ -90,8 +90,26 @@ fn invoke(path: &Path, delegate: bool, name: &str, args: &V) -> Result<V> {
 fn err(id: V, code: i32, message: &str) -> V {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
-pub fn serve(path: &Path, delegate: bool) -> Result<()> {
-    load(path)?;
+pub(crate) mod http;
+mod presence;
+pub(crate) use presence::counts;
+pub(crate) mod source;
+pub(crate) const ENDPOINTS: [&str; 3] = ["mcp-editor", "mcp-agent", "mcp-source"];
+pub fn serve(path: &Path, mode: &str) -> Result<()> {
+    let delegate = mode == "mcp-agent";
+    let mut source = if mode == "mcp-source" {
+        Some(source::Session::open(path)?)
+    } else {
+        load(path)?;
+        None
+    };
+    let catalog = if source.is_some() {
+        source::tools()
+    } else {
+        tools(delegate)
+    };
+    let mut initialized = false;
+    let mut _presence = None;
     let mut ready = false;
     for line in io::stdin().lock().lines() {
         let msg: V = match serde_json::from_str(&line?) {
@@ -101,30 +119,63 @@ pub fn serve(path: &Path, delegate: bool) -> Result<()> {
                 continue;
             }
         };
+        if msg["jsonrpc"] != "2.0"
+            || !msg["method"].is_string()
+            || msg
+                .get("id")
+                .is_some_and(|id| !id.is_string() && !id.is_i64() && !id.is_u64())
+        {
+            println!("{}", err(V::Null, -32600, "Invalid Request"));
+            continue;
+        }
         if msg.get("id").is_none() {
+            if initialized && !ready && msg["method"] == "notifications/initialized" {
+                ready = true;
+                if std::env::var_os("AA_MCP_SELF_TEST").is_none() {
+                    _presence = presence::register(path, mode).ok();
+                }
+            }
             continue;
         }
         let id = msg["id"].clone();
         let p = &msg["params"];
         let result = match msg["method"].as_str() {
             Some("initialize") => {
-                ready = true;
+                if initialized || !p["protocolVersion"].is_string() {
+                    println!(
+                        "{}",
+                        err(id, -32602, "Expected one initialize with protocolVersion")
+                    );
+                    continue;
+                }
+                initialized = true;
                 let requested = p["protocolVersion"].as_str().unwrap_or("");
                 let protocol = match requested {
                     "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" => requested,
                     _ => "2025-06-18",
                 };
-                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":if delegate{"animation-agent"}else{"animation-editor"},"version":env!("CARGO_PKG_VERSION")}})
+                json!({"protocolVersion":protocol,"capabilities":{"tools":{}},"serverInfo":{"name":mode.replacen("mcp-","animation-",1),"version":env!("CARGO_PKG_VERSION")}})
             }
             Some("ping") => json!({}),
             _ if !ready => {
                 println!("{}", err(id, -32002, "Initialize first"));
                 continue;
             }
-            Some("tools/list") => json!({"tools":tools(delegate)}),
+            Some("tools/list") => json!({"tools":catalog}),
             Some("tools/call") => {
                 let name = p["name"].as_str().unwrap_or("");
-                let (failed, text) = match invoke(path, delegate, name, &p["arguments"]) {
+                let empty = json!({});
+                let args = p.get("arguments").unwrap_or(&empty);
+                if let Err(reason) = validate_args(&catalog, name, args) {
+                    println!("{}", err(id, -32602, reason));
+                    continue;
+                }
+                let call = if let Some(session) = source.as_mut() {
+                    session.call(name, args)
+                } else {
+                    invoke(path, delegate, name, args)
+                };
+                let (failed, text) = match call {
                     Ok(v) => (false, v.to_string()),
                     Err(e) => (true, e.to_string()),
                 };
@@ -137,6 +188,25 @@ pub fn serve(path: &Path, delegate: bool) -> Result<()> {
         };
         println!("{}", json!({"jsonrpc":"2.0","id":id,"result":result}));
         io::stdout().flush()?;
+    }
+    Ok(())
+}
+
+fn validate_args(catalog: &[V], name: &str, args: &V) -> std::result::Result<(), &'static str> {
+    let Some(spec) = catalog.iter().find(|t| t["name"] == name) else {
+        return Err("Unknown tool");
+    };
+    let schema = &spec["inputSchema"];
+    if !args
+        .as_object()
+        .is_some_and(|obj| obj.keys().all(|k| schema["properties"].get(k).is_some()))
+        || schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| args.get(k.as_str().unwrap()).is_none())
+    {
+        return Err("Invalid tool arguments");
     }
     Ok(())
 }

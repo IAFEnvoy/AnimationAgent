@@ -228,6 +228,7 @@ pub(super) fn restore_dependencies(out: &mut V, local: &V, remote: &V) -> Result
                         "refId"
                             | "assetId"
                             | "actorId"
+                            | "characterId"
                             | "expression"
                             | "expressionId"
                             | "musicId"
@@ -250,6 +251,16 @@ pub(super) fn restore_dependencies(out: &mut V, local: &V, remote: &V) -> Result
     }
     let mut used = BTreeSet::new();
     collect(&out["episodes"], &mut used);
+    for group in ["actors", "compositeCharacters", "sceneTemplates"] {
+        collect(&out[group], &mut used);
+        for project in [local, remote] {
+            for item in crate::timeline::arr(project, group) {
+                if editor::id(item).is_ok_and(|id| used.contains(id)) {
+                    collect(item, &mut used);
+                }
+            }
+        }
+    }
     for p in [local, remote] {
         for group in [
             "props",

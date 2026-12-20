@@ -23,6 +23,10 @@ fn run(args: Vec<String>) -> Result<()> {
             .context("需要 .aaproj 或 .anime 路径")
     };
     match mode {
+        "desktop-http" => desktop::start_http(
+            project()?,
+            args.get(2).map(String::as_str).unwrap_or("17863").parse()?,
+        ),
         "desktop" => desktop::start(args.get(1)),
         "import-info" => {
             let batch = project::imports::Batch::load(vec![project()?.to_owned()], false)?;
@@ -75,21 +79,17 @@ fn run(args: Vec<String>) -> Result<()> {
             println!("{}", path.display());
             Ok(())
         }
-        "pack" | "unpack" => {
-            let mut doc = document::Document::open(project()?)?;
-            let dest = Path::new(args.get(2).context("缺少目标文件")?);
-            anyhow::ensure!(
-                if mode == "pack" {
-                    package::native(dest)
-                } else {
-                    dest.extension().is_some_and(|e| e == "anime")
-                },
-                "目标格式错误"
-            );
-            doc.save_copy(dest)
+        "pack" => {
+            let dest = Path::new(args.get(2).context("缺少 .aaproj 目标文件")?);
+            document::Document::open(project()?)?.save_copy(dest)
         }
         "new" => editor::create(project()?),
-        "mcp-editor" | "mcp-agent" => mcp::serve(project()?, mode == "mcp-agent"),
+        "mcp-http" => mcp::http::background(
+            project()?,
+            args.get(2).map(String::as_str).unwrap_or("editor"),
+            args.get(3).map(String::as_str).unwrap_or("17863").parse()?,
+        ),
+        "mcp-editor" | "mcp-agent" | "mcp-source" => mcp::serve(project()?, mode),
         "agent" => {
             let result = agent::batch(
                 project()?,
@@ -98,14 +98,17 @@ fn run(args: Vec<String>) -> Result<()> {
             println!("{result}");
             Ok(())
         }
-        _ if mode.ends_with(".aapack")
+        _ if [".fla", ".xfl", ".anicraft"]
+            .iter()
+            .any(|ext| mode.to_ascii_lowercase().ends_with(ext))
+            || mode.ends_with(".aapack")
             || mode.ends_with(".anime")
             || package::native(Path::new(mode)) =>
         {
             desktop::start(args.first())
         }
         _ => bail!(
-            "desktop | new | share | estimate | extract | pack | unpack | import-info | audio-info | export | mcp-editor | mcp-agent | agent"
+            "desktop | desktop-http | new | share | estimate | extract | pack | import-info | audio-info | export | mcp-editor | mcp-agent | mcp-source | mcp-http | agent"
         ),
     }
 }

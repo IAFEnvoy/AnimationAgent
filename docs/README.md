@@ -3,6 +3,8 @@
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 运行、工程格式、协作、Agent 与 MCP | [项目 README](../README.md) |
+| 桌面快捷操作、添加命令 | [桌面快速命令](desktop-commands.md) |
+| AI 配置、对话和 DeepSeek 思考回传 | [动画助手](agent.md) |
 | 接手任务、核对遗漏 | [待办与验收索引](TODO.md) |
 | 对照上游逐项补齐功能 | [功能还原清单](feature-audit.md)，按编号查上游实现和本地入口 |
 | 导入外部素材 | [素材导入指南](imports.md) · [Animate 样本取证及设计](animate-import.md) |

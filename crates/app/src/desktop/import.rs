@@ -275,8 +275,8 @@ impl Studio {
             let count = d.batch.commit_stages(&mut self.doc, d.settings)?;
             self.status = format!("已追加 {count} 个可编辑场景");
             self.time = 0.;
-            self.left = 1;
-            self.right = 0;
+            self.workspace.request(PanelId::Layers);
+            self.workspace.request(PanelId::Properties);
             self.setup = true;
             self.render_key.clear();
         } else if apply {
@@ -288,8 +288,8 @@ impl Studio {
             )?;
             self.status = format!("已导入 {count} 项素材");
             self.source = d.source;
-            self.left = 2;
-            self.right = 0;
+            self.workspace.request(PanelId::Assets);
+            self.workspace.request(PanelId::Properties);
             self.setup = true;
             self.render_key.clear();
         }

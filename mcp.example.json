@@ -13,6 +13,13 @@
         "mcp-agent",
         "E:\\Rust\\AnimationAgent\\project.aaproj"
       ]
+    },
+    "animation-source": {
+      "command": "E:\\Rust\\AnimationAgent\\target\\release\\animation-agent.exe",
+      "args": [
+        "mcp-source",
+        "E:\\Rust\\AnimationAgent\\character.fla"
+      ]
     }
   }
 }

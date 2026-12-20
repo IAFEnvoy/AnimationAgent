@@ -144,7 +144,7 @@ fn character_roundtrip_and_binding() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-fn copy_includes_timing_file() -> anyhow::Result<()> {
+fn native_copy_references_timing_file() -> anyhow::Result<()> {
     let f = TestFile::new();
     let mut d = crate::document::Document::open(&f.0)?;
     let wav = f.0.with_extension("wav");
@@ -154,14 +154,17 @@ fn copy_includes_timing_file() -> anyhow::Result<()> {
     fs::write(&wav, b"audio")?;
     fs::write(&side, b"{}")?;
     d.scene_mut()["script"] = json!([{"id":"a","type":"narration","text":"test","actions":[],"ttsConfig":{"audioPath":wav.file_name().unwrap().to_str()}}]);
-    d.save_copy(&dir.join("copy.anime"))?;
+    let copy = dir.join("copy.aaproj");
+    d.save_copy(&copy)?;
+    let refs = crate::package::refs(&d.p, Some(d.root()), &Default::default())?;
     for src in [wav, side] {
-        let copy = dir.join(src.file_name().unwrap());
-        assert_eq!(fs::read(&src)?, fs::read(&copy)?);
+        assert!(
+            refs.iter()
+                .any(|name| d.root().join(name).canonicalize().ok() == src.canonicalize().ok())
+        );
         fs::remove_file(src)?;
-        fs::remove_file(copy)?;
     }
-    fs::remove_file(dir.join("copy.anime"))?;
+    fs::remove_file(copy)?;
     fs::remove_dir(dir)?;
     Ok(())
 }
@@ -206,10 +209,10 @@ fn portable_archive_roundtrip() -> anyhow::Result<()> {
     let mut reopened = Document::open(&packed)?;
     assert_eq!(reopened.scene()["title"], "agent");
     assert_eq!(fs::read(reopened.root().join(extra))?, b"new");
-    let export = tmp.path().join("out.anime");
+    let export = tmp.path().join("out.aaproj");
     reopened.save_copy(&export)?;
     assert_eq!(load(&export)?["unknown"], project["unknown"]);
-    assert!(tmp.path().join("声.timing.json").exists());
+    assert!(packed.parent().unwrap().join("声.timing.json").exists());
     Ok(())
 }
 #[test]
@@ -249,7 +252,7 @@ fn imported_edits_create_native_sibling() -> anyhow::Result<()> {
     Ok(())
 }
 #[test]
-fn bundled_example_roundtrips_legacy_with_external_media() -> anyhow::Result<()> {
+fn native_copy_rejects_legacy_extension_and_keeps_external_media() -> anyhow::Result<()> {
     use crate::document::Document;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("stage.aaproj");
@@ -258,10 +261,15 @@ fn bundled_example_roundtrips_legacy_with_external_media() -> anyhow::Result<()>
         dir.path().join("chimes.wav"),
         include_bytes!("../../../../examples/chimes.wav"),
     )?;
-    let original = Document::open_desktop(&path)?;
+    let mut original = Document::open_desktop(&path)?;
     let old = dir.path().join("legacy.anime");
-    original.export_legacy(&old)?;
-    let mut restored = Document::open_desktop(&old)?;
+    let prior = original.path.clone();
+    assert!(original.save_copy(&old).is_err());
+    assert!(!old.exists());
+    assert_eq!(original.path, prior);
+    let native = dir.path().join("copy.aaproj");
+    original.save_copy(&native)?;
+    let mut restored = Document::open_desktop(&native)?;
     assert_eq!(restored.p, original.p);
     assert!(original.warnings.is_empty());
     restored.scene_mut()["title"] = json!("另一个标题");

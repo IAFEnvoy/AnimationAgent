@@ -6,59 +6,8 @@ impl Studio {
                 ui.selectable_value(&mut self.source, i, *k);
             }
         });
-        if button(ui, "导入动画 / 分层素材")
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter(
-                    "素材包与动画",
-                    &[
-                        "zip", "fla", "xfl", "xml", "swf", "psd", "png", "apng", "gif", "webp",
-                        "jpg", "jpeg",
-                    ],
-                )
-                .pick_files()
-        {
-            self.begin_import(paths, false);
-        }
-        if ui.button("导入 PNG 序列").clicked()
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter("PNG 多选", &["png"])
-                .pick_files()
-        {
-            self.begin_import(paths, true);
-        }
-        if ui.button("导入 XFL 目录").clicked()
-            && let Some(path) = rfd::FileDialog::new().pick_folder()
-        {
-            self.begin_import(vec![path], false);
-        }
-        if button(ui, "导入图片 / 音频")
-            && let Some(paths) = rfd::FileDialog::new()
-                .add_filter(
-                    "媒体",
-                    &[
-                        "png", "jpg", "jpeg", "webp", "gif", "apng", "mp3", "wav", "flac", "ogg",
-                        "m4a",
-                    ],
-                )
-                .pick_files()
-        {
-            let mut imports = vec![];
-            for path in paths {
-                if import::advanced(&path) {
-                    imports.push(path);
-                    continue;
-                }
-                self.doc
-                    .import(&path, ["prop", "background", "expression"][self.source])?;
-            }
-            if !imports.is_empty() {
-                self.begin_import(imports, false);
-            }
-            self.setup = true;
-            self.right = 0;
-        }
+        self.import_controls(ui, false)?;
         ui.weak("也可把文件拖入窗口");
-        crate::library::actors(ui, &mut self.doc);
         ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("搜索名称或标签"));
         let query = self.filter.trim().to_lowercase();
         ui.separator();
@@ -67,7 +16,7 @@ impl Studio {
             ("backgrounds", "背景", "background"),
             ("expressions", "表情", "expression"),
             ("sounds", "音频", "audio"),
-            ("compositeCharacters", "人物", "character"),
+            ("compositeCharacters", "模型模板", "character"),
             ("sceneTemplates", "场景模板", "template"),
         ] {
             let assets: Vec<V> = match field {
@@ -87,9 +36,9 @@ impl Studio {
                         if ui.button(format!("＋ {name}")).clicked(){
                             if matches!(kind,"character"|"template"){self.doc.instantiate(&a)}
                             else{let mut o=self.doc.make(kind,name);o["refId"]=a["id"].clone();if kind=="background"{o["width"]=json!(1456);o["height"]=json!(819);}crate::project::imports::fit(&mut o,&a);self.doc.insert(o);}
-                            self.setup=true;self.right=0;
+                            self.setup=true;self.workspace.request(PanelId::Properties);
                         }
-                        if kind=="character"&&ui.small_button("建演员").clicked(){crate::library::add_actor(&mut self.doc.p,&a);}
+                        if kind=="character"&&ui.small_button("建人物").clicked(){crate::library::add_actor(&mut self.doc.p,&a);self.workspace.request(PanelId::Actors);}
                         if ui.small_button("移除").on_hover_text("仅移除未使用的条目，保留磁盘文件").clicked()&&let Err(e)=crate::library::remove(&mut self.doc.p,field,st(&a,"id")){self.status=e.to_string();}
                         if kind=="audio"&&ui.small_button("设为配乐").clicked(){
                             let ep=&mut self.doc.p["episodes"][self.doc.ep];let end=arr(ep,"scenes").len()-1;
@@ -102,7 +51,7 @@ impl Studio {
         }
         ui.separator();
         ui.horizontal_wrapped(|ui|{
-            for(k,label)in[("sceneTemplates","存为模板"),("compositeCharacters","存为人物")]{
+            for(k,label)in[("sceneTemplates","存为模板"),("compositeCharacters","选中图层存为模型")]{
                 if ui.button(label).clicked(){
                     let s=self.doc.scene();let data=if k=="compositeCharacters"{
                         match crate::library::character_template(s,&self.doc.object){Ok(v)=>v,Err(e)=>{self.status=e.to_string();continue}}
