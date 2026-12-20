@@ -6,7 +6,13 @@ impl Studio {
             if e::ScrollArea::vertical()
                 .id_salt("script-workspace")
                 .show(ui, |ui| {
-                    inspector::script_panel(ui, &mut self.doc, &mut self.voice, &mut self.endpoint)
+                    inspector::script_panel(
+                        ui,
+                        &mut self.doc,
+                        &mut self.models,
+                        &mut self.voice,
+                        &mut self.endpoint,
+                    )
                 })
                 .inner?
             {

@@ -1,0 +1,258 @@
+[
+  {
+    "repo": "csukuangfj/vits-zh-aishell3",
+    "revision": "ae95e353daa4b3fa413d5ec298532a1ae37300cc",
+    "license": "apache-2.0",
+    "name": "VITS 中文 AISHELL-3",
+    "category": "中文配音",
+    "stars": 4,
+    "adapter": "vits-zh",
+    "files": [
+      {
+        "name": "lexicon.txt",
+        "sha256": "ab2e61d357551e7b24ddd965d924aca784c20165ff58c150794e539c6b5e9e35",
+        "size": 2042943
+      },
+      {
+        "name": "tokens.txt",
+        "sha256": "50b45a7b7de1752fd3c7b4755661c285f1547f59186eca2281089a81307ad953",
+        "size": 1671
+      },
+      {
+        "name": "vits-aishell3.int8.onnx",
+        "sha256": "5ef667dbbe0795688da93d779828cf38e6ad8ef8e82aa7dc5804873a50556057",
+        "size": 39870124
+      }
+    ]
+  },
+  {
+    "repo": "gradium/phonon-voices",
+    "revision": "48cc4f312168a83651a71485b58640f09ad4bc36",
+    "license": "apache-2.0",
+    "name": "Phonon 音色嵌入",
+    "category": "音色嵌入",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-Base",
+    "revision": "5d83992436eae1d760afd27aff78a71d676296fc",
+    "license": "apache-2.0",
+    "name": "Qwen3-TTS 0.6B 克隆基座",
+    "category": "语音克隆",
+    "stars": 3,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Edge0/Audio8-TTS-Preview-0.1b",
+    "revision": "8c837020ab800498834038363dea06757872afda",
+    "license": "other",
+    "name": "Audio8 TTS 预览 0.1B",
+    "category": "中文配音（实验）",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "n4ze3m/tiny-voca",
+    "revision": "5fe06641d0afecb3c04bc9faca2cf64d9b2b1600",
+    "license": "apache-2.0",
+    "name": "Tiny Voca 英语双音色",
+    "category": "英语配音",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "kingfang008/BonFrame-JoyVASA-ONNX",
+    "revision": "521946da4e2d155626ccc5cec4939f2fe134e74c",
+    "license": "mit",
+    "name": "BonFrame JoyVASA 音频驱动",
+    "category": "表演驱动",
+    "stars": 3,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Zyphra/ZONOS3-Mini",
+    "revision": "8843977b1f3340c2bd8d7082692809ad5189e33c",
+    "license": "apache-2.0",
+    "name": "ZONOS3 Mini 语音合成",
+    "category": "语音合成（实验）",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+    "revision": "0c0e3051f131929182e2c023b9537f8b1c68adfe",
+    "license": "apache-2.0",
+    "name": "Qwen3-TTS 1.7B 预设音色",
+    "category": "中文配音",
+    "stars": 4,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Edge0/Audio8-TTS-Realistic-Air",
+    "revision": "6bf7a980759d8022a66922ee975dab99229a2dd9",
+    "license": "apache-2.0",
+    "name": "Audio8 TTS Realistic-Air",
+    "category": "语音合成（实验）",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "ByteDance/LatentSync-1.6",
+    "revision": "c42c7e6c8e9c213626389fa7d9a3c444b8536353",
+    "license": "openrail++",
+    "name": "LatentSync 1.6 口型同步",
+    "category": "视频口型同步",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "OmniAvatar/OmniAvatar-14B",
+    "revision": "98c30bd8dc922a3f3a36a4b16d7dd3ee957818cc",
+    "license": "apache-2.0",
+    "name": "OmniAvatar 14B 表演视频",
+    "category": "表演视频生成",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Wan-AI/Wan2.2-S2V-14B",
+    "revision": "dab4e9c55bbe4c8c4d03db1c2c98c7f0ac9c454b",
+    "license": "apache-2.0",
+    "name": "Wan2.2 S2V 14B 语音驱动",
+    "category": "表演视频生成",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "joeygambino/joyai-echo-ltx25-echoVid-comfy-native",
+    "revision": "451347f338776a9eafd167fbe0de69245fa7d1d2",
+    "license": "other",
+    "name": "EchoVid LTX 2.5 工作流",
+    "category": "表演视频生成",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Qwen/Qwen3-ForcedAligner-0.6B",
+    "revision": "c7cbfc2048c462b0d63a45797104fc9db3ad62b7",
+    "license": "apache-2.0",
+    "name": "Qwen3 强制对齐 0.6B",
+    "category": "字幕对齐",
+    "stars": 4,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Noir-Lime/qwen3-forced-aligner-0.6b-onnx-int8",
+    "revision": "1dcfbd142439a6db04a539868c712ca9bcbc3703",
+    "license": "apache-2.0",
+    "name": "Qwen3 对齐器 ONNX INT8",
+    "category": "字幕对齐",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice",
+    "revision": "85e237c12c027371202489a0ec509ded67b5e4b5",
+    "license": "apache-2.0",
+    "name": "Qwen3-TTS 0.6B 预设音色",
+    "category": "中文配音",
+    "stars": 4,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "BadToBest/EchoMimicV2",
+    "revision": "8648078a20057a7cdff6ccd6e91251fe19210533",
+    "license": "未标注",
+    "name": "EchoMimicV2 表演视频",
+    "category": "表演视频生成",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "guoyww/animatediff",
+    "revision": "fdfe36afa161e51b3e9c24022b0e368d59e7345e",
+    "license": "apache-2.0",
+    "name": "AnimateDiff 运动模块",
+    "category": "运动生成基底",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "TencentARC/MotionCtrl",
+    "revision": "475b66ef80e0d77752cbade485bb56171340071a",
+    "license": "apache-2.0",
+    "name": "MotionCtrl 运动控制模块",
+    "category": "运动生成基底",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "gradium/phonon-40m-multilingual",
+    "revision": "6cd789ef4d045ecaaf164e8c49483f90f7346c48",
+    "license": "cc-by-nc-4.0",
+    "name": "Phonon 40M 多语言",
+    "category": "语音合成（非商用）",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "onnx-community/Qwen3-TTS-12Hz-0.6B-Base",
+    "revision": "2b18c0a044a190e35f1a907779aa51cda0fb1fff",
+    "license": "apache-2.0",
+    "name": "Qwen3-TTS 0.6B ONNX 基座",
+    "category": "语音克隆",
+    "stars": 3,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "kandinskylab/Kandinsky-S2V-1.0-Lite",
+    "revision": "9da9bc4c331e296b5bbb7c5e6d8405bfd8d8ba45",
+    "license": "mit",
+    "name": "Kandinsky S2V Lite",
+    "category": "表演视频生成",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "kandinskylab/Kandinsky-S2V-1.0-Pro",
+    "revision": "34145a8ce737a91da5ecb5321e66ee2405ef384d",
+    "license": "mit",
+    "name": "Kandinsky S2V Pro",
+    "category": "表演视频生成",
+    "stars": 1,
+    "adapter": "preview",
+    "files": []
+  },
+  {
+    "repo": "jackyqs/vits-aishell3-175-chinese",
+    "revision": "ad52550464979611a94b8b427fa81f0579f4ef5b",
+    "license": "apache-2.0",
+    "name": "VITS AISHELL-3 175 说话人",
+    "category": "中文配音（候选）",
+    "stars": 2,
+    "adapter": "preview",
+    "files": []
+  }
+]

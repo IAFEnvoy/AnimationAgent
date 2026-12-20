@@ -80,13 +80,18 @@ impl Studio {
         let actors = self.doc.p["actors"].clone();
         let narrator = self.doc.p["narrator"].clone();
         let endpoint = self.endpoint.clone();
-        let voice = self.voice;
+        let provider = self.models.provider.clone();
+        let voice = if matches!(provider, crate::ai::Provider::LocalCpu(_)) {
+            self.models.speaker
+        } else {
+            self.voice
+        };
         self.job_as(TaskKind::Speech, move || {
             Ok(Finished::Edit(media::synthesize(
                 (&path, &root),
                 before,
                 i,
-                endpoint,
+                (provider, endpoint),
                 voice,
                 &actors,
                 &narrator,

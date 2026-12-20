@@ -28,6 +28,10 @@ try {
     Write-Host "文件一致 $($manifest.Count)"
     $env:LOCALAPPDATA=Join-Path $work 'user'
     $env:ANIMATION_AGENT_SMOKE='1'
+    foreach ($required in 'aa_infer.exe','onnxruntime.dll','models.json') {
+        if (!(Test-Path -LiteralPath (Join-Path $dest $required) -PathType Leaf)) {throw "AI 组件缺失 $required"}
+    }
+    if (Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Extension -in '.onnx','.gguf','.safetensors','.pth') { throw '安装包不应包含模型权重' }
     $app=Join-Path $dest 'animation-agent.exe'
     foreach ($module in 'editor','agent','project','audio','typography','import') {
         if (!(Test-Path -LiteralPath "$dest\aa_$module.dll" -PathType Leaf)) { throw "模块缺失 $module" }

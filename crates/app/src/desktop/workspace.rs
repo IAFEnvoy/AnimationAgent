@@ -700,7 +700,7 @@ impl Studio {
                 tab_menu(ui, active, &mut op, false);
             });
             if s == Left {
-                ui.add_space((ui.available_width()-24.).max(0.));
+                ui.add_space((ui.available_width() - 24.).max(0.));
             }
             if s == Left
                 && ui
@@ -746,12 +746,8 @@ impl Studio {
                             }
                             Voice => {
                                 ui.heading("场景配音");
-                                ui.label("语音服务地址");
-                                ui.text_edit_singleline(&mut self.endpoint);
-                                ui.horizontal(|ui| {
-                                    ui.label("默认音色");
-                                    ui.add(e::DragValue::new(&mut self.voice));
-                                });
+                                self.models
+                                    .controls(ui, &mut self.endpoint, &mut self.voice);
                                 if ui.button("批量合成本场配音").clicked() {
                                     self.synth(true)?;
                                 }

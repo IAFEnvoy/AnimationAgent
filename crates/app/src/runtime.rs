@@ -1,3 +1,4 @@
+mod ai;
 mod automation;
 mod desktop;
 mod effects;

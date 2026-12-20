@@ -32,3 +32,6 @@ pwsh -NoProfile -File packaging/windows/smoke.ps1 -Installer target/dist/Animati
 - 默认安装在当前用户的 LocalAppData/Programs/AnimationAgent，创建开始菜单入口及卸载信息。升级前关闭运行中的编辑器。随附示例和插件源码属于安装文件，修改前先另存副本。卸载只删除清单中的文件和卸载器。用户自行安装的特效位于独立的 LocalAppData/AnimationAgent/effects。
 - smoke.ps1 在随机临时目录调用 /NOINTEGRATION，跳过快捷方式和卸载注册信息，逐文件核对 SHA-256。先核对音频 DLL 解码、中文文件名和缺失模块提示，随后启动编辑器，用隔离的用户目录加载旧照片插件，导出 MP4 并校验解码首像素，最后卸载并确认额外的用户文件仍在。
 - 默认产物未签名。不随包分发调试符号、密钥或构建缓存。正式对外分发前需核对所选 FFmpeg 构建及依赖的许可证和对应源码交付，脚本会附上构建信息、许可说明和 GPLv3 文本。
+
+### 本地 AI 运行库
+构建机需准备 Windows x64 的 `onnxruntime==1.28.0` CPU wheel，默认从构建机 Python 环境定位，也可用 `-OrtRoot` 或 `AA_ORT_ROOT` 指向解压后的 onnxruntime 目录（含 capi/onnxruntime.dll、LICENSE、ThirdPartyNotices.txt）。构建校验 DLL 的 SHA256。终端用户不需要 Python。安装包只收录运行库、许可、aa_infer.exe 和 models.json，不收录权重。不要把模型放在 examples 或 effects 目录。

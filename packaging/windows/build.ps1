@@ -3,6 +3,7 @@
 param(
     [string]$MakeNSIS,
     [string]$FFmpeg,
+    [string]$OrtRoot = $env:AA_ORT_ROOT,
     [ValidatePattern('^[a-zA-Z0-9-]*$')][string]$Suffix = '',
     [ValidateSet('Both','WithFFmpeg','NoFFmpeg')]
     [string]$Variant = 'Both',
@@ -51,7 +52,14 @@ try {
     Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination "$stage\packaging\windows"
     $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' })
     if ($modules.Count -ne 6) { throw "预期六个 cdylib，实际找到 $($modules.Count)" }
-    foreach ($binary in (@('animation-agent.exe') + $modules)) {
+    # CPU runtime from the Windows x64 onnxruntime 1.28.0 wheel, never copy model caches.
+    if (!$OrtRoot) { $OrtRoot = python -c "import importlib.util; print(next(iter(importlib.util.find_spec('onnxruntime').submodule_search_locations)))" }
+    $ort = Join-Path $OrtRoot 'capi/onnxruntime.dll'
+    if ((Get-FileHash -LiteralPath $ort).Hash -ne 'E23E1D0CEF90BA2F10F48056FB8276B11C7FC714D1295AA4423C5ECD7A77A013') { throw '需要固定的 ONNX Runtime CPU 1.28.0 x64 运行库，见 packaging/windows/README.md' }
+    Copy-Item -LiteralPath $ort,'crates/app/data/models.json' -Destination $stage
+    Copy-Item -LiteralPath "$OrtRoot/LICENSE" -Destination "$stage/licenses/onnxruntime.txt"
+    Copy-Item -LiteralPath "$OrtRoot/ThirdPartyNotices.txt" -Destination "$stage/licenses/onnxruntime-third-party.txt"
+    foreach ($binary in (@('animation-agent.exe','aa_infer.exe') + $modules)) {
         Copy-Item -LiteralPath "$($metadata.target_directory)\release\$binary" -Destination $stage
     }
     Copy-Item -LiteralPath 'LICENSE','NOTICE','README.md','mcp.example.json' -Destination $stage

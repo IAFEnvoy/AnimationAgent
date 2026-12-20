@@ -569,7 +569,7 @@ pub fn synthesize(
     paths: (&Path, &Path),
     before: V,
     index: Option<usize>,
-    endpoint: String,
+    (provider, endpoint): (crate::ai::Provider, String),
     default_voice: u32,
     actors: &V,
     narrator: &V,
@@ -601,16 +601,25 @@ pub fn synthesize(
                 .map(|a| &a["voice"])
                 .unwrap_or(&V::Null)
         };
-        let voice = st(config, "voiceId")
-            .parse::<u32>()
-            .unwrap_or(default_voice);
+        let voice = if matches!(provider, crate::ai::Provider::LocalCpu(_)) {
+            default_voice
+        } else {
+            st(config, "voiceId")
+                .parse::<u32>()
+                .unwrap_or(default_voice)
+        };
         let body = json!({"text":text,"voiceType":voice,"speed":n(b,"speed",n(config,"speed",1.)),"volume":n(config,"volume",0.),"codec":"mp3"});
         lines.push((i, voice));
         requests.push(body);
     }
     ensure!(!lines.is_empty(), "没有需要合成的台词");
     let mut lines = lines.into_iter();
-    crate::bridge::invoke("agent", 1, &(endpoint, requests), |tag, bytes| {
+    let local = if let crate::ai::Provider::LocalCpu(repo) = &provider {
+        Some(repo.clone())
+    } else {
+        None
+    };
+    crate::ai::synth(provider, endpoint, requests, |tag, bytes| {
         ensure!(tag == 1, "语音响应类型异常");
         let (i, voice) = lines.next().context("语音响应过多")?;
         let ext = if bytes.starts_with(b"RIFF") {
@@ -630,6 +639,11 @@ pub fn synthesize(
         cfg["audioPath"] = json!(url);
         cfg["duration"] = json!(ms);
         cfg["voiceId"] = json!(voice.to_string());
+        if let Some(repo) = &local {
+            cfg["aaLocalModel"] = json!(repo);
+        } else {
+            cfg.as_object_mut().unwrap().remove("aaLocalModel");
+        }
         Ok(())
     })?;
     ensure!(lines.next().is_none(), "语音响应不完整");

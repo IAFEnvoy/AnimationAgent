@@ -43,3 +43,10 @@ Python ORT 1.28 CPU，4 线程，加载 1.396 s，首条 2.764 s，后 5 次中�
 
 ## 服务提供方与扩展边界
 统一任务入口按 provider 分为 LocalCpu、已有远程配音服务和预留的 ThirdPartyApi。第三方适配器未来按服务商声明能力、计价单位、鉴权引用与超时；密钥不进入模型目录、项目、日志或子进程。发起付费请求前展示服务商、外发内容和费用估计并确认；离线失败绝不自动转云。模型目录推荐星级为产品适用度，不是速度实测，候选模型不得伪装成可运行。
+
+## 首期使用与验收
+窗口 → AI 模型中心 → VITS 中文 AISHELL-3。下载或从文件夹导入 lexicon.txt、tokens.txt、vits-aishell3.int8.onnx。可分次导入；已通过校验的文件跳过，失败的单文件下次从头下载。也可以展开路径手工复制到 `%LOCALAPPDATA%/AnimationAgent/AI/models/{repo}/{revision}` 并校验。选择使用本地配音后，在当前会话用统一音色 0–173 合成；重启恢复原 HTTP 设置。首版 8 kHz，单条最多 300 字，不支持的字符请改写为中文。批量共用一个进程与会话。第三方 API 仅预留并拒绝实际发送。
+
+可编辑程序旁的 models.json，重启读取；开发版缺省取 crates/app/data/models.json。repo、revision、name、category、license、stars、adapter、files 为必填。preview 仅展示；vits-zh 要求与当前图签名、固定三个文件名、词典格式、说话人范围和采样率一致。新架构必须实现适配器。推荐度不代表已完成适配。
+
+构建后可设置 AA_TEST_VITS 为外部模型文件夹运行 `cargo test --release --locked -p animation-agent --lib real_cpu_batch -- --ignored`。在线小文件校验用 `cargo test --release --locked -p animation-agent --lib download_missing_dictionary -- --ignored`。

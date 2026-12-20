@@ -4,11 +4,12 @@ use crate::project::cast::{bind, on_stage, speaker_actor};
 pub fn script_panel(
     ui: &mut Ui,
     d: &mut Document,
+    center: &mut crate::desktop::models::Center,
     voice: &mut u32,
     endpoint: &mut String,
 ) -> Result<bool> {
     add_menu(ui, d);
-    script_detail(ui, d, voice, endpoint)
+    script_detail(ui, d, center, voice, endpoint)
 }
 
 pub(super) fn kind_label(block: &V) -> &'static str {
@@ -52,6 +53,7 @@ pub(super) fn add_menu(ui: &mut Ui, d: &mut Document) -> bool {
 pub(in crate::desktop) fn script_detail(
     ui: &mut Ui,
     d: &mut Document,
+    center: &mut crate::desktop::models::Center,
     voice: &mut u32,
     endpoint: &mut String,
 ) -> Result<bool> {
@@ -219,9 +221,7 @@ pub(in crate::desktop) fn script_detail(
             });
         });
         section(ui, "配音设置", false, |ui| -> Result<()> {
-            ui.label("HTTP TTS 地址");
-            ui.text_edit_singleline(endpoint);
-            ui.add(DragValue::new(voice).prefix("音色 ID "));
+            center.controls(ui, endpoint, voice);
             num(ui, b, "speed", "语速", 1., 0.25, 3., 0.05);
             if ui.button("导入录音").clicked()
                 && let Some(src) = rfd::FileDialog::new()

@@ -9,6 +9,7 @@ pub(crate) mod library;
 mod mcp_status;
 mod menu;
 mod menu_edit;
+mod models;
 pub(crate) mod motion;
 mod nodes;
 mod panels;
@@ -176,6 +177,7 @@ struct Studio {
     recent: Vec<PathBuf>,
     group: BTreeSet<String>,
     chat: chat::Chat,
+    models: models::Center,
     about_open: bool,
     window_title: String,
     palette: commands::Palette,
@@ -450,6 +452,7 @@ impl Studio {
                     inspector::sidebar::script_detail(
                         ui,
                         &mut self.doc,
+                        &mut self.models,
                         &mut self.voice,
                         &mut self.endpoint,
                     )
@@ -657,8 +660,10 @@ impl Studio {
                 self.begin_import(imports, false);
             }
         }
-        let overlay_active =
-            self.export_dialog(ui)? || self.about_dialog(ui) || self.palette_ui(ui)?;
+        let overlay_active = self.models.show(ui)
+            || self.export_dialog(ui)?
+            || self.about_dialog(ui)
+            || self.palette_ui(ui)?;
         e::Panel::bottom("status")
             .exact_size(workspace_layout::STATUS_BAR_HEIGHT)
             .frame(appearance::frame(appearance::CHROME, 12, 2))
@@ -868,6 +873,7 @@ pub fn start_http(path: &Path, port: u16) -> Result<()> {
 }
 fn launch(path: Option<&String>, pending_http: Option<(PathBuf, u16)>) -> Result<()> {
     let mut app = Studio {
+        models: models::Center::new(),
         about_open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("about"),
         pending_http,
         timings: startup::Timings::new(),

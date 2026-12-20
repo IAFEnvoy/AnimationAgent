@@ -406,6 +406,10 @@ impl Studio {
         })?;
         dropdown(ui, smoke, "控制", |ui| self.control_menu(ui))?;
         dropdown(ui, smoke, "窗口", |ui| {
+            if action(ui, true, "AI 模型中心…", "") {
+                self.models.open = true;
+            }
+            ui.separator();
             self.window_menu(ui);
             Ok(())
         })?;
