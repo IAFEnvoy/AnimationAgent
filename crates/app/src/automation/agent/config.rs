@@ -28,7 +28,7 @@ impl Default for Config {
     }
 }
 #[cfg(windows)]
-fn protect(bytes: &mut [u8], save: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(bytes: &mut [u8], save: bool) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
     let input = CRYPT_INTEGER_BLOB {
@@ -69,7 +69,7 @@ fn protect(bytes: &mut [u8], save: bool) -> Result<Vec<u8>> {
     }
 }
 #[cfg(not(windows))]
-fn protect(_: &mut [u8], _: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(_: &mut [u8], _: bool) -> Result<Vec<u8>> {
     bail!("本地配置需要 Windows DPAPI")
 }
 impl Config {

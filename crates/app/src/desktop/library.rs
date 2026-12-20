@@ -258,12 +258,14 @@ pub fn remove(p: &mut V, field: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn voice(ui: &mut Ui, v: &mut V) {
-    text(ui, v, "voiceId", "音色 ID", false);
+fn voice(ui: &mut Ui, v: &mut V, center: &mut super::models::Center) {
+    if center.voice_binding(ui, v) {
+        text(ui, v, "voiceId", "音色 ID", false);
+    }
     num(ui, v, "speed", "默认语速", 1., 0.5, 2., 0.05);
     num(ui, v, "volume", "音量", 0., -10., 10., 1.);
 }
-pub fn actors(ui: &mut Ui, d: &mut Document) -> Result<bool> {
+pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center) -> Result<bool> {
     use crate::project::cast::{models, on_stage, speaker_actor};
 
     if ui.button("＋ 新建人物").clicked() {
@@ -361,13 +363,13 @@ pub fn actors(ui: &mut Ui, d: &mut Document) -> Result<bool> {
                 }
                 ui.collapsing("人物配音", |ui| {
                     text(ui, actor, "alias", "别名", false);
-                    voice(ui, &mut actor["voice"]);
+                    voice(ui, &mut actor["voice"], center);
                 });
             });
     }
     ui.separator();
     ui.collapsing("旁白配音", |ui| {
-        voice(ui, &mut d.p["narrator"]["voice"])
+        voice(ui, &mut d.p["narrator"]["voice"], center)
     });
     if let Some(id) = visibility
         && let Some(layer) = d.scene_mut()["setup"]["objects"]

@@ -15,7 +15,7 @@ pub struct Job {
     pub scene: String,
     pub task: String,
 }
-mod config;
+pub(crate) mod config;
 mod session;
 mod stream;
 pub use config::Config;

@@ -1,0 +1,208 @@
+[
+  {
+    "name": "阿里云百炼 · 配音",
+    "base": "https://dashscope.aliyuncs.com",
+    "models": [
+      "qwen3-tts-flash"
+    ],
+    "voices": [
+      "Cherry",
+      "Serena",
+      "Ethan",
+      "Chelsie",
+      "Dylan",
+      "Jada"
+    ],
+    "workflow": {
+      "steps": [
+        {
+          "id": "call",
+          "method": "POST",
+          "url": "${input.base}/api/v1/services/aigc/multimodal-generation/generation",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "response": "dashscope_wav",
+          "body": {
+            "model": "${input.model}",
+            "input": {
+              "text": "${input.text}",
+              "voice": "${input.voice}",
+              "language_type": "Auto"
+            }
+          }
+        }
+      ],
+      "output": {
+        "audio": "${steps.call.body}"
+      }
+    }
+  },
+  {
+    "name": "阿里云百炼 · 转写",
+    "base": "https://dashscope.aliyuncs.com",
+    "models": [
+      "qwen3-asr-flash"
+    ],
+    "voices": [],
+    "workflow": {
+      "steps": [
+        {
+          "id": "call",
+          "method": "POST",
+          "url": "${input.base}/compatible-mode/v1/chat/completions",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "allow_data_url": true,
+          "body": {
+            "model": "${input.model}",
+            "messages": [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "input_audio",
+                    "input_audio": {
+                      "data": "${input.audio_url}"
+                    }
+                  }
+                ]
+              }
+            ],
+            "stream": false
+          }
+        }
+      ],
+      "output": {
+        "text": "${steps.call.body.choices.0.message.content}"
+      }
+    }
+  },
+  {
+    "name": "DeepSeek · 配音",
+    "base": "https://api.deepseek.com/v1",
+    "models": [],
+    "voices": [
+      "stella",
+      "tide"
+    ],
+    "workflow": {
+      "steps": [
+        {
+          "id": "call",
+          "method": "POST",
+          "url": "${input.base}/tools/tts",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "response": "audio",
+          "body": {
+            "text": "${input.text}",
+            "voice_id": "${input.voice}",
+            "format": "wav",
+            "filter_markdown": false
+          }
+        }
+      ],
+      "output": {
+        "audio": "${steps.call.body}"
+      }
+    }
+  },
+  {
+    "name": "DeepSeek · 转写",
+    "base": "https://api.deepseek.com/v1",
+    "models": [],
+    "voices": [],
+    "workflow": {
+      "steps": [
+        {
+          "id": "call",
+          "method": "POST",
+          "url": "${input.base}/tools/asr",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "multipart_wav": true
+        }
+      ],
+      "output": {
+        "text": "${steps.call.body.text}"
+      }
+    }
+  },
+  {
+    "name": "自定义 · 配音",
+    "base": "",
+    "models": [],
+    "voices": [],
+    "workflow": {
+      "id": "speech",
+      "steps": [
+        {
+          "id": "generate",
+          "method": "POST",
+          "url": "${input.base}/audio/speech",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "body": {
+            "model": "${input.model}",
+            "voice": "${input.voice}",
+            "input": "${input.text}",
+            "speed": "${input.speed}",
+            "response_format": "wav"
+          },
+          "response": "audio"
+        }
+      ],
+      "output": {
+        "audio": "${steps.generate.body}"
+      }
+    }
+  },
+  {
+    "name": "自定义 · 轮询转写",
+    "base": "",
+    "models": [],
+    "voices": [],
+    "workflow": {
+      "id": "transcribe-url",
+      "steps": [
+        {
+          "id": "create",
+          "method": "POST",
+          "url": "${input.base}/transcriptions",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "body": {
+            "audio_url": "${input.audio_url}",
+            "language": "zh",
+            "model": "${input.model}"
+          }
+        },
+        {
+          "id": "poll",
+          "needs": [
+            "create"
+          ],
+          "method": "GET",
+          "url": "${input.base}/transcriptions/${steps.create.body.task_id}",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "repeat_until": {
+            "expression": "${steps.poll.body.status} == 'completed'",
+            "max_attempts": 60,
+            "interval_seconds": 2
+          }
+        }
+      ],
+      "output": {
+        "text": "${steps.poll.body.text}"
+      }
+    }
+  }
+]

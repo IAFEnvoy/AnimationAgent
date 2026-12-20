@@ -739,7 +739,7 @@ impl Studio {
                             Project => self.project(ui)?,
                             Assets => self.assets(ui)?,
                             Actors => {
-                                if crate::library::actors(ui, &mut self.doc)? {
+                                if crate::library::actors(ui, &mut self.doc, &mut self.models)? {
                                     self.setup = true;
                                     self.workspace.request(Properties);
                                 }

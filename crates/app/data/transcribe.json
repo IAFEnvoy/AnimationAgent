@@ -1,0 +1,8 @@
+{
+  "id":"transcribe-url",
+  "steps":[
+    {"id":"create","method":"POST","url":"${input.base}/transcriptions","headers":{"Authorization":"Bearer ${env.API_KEY}"},"body":{"audio_url":"${input.audio_url}","language":"zh","model":"${input.model}"}},
+    {"id":"poll","needs":["create"],"method":"GET","url":"${input.base}/transcriptions/${steps.create.body.task_id}","headers":{"Authorization":"Bearer ${env.API_KEY}"},"repeat_until":{"expression":"${steps.poll.body.status} == 'completed'","max_attempts":60,"interval_seconds":2}}
+  ],
+  "output":{"text":"${steps.poll.body.text}"}
+}

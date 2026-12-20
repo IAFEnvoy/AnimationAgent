@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -165,12 +165,13 @@ impl Asset {
         Ok(())
     }
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, serde::Serialize, Deserialize)]
 pub enum Provider {
     #[default]
     Http,
     LocalCpu(String),
-    #[allow(dead_code)]
+    #[serde(skip)]
+    Approved(Box<crate::api::Profile>),
     ThirdPartyApi {
         service: String,
     },
@@ -183,7 +184,8 @@ pub fn synth(
 ) -> Result<()> {
     match provider {
         Provider::Http => crate::bridge::invoke("agent", 1, &(endpoint, lines), sink),
-        Provider::ThirdPartyApi { service } => bail!("第三方服务 {service} 尚未接入，未发送数据"),
+        Provider::ThirdPartyApi { .. } => anyhow::bail!("请先确认云端配音"),
+        Provider::Approved(profile) => crate::api::speech(&profile, lines, sink),
         Provider::LocalCpu(repo) => {
             let m = catalog()?
                 .into_iter()

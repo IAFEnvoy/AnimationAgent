@@ -1,4 +1,5 @@
 mod ai;
+mod api;
 mod automation;
 mod desktop;
 mod effects;

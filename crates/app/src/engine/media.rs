@@ -565,19 +565,21 @@ pub fn export(
     })?;
     Ok(codec)
 }
-pub fn synthesize(
-    paths: (&Path, &Path),
-    before: V,
+use crate::ai::Provider;
+pub(crate) struct SpeechGroup {
+    pub provider: Provider,
+    pub lines: Vec<(usize, u32, V)>,
+}
+pub(crate) fn plan_speech(
+    before: &V,
     index: Option<usize>,
-    (provider, endpoint): (crate::ai::Provider, String),
-    default_voice: u32,
     actors: &V,
     narrator: &V,
-) -> Result<Vec<(V, V)>> {
-    let (path, root) = paths;
-    let mut after = before.clone();
-    let mut lines = Vec::new();
-    let mut requests = Vec::new();
+    http_voice: u32,
+    local_voice: u32,
+    mut resolve: impl FnMut(&V) -> Result<Provider>,
+) -> Result<Vec<SpeechGroup>> {
+    let mut groups: Vec<SpeechGroup> = vec![];
     for (i, b) in arr(&before, "script").iter().enumerate() {
         if let Some(idx) = index {
             if idx != i {
@@ -601,52 +603,92 @@ pub fn synthesize(
                 .map(|a| &a["voice"])
                 .unwrap_or(&V::Null)
         };
-        let voice = if matches!(provider, crate::ai::Provider::LocalCpu(_)) {
-            default_voice
-        } else {
-            st(config, "voiceId")
-                .parse::<u32>()
-                .unwrap_or(default_voice)
+        let provider = resolve(config).with_context(|| format!("第 {} 段配音设置错误", i + 1))?;
+        let voice = match &provider {
+            Provider::LocalCpu(_) => config["aaSpeaker"]
+                .as_u64()
+                .filter(|n| *n <= 173)
+                .map_or(local_voice, |v| v as u32),
+            Provider::Http => st(config, "voiceId").parse().unwrap_or(http_voice),
+            _ => 0,
         };
         let body = json!({"text":text,"voiceType":voice,"speed":n(b,"speed",n(config,"speed",1.)),"volume":n(config,"volume",0.),"codec":"mp3"});
-        lines.push((i, voice));
-        requests.push(body);
+        let line = (i, voice, body);
+        if let Some(group) = groups.iter_mut().find(|g| g.provider == provider) {
+            group.lines.push(line);
+        } else {
+            groups.push(SpeechGroup {
+                provider,
+                lines: vec![line],
+            });
+        }
     }
-    ensure!(!lines.is_empty(), "没有需要合成的台词");
-    let mut lines = lines.into_iter();
-    let local = if let crate::ai::Provider::LocalCpu(repo) = &provider {
-        Some(repo.clone())
-    } else {
-        None
-    };
-    crate::ai::synth(provider, endpoint, requests, |tag, bytes| {
-        ensure!(tag == 1, "语音响应类型异常");
-        let (i, voice) = lines.next().context("语音响应过多")?;
-        let ext = if bytes.starts_with(b"RIFF") {
-            "wav"
+    ensure!(!groups.is_empty(), "没有需要合成的台词");
+    Ok(groups)
+}
+pub(crate) fn synthesize(
+    paths: (&Path, &Path),
+    before: V,
+    mut groups: Vec<SpeechGroup>,
+    endpoint: String,
+) -> Result<Vec<(V, V)>> {
+    let (path, root) = paths;
+    let mut after = before.clone();
+    // Validate and finish local inference before any potentially billable requests.
+    groups.sort_by_key(|g| !matches!(g.provider, Provider::LocalCpu(_)));
+    for SpeechGroup {
+        provider,
+        lines: jobs,
+    } in groups
+    {
+        let (lines, requests): (Vec<_>, Vec<_>) =
+            jobs.into_iter().map(|(i, v, b)| ((i, v), b)).unzip();
+        let mut lines = lines.into_iter();
+        let api = if let Provider::Approved(p) = &provider {
+            Some((p.voice.clone(), p.model.clone()))
         } else {
-            "mp3"
+            None
         };
-        let url = write_asset(&root.join("project.aaproj"), bytes, ext)?;
-        let (ms, keys) = record_timing(root, &url)?;
-        let cfg = &mut after["script"][i]["ttsConfig"];
-        if !cfg.is_object() {
-            *cfg = json!({});
-        }
-        cfg["aaLipKeys"] = keys;
-        cfg["aaLipThreshold"] = json!(0.08);
-        cfg["aaLipHold"] = json!(2);
-        cfg["audioPath"] = json!(url);
-        cfg["duration"] = json!(ms);
-        cfg["voiceId"] = json!(voice.to_string());
-        if let Some(repo) = &local {
-            cfg["aaLocalModel"] = json!(repo);
+        let local = if let crate::ai::Provider::LocalCpu(repo) = &provider {
+            Some(repo.clone())
         } else {
-            cfg.as_object_mut().unwrap().remove("aaLocalModel");
-        }
-        Ok(())
-    })?;
-    ensure!(lines.next().is_none(), "语音响应不完整");
+            None
+        };
+        crate::ai::synth(provider, endpoint.clone(), requests, |tag, bytes| {
+            ensure!(tag == 1, "语音响应类型异常");
+            let (i, voice) = lines.next().context("语音响应过多")?;
+            let ext = if bytes.starts_with(b"RIFF") {
+                "wav"
+            } else {
+                "mp3"
+            };
+            let url = write_asset(&root.join("project.aaproj"), bytes, ext)?;
+            let (ms, keys) = record_timing(root, &url)?;
+            let cfg = &mut after["script"][i]["ttsConfig"];
+            if !cfg.is_object() {
+                *cfg = json!({});
+            }
+            cfg["aaLipKeys"] = keys;
+            cfg["aaLipThreshold"] = json!(0.08);
+            cfg["aaLipHold"] = json!(2);
+            cfg["audioPath"] = json!(url);
+            cfg["duration"] = json!(ms);
+            if let Some((id, model)) = &api {
+                cfg["voiceId"] = json!(id);
+                cfg["aaApiModel"] = json!(model);
+            } else {
+                cfg["voiceId"] = json!(voice.to_string());
+                cfg.as_object_mut().unwrap().remove("aaApiModel");
+            }
+            if let Some(repo) = &local {
+                cfg["aaLocalModel"] = json!(repo);
+            } else {
+                cfg.as_object_mut().unwrap().remove("aaLocalModel");
+            }
+            Ok(())
+        })?;
+        ensure!(lines.next().is_none(), "语音响应不完整");
+    }
     ensure!(before != after, "没有需要合成的台词");
     let change = vec![(before, after)];
     commit_media(path, &change, Some(root))?;

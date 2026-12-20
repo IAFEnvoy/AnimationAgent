@@ -71,30 +71,30 @@ impl Studio {
     }
 
     pub(super) fn synth(&mut self, batch: bool) -> Result<()> {
+        let groups = media::plan_speech(
+            self.doc.scene(),
+            (!batch).then_some(self.doc.block),
+            &self.doc.p["actors"],
+            &self.doc.p["narrator"],
+            self.voice,
+            self.models.speaker,
+            |cfg| self.models.resolve_voice(cfg),
+        )?;
+        if !self.models.confirm_groups(&groups, &self.endpoint) {
+            return Ok(());
+        }
         self.doc.convert()?;
         self.doc.save()?;
         let path = self.doc.path.clone();
         let root = self.doc.root().to_owned();
         let before = self.doc.scene().clone();
-        let i = (!batch).then_some(self.doc.block);
-        let actors = self.doc.p["actors"].clone();
-        let narrator = self.doc.p["narrator"].clone();
         let endpoint = self.endpoint.clone();
-        let provider = self.models.provider.clone();
-        let voice = if matches!(provider, crate::ai::Provider::LocalCpu(_)) {
-            self.models.speaker
-        } else {
-            self.voice
-        };
         self.job_as(TaskKind::Speech, move || {
             Ok(Finished::Edit(media::synthesize(
                 (&path, &root),
                 before,
-                i,
-                (provider, endpoint),
-                voice,
-                &actors,
-                &narrator,
+                groups,
+                endpoint,
             )?))
         });
         Ok(())

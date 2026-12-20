@@ -1,0 +1,46 @@
+# 声音 API 适配器（JSON v1）
+
+窗口 → AI 模型中心。左侧选择默认配音或转写服务，点「保存默认设置」后下次启动生效。右侧「API 服务」可添加、修改、删除。保存服务时也保存当前默认设置。服务名称唯一。Windows DPAPI 加密配置保存在 `%LOCALAPPDATA%/AnimationAgent/AI/services.dat`，不随工程分享。此说明取代早期设计中「仅预留 API」的描述。
+
+## 平台与服务实例
+
+右侧添加 API 服务，从下拉框选平台，填 Key，选择音色并保存。相同平台可用不同名称保存多个实例。切换模板会重置表单、清空密钥。`crates/app/data/api-platforms.json` 是编译时目录；服务保存独立工作流快照，更新目录不会自动改写旧实例。高级设置可编辑或导入单个 workflow，不是整份目录。
+
+- 阿里云百炼北京：[配音](https://help.aliyun.com/zh/model-studio/qwen-tts-api)使用 qwen3-tts-flash；`response: "dashscope_wav"` 从 output.audio.url 取临时地址，仅通过 HTTPS 下载指定北京 OSS 主机的结果，不携带 API Key。[转写](https://help.aliyun.com/zh/model-studio/qwen-asr-api-reference)使用 qwen3-asr-flash，支持公网链接或 `allow_data_url: true` 将所选 WAV 编为 data URL。
+- DeepSeek：[配音](https://api-docs.deepseek.com/guides/tts)可选 stella / tide；[转写](https://api-docs.deepseek.com/guides/asr)使用 `multipart_wav: true`，以 file 字段提交本地 16 位 PCM WAV，最长 120 秒，双声道只识别左声道。两个接口均不传模型 ID。
+- 本客户端限制本地 WAV 为 7,000,000 字节，只检查大小与 RIFF/WAVE 标识，不自动转码。提交前确认目标服务和文件路径；链接和文件同时存在时优先文件。两家内置配音模板均不传语速。
+
+## 自定义配音
+选「自定义 · 配音」，输入 API 基址（含版本前缀，例如 `https://example.org/v1`）、密钥、模型 ID、音色。模板向 `/audio/speech` 提交 JSON 并要求直接返回 WAV。按服务商文档改字段。设为默认后，剧本单条及批量合成均使用此服务，批量一次确认，逐条调用。服务已处理的请求即使后续失败也可能计费。默认模板使用 API 配置中的音色，而不是人物的数字音色 ID。
+
+## 转写
+「自定义 · 轮询转写」示范先提交、再查询。将路径、字段与成功状态改为服务实际约定。设为默认转写后，左侧输入服务可访问的音频 URL，确认后提交，结果可编辑、复制。不会自动上传本地音频，不写回剧本。
+
+## 适配器语法
+支持导入 JSON。以下是返回嵌套 JSON 的单步示例：
+
+```json
+{
+  "id": "transcribe-once",
+  "steps": [{
+    "id": "run", "method": "POST",
+    "url": "${input.base}/transcribe",
+    "headers": {"X-API-Key": "${env.API_KEY}"},
+    "query": {"lang":"${input.language}"},
+    "body": {"file_url":"${input.audio_url}"}
+  }],
+  "output": {"text":"${steps.run.body.result.transcript}"}
+}
+```
+
+- `steps` 1–12 步，id 由字母数字和下划线组成。`needs` 为依赖 ID 数组。必须显式声明依赖；同层并行，整层结束再继续。无条件分支、任意脚本或动态插件。
+- 支持 GET/POST/PUT/PATCH。仅 HTTPS 或本机 HTTP，所有请求必须与服务基址同源，不跟随重定向。`query` / `headers` 为字符串字典，`body` 为 JSON；单独占位符保留原 JSON 类型。URL 内插不做路径编码，建议用 query 传参数。密钥只能通过请求头 `${env.API_KEY}` 引用，它指向此服务的配置，不读取系统变量。无认证时移除该请求头。
+- 公共输入 `input.base/model/voice`；配音另有 `text/speed/voiceType/volume/codec`，转写另有 `audio_url/language`。响应路径可使用数组下标，如 `${steps.run.body.items.0.text}`。
+- `response` 默认 json；原始音频用 `audio`。最终 `output` 二选一：`text` 为文本；`audio` 为 Base64 字符串或原始音频步骤的 `${steps.run.body}`。音频格式限 WAV/MP3。
+- `repeat_until` 仅用于 GET，格式见内置转写模板。只支持当前步骤的 `${steps.poll.body.status} == 'completed'` 形式；最多 120 次、间隔 1–60 秒。单次超时 90 秒，单响应最多 32 MB。请求失败不自动转其他服务。验证并保存仅检查配置，不代表已连接。
+
+## 人物与旁白配音
+
+在「制作工具 → 设定人物模型」中展开人物配音或旁白配音。默认跟随全局，也可以指定原有 HTTP、本地 CPU 模型、已保存的配音 API。API 模型由服务实例决定；同一服务可在不同人物上覆盖音色。想使用不同模型可分别建立服务。工程只记录服务引用及音色，不保存密钥。换机后需安装同一模型或建立同名服务。
+
+人物的不同阶段共用配音设置。批量合成只处理当前场景未配音的非空对白与旁白，按服务和音色确认云端请求并回填原台词，单条合成可以覆盖已有录音。修改绑定不会自动重做已生成音频。删除绑定的服务后需重新选择，不会自动改用默认服务。

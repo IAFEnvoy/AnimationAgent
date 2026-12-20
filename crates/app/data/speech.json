@@ -1,0 +1,12 @@
+{
+  "id": "speech",
+  "steps": [{
+    "id": "generate",
+    "method": "POST",
+    "url": "${input.base}/audio/speech",
+    "headers": {"Authorization": "Bearer ${env.API_KEY}"},
+    "body": {"model":"${input.model}", "voice":"${input.voice}", "input":"${input.text}", "speed":"${input.speed}", "response_format":"wav"},
+    "response": "audio"
+  }],
+  "output": {"audio":"${steps.generate.body}"}
+}
