@@ -384,6 +384,14 @@ impl Command {
             Self::Undo | Self::Redo => {
                 app.stop();
                 app.doc.history(self == Self::Redo)?;
+                if let Some(view) = &mut app.view {
+                    view.stage.clear();
+                }
+                app.status = if self == Self::Redo {
+                    "已重做上一步".into()
+                } else {
+                    "已撤销上一步".into()
+                };
             }
             Self::Import => app.pick_layered_import(),
             Self::Export => {
@@ -467,6 +475,7 @@ impl Studio {
     pub(super) fn can_run_commands(&self) -> bool {
         self.worker.is_none()
             && self.importing.is_none()
+            && self.import_screenplay.is_none()
             && !self.chat.busy()
             && !self.chat.settings_open()
     }

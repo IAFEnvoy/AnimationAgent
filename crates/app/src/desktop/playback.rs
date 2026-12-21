@@ -106,7 +106,7 @@ impl Studio {
         let size = (n(res, "w", 1920.) as u32, n(res, "h", 1080.) as u32);
         self.export_options
             .tools
-            .open(self.view.as_ref().map(|v| &v.gpu), size);
+            .open(self.view.as_ref().map(|v| v.stage.renderer()), size);
         self.detect_encoders();
         Ok(())
     }
@@ -423,9 +423,11 @@ impl Studio {
             let progress = self.progress.clone();
             let (tx, rx) = mpsc::channel();
             opts.tools.events = Some(rx);
+            let index = Arc::new(AtomicU32::new(0));
+            self.batch_progress = Some((index.clone(), jobs.len() as u32));
             self.job_as(TaskKind::Export, move || {
                 Ok(Finished::Batch(tools::run(
-                    jobs, &dir, &root, &p, progress, tx,
+                    jobs, &dir, &root, &p, progress, tx, index,
                 )))
             });
             return Ok(true);
@@ -460,19 +462,31 @@ impl Studio {
             return Ok(());
         }
         self.setup = false;
-        if self.time >= length(self.doc.scene()) - 0.1 {
+        self.sync_range();
+        let region = self.region();
+        if let Some((a, b)) = region {
+            if self.time < a || self.time >= b {
+                self.time = a;
+            }
+        } else if self.time >= length(self.doc.scene()) - 0.1 {
             self.time = 0.;
         }
         let ep = &self.doc.p["episodes"][self.doc.ep];
-        let offset = arr(ep, "scenes")
+        let base = arr(ep, "scenes")
             .iter()
             .take(self.doc.sc)
             .map(length)
-            .sum::<f32>()
-            + self.time;
-        match Mix::episode(self.doc.root(), &self.doc.p, ep)
-            .and_then(|m| m.play(offset, self.player.speed, self.player.audio_gain.clone()))
-        {
+            .sum::<f32>();
+        let offset = base + self.time;
+        let bounds = region.map(|(a, b)| (base + a, base + b));
+        match Mix::episode(self.doc.root(), &self.doc.p, ep).and_then(|m| {
+            m.play(
+                offset,
+                self.player.speed,
+                self.player.audio_gain.clone(),
+                bounds,
+            )
+        }) {
             Ok(stream) => self.audio = stream,
             Err(e) => self.status = format!("静音预览 · {e}"),
         }
@@ -513,6 +527,10 @@ impl Studio {
         if let Some((start, offset)) = self.playing {
             let mut t = start.elapsed().as_secs_f32() * 1000. * self.player.speed + offset;
             let list = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
+            if let Some((a, b)) = self.region() {
+                let base = list.iter().take(self.doc.sc).map(length).sum::<f32>();
+                t = base + a + (t - base - a).max(0.).rem_euclid(b - a);
+            }
             let mut i = 0;
             while i + 1 < list.len() && t >= length(&list[i]) {
                 t -= length(&list[i]);
@@ -547,7 +565,7 @@ impl Studio {
                         Finished::Edit(changes) => {
                             self.doc.accepted(&changes)?;
                             self.status = format!("已更新 {} 个场景，可以撤销", changes.len());
-                            self.render_key.clear();
+                            self.invalidate_stage();
                         }
                         Finished::Shared(p) => self.status = format!("已打包 {}", p.display()),
                         Finished::Preview(plan, delta) => self.confirm_share(plan, delta),

@@ -172,7 +172,7 @@ impl Studio {
                 }
             }
         }
-        self.render_key.clear();
+        self.invalidate_stage();
         Ok(())
     }
 }

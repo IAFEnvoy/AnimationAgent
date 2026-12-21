@@ -1,8 +1,9 @@
 use crate::{editor::*, timeline::*};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -95,6 +96,40 @@ pub fn object(kind: &str, name: &str, x: f32, y: f32) -> V {
         .extend(extra.as_object().unwrap().clone());
     v
 }
+pub(crate) fn project_hash(project: &V) -> String {
+    format!("{:x}", Sha256::digest(serde_json::to_vec(project).unwrap_or_default()))
+}
+
+fn validate_import_candidate(project: &V) -> Result<()> {
+    ensure!(
+        project["meta"]["version"]
+            .as_str()
+            .is_some_and(|version| version.starts_with("2.")),
+        "候选工程版本无效"
+    );
+    let episodes = project["episodes"].as_array().context("候选工程缺少 episodes")?;
+    let mut episode_ids = HashSet::new();
+    let mut scene_ids = HashSet::new();
+    for episode in episodes {
+        ensure!(
+            episode_ids.insert(id(episode)?.to_owned()),
+            "候选工程分集 ID 重复"
+        );
+        for scene in episode["scenes"]
+            .as_array()
+            .context("候选工程缺少 scenes")?
+        {
+            ensure!(
+                scene_ids.insert(id(scene)?.to_owned()),
+                "候选工程场景 ID 重复"
+            );
+            super::editor::validate(scene)?;
+        }
+    }
+    super::screenplay::mapping_of(project)?;
+    Ok(())
+}
+
 impl Document {
     pub fn open(path: &Path) -> Result<Self> {
         let path = path.canonicalize()?;
@@ -177,6 +212,69 @@ impl Document {
         }
         Ok(doc)
     }
+    pub fn screenplay_snapshot(&self) -> super::screenplay::ProjectSnapshot {
+        super::screenplay::ProjectSnapshot {
+            path: self.path.clone(),
+            name: self.p["meta"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            project: self.p.clone(),
+            current_hash: project_hash(&self.p),
+            base_hash: project_hash(&self.base),
+        }
+    }
+
+    /// Apply a previewed screenplay import as one history step. The caller must
+    /// have built `candidate` from the same current in-memory project hash. The
+    /// disk is rechecked under the project lock immediately before the atomic
+    /// replacement, and any mismatch leaves the in-memory document untouched.
+    pub(crate) fn commit_screenplay_import(
+        &mut self,
+        expected_path: &Path,
+        expected_current_hash: &str,
+        expected_base_hash: &str,
+        candidate: V,
+    ) -> Result<()> {
+        ensure!(!self.import_only, "请先将FAA工程文件另存为 .aaproj 后再导入剧本设计");
+        ensure!(self.path.as_os_str().len() > 0, "当前没有工程文件");
+        ensure!(
+            self.path.canonicalize()? == expected_path.canonicalize()?,
+            "当前工程已切换，请重新打开导入预览"
+        );
+        ensure!(
+            project_hash(&self.p) == expected_current_hash,
+            "工程在预览后发生了变化，请刷新预览"
+        );
+        ensure!(candidate != self.p, "没有需要导入的变化");
+        validate_import_candidate(&candidate)?;
+        let root = self.root().to_owned();
+        let prior = self.p.clone();
+        let mut written = false;
+        transact(&self.path, Some(&root), |disk| {
+            let disk_hash = project_hash(disk);
+            ensure!(
+                disk_hash == expected_base_hash || disk_hash == expected_current_hash,
+                "工程在预览后发生了外部修改，请刷新预览"
+            );
+            *disk = candidate.clone();
+            written = true;
+            Ok(())
+        })?;
+        if !written {
+            bail!("工程未被写入");
+        }
+        if self.undo.len() >= 40 {
+            self.undo.remove(0);
+        }
+        self.undo.push(prior);
+        self.redo.clear();
+        self.p = load(&self.path)?;
+        self.base = self.p.clone();
+        self.normalize();
+        Ok(())
+    }
+
     pub fn convert(&mut self) -> Result<()> {
         if !self.import_only {
             return Ok(());
@@ -191,7 +289,7 @@ impl Document {
         }
         ensure!(
             load(&self.path)? == self.base,
-            "旧工程已在外部修改，请另存新工程"
+            "FAA工程文件已在外部修改，请另存新工程"
         );
         let mut copy = self.p.clone();
         sync_legacy(&mut copy)?;

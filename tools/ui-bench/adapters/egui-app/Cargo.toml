@@ -1,0 +1,24 @@
+[package]
+name = "aa-bench-egui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "aa_bench_egui"
+path = "src/lib.rs"
+
+[workspace]
+
+[features]
+default = []
+wgpu = ["eframe/wgpu", "dep:egui-wgpu", "dep:wgpu"]
+glow = ["eframe/glow"]
+
+[dependencies]
+aa-ui-bench = { path = "../.." }
+aa-bench-common = { path = "../common" }
+egui = "=0.38.1"
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts"] }
+egui-wgpu = { version = "=0.38.1", default-features = false, optional = true }
+wgpu = { version = "=30.0.2", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"], optional = true }

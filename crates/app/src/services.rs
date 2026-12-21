@@ -7,10 +7,6 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value as V, from_slice};
 use std::path::PathBuf;
-pub fn editor(op: u32, input: &[u8], _: &mut Sink<'_>) -> Result<()> {
-    ensure!(op == 0, "未知编辑器请求");
-    crate::run(from_slice(input)?)
-}
 pub fn project(op: u32, input: &[u8], sink: &mut Sink<'_>) -> Result<()> {
     match op {
         0 => reply(sink, &editing::load_local(&from_slice::<PathBuf>(input)?)?),
@@ -78,6 +74,10 @@ pub fn agent(op: u32, input: &[u8], sink: &mut Sink<'_>) -> Result<()> {
             .build()?
             .block_on(agent::chat(inputs, cfg, sink))?;
         return reply(sink, &results);
+    }
+    if op == 3 {
+        let request = from_slice(input)?;
+        return agent::single::dispatch(request, sink);
     }
     ensure!(op == 0, "未知 Agent 请求");
     let (path, jobs): (PathBuf, Vec<agent::Job>) = from_slice(input)?;

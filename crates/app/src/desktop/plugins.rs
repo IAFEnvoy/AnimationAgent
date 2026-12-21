@@ -159,10 +159,9 @@ impl Studio {
     pub(super) fn refresh_effects(&mut self) {
         effects::reload();
         if let Some(view) = &mut self.view {
-            view.gpu.reload_plugins();
-            view.preview = None;
+            view.stage.reload_plugins();
         }
-        self.render_key.clear();
+        self.invalidate_stage();
         let catalog = effects::snapshot();
         self.status = format!(
             "已加载 {} 个特效插件，{} 个错误",
@@ -179,10 +178,10 @@ impl Studio {
             catalog.plugins.len()
         ));
         if let Some(view) = &mut self.view {
-            let stats = view.preview.as_ref().map(|w| w.status());
+            let stats = view.stage.worker_status();
             let (frames, count, bytes) = stats
                 .as_ref()
-                .map_or_else(|| view.gpu.feedback_stats(), |s| s.stats);
+                .map_or_else(|| view.stage.renderer().feedback_stats(), |s| s.stats);
             if let Some(info) = &stats {
                 if let Some(next) = info.restored {
                     ui.weak(format!("上次磁盘恢复 · 从第 {} 帧继续", next + 1));
@@ -192,14 +191,13 @@ impl Studio {
                 }
                 if ui
                     .add_enabled(
-                        view.preview.as_ref().is_some_and(|w| !w.pending),
+                        !view.stage.pending(),
                         e::Button::new("清空所有工程的反馈缓存"),
                     )
                     .on_hover_text("仅删除本机 AnimationAgent 反馈缓存，覆盖所有项目")
                     .clicked()
-                    && let Some(w) = &mut view.preview
                 {
-                    w.clear(true);
+                    view.stage.clear_feedback(true);
                 }
             }
             if count > 0 || frames > 0 {
@@ -214,17 +212,13 @@ impl Studio {
                 ui.label(format!("上次反馈定位渲染 {frames} 帧"));
                 if ui
                     .add_enabled(
-                        count > 0 && view.preview.as_ref().is_none_or(|w| !w.pending),
+                        count > 0 && !view.stage.pending(),
                         e::Button::new("清空内存检查点"),
                     )
                     .on_hover_text("保留磁盘缓存和当前播放画面")
                     .clicked()
                 {
-                    if let Some(w) = &mut view.preview {
-                        w.clear(false);
-                    } else {
-                        view.gpu.drop_checkpoints();
-                    }
+                    view.stage.clear_feedback(false);
                 }
                 ui.separator();
             }

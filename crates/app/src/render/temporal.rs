@@ -30,7 +30,8 @@ impl Renderer {
         // change timing for old scenes. Reuse this evaluation on the common path.
         let frame = evaluate_with(root, p, s, time, setup, self.registry());
         if let Some(text) = &mut self.deferred_subtitle {
-            text.clone_from(&frame.subtitle);
+            text.0.clone_from(&frame.subtitle);
+            text.1.clone_from(&frame.subtitle_style);
         }
         let temporal = !setup && self.has_feedback(&frame);
         if !temporal {

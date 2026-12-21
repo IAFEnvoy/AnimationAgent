@@ -1,21 +1,21 @@
 # Windows x64 模块部署
 
-在仓库根目录执行 `cargo build --workspace --release --locked`。从 target/release 整套复制 animation-agent.exe 与下表文件。只构建 bin 或单独 cargo run 可能缺少 DLL 或使用旧版。更新前退出应用。安装包另带示例、许可和文档，完整版带 FFmpeg。
+在仓库根目录执行 `cargo build --workspace --release --locked`。从 target/release 整套复制下表文件。只构建 bin 或单独 cargo run 可能缺少 DLL 或使用旧版。更新前退出应用。安装包另带示例、许可和文档，完整版带 FFmpeg。
 
 | 文件 | 职责 |
 | --- | --- |
-| aa_editor.dll | 所有命令的入口、桌面 UI、编辑命令、MCP 服务、wgpu 渲染、预览、导出及混音 |
+| animation-agent.exe | 所有命令的入口、桌面 UI、编辑命令、MCP 服务、wgpu 渲染、预览、导出及混音 |
 | aa_project.dll | 工程读写、旧格式转换、素材索引、分享包生成与解包 |
 | aa_import.dll | FLA/XFL、SWF、动态图、序列和 PSD 导入 |
 | aa_typography.dll | 字体排版、文字栅格化 |
 | aa_audio.dll | [音频解码及 PCM 回调](audio-abi.md) |
 | aa_agent.dll | 内置 Agent 批处理、模型调用和语音合成 HTTP 请求 |
 
-启动器加载编辑器，其余按功能加载。按 EXE 目录定位，成功加载后保留到进程退出。缺少导入器时仍可估算工程大小。DLL 均为受信任的进程内原生代码，无沙箱或崩溃隔离。第三方特效仍走 WGSL 插件接口。
+主 EXE 直接调用 `aa_core::run`，不再加载或分发 `aa_editor.dll`。编辑器 UI 仅供主程序使用；后续仅在出现明确的独立消费者或实测隔离需求时再评估拆分，不预设共享 UI ABI。其余五个模块按功能加载。按 EXE 目录定位，成功加载后保留到进程退出。缺少导入器时仍可估算工程大小。DLL 均为受信任的进程内原生代码，无沙箱或崩溃隔离。第三方特效仍走 WGSL 插件接口。
 
 ## 接口
 
-crates/modules 下的六个包均使用 cdylib。各模块可静态链接共享的 aa_core 源码，不使用 Rust dylib。除音频外的入口为 aa_模块名_v1，签名见 [bridge.rs](../crates/app/src/bridge.rs)，操作定义见 [services.rs](../crates/app/src/services.rs)。
+crates/modules 下的五个包均使用 cdylib。各模块可静态链接共享的 aa_core 源码，不使用 Rust dylib。除音频外的入口为 aa_模块名_v1，签名见 [bridge.rs](../crates/app/src/bridge.rs)，操作定义见 [services.rs](../crates/app/src/services.rs)。
 
 ```c
 #include <stdint.h>
@@ -30,7 +30,7 @@ typedef int32_t (*Entry)(uint32_t op, const uint8_t *input, size_t len, Emit emi
 
 普通画布使用 egui 的 wgpu 设备和队列，直接注册渲染目标纹理。播放、编辑和路径预览无需序列化场景、回读画面和重新上传。后台反馈和节点草稿仍用独立设备，避免窗口重配与后台队列提交并发，完成的预览帧仍经 CPU 中转。视频、PNG 导出及磁盘检查点仍需读取像素。
 
-Windows x64 Release 实测（启动器与运行时 DLL，不含 FFmpeg、示例和符号）。
+历史 Windows x64 Release 实测（合并编辑器前的启动器与运行时 DLL，不含 FFmpeg、示例和符号）。
 
 | 构建 | 总计 |
 | --- | ---: |

@@ -1,9 +1,11 @@
 mod appearance;
 mod assets;
+mod assist;
 mod canvas;
 mod chat;
 mod commands;
 mod import;
+mod import_screenplay;
 pub(crate) mod inspector;
 pub(crate) mod library;
 mod mcp_status;
@@ -12,6 +14,7 @@ mod menu_edit;
 mod models;
 pub(crate) mod motion;
 mod nodes;
+mod notices;
 mod panels;
 mod playback;
 mod plugins;
@@ -19,6 +22,7 @@ mod sharing;
 mod source_editor;
 mod startup;
 mod startup_view;
+mod taskbar;
 mod timeline_panel;
 mod tool_column;
 mod tool_icons;
@@ -34,7 +38,7 @@ use crate::{
     media::{self, Mix},
     render::{
         Renderer,
-        preview::{Scene, Worker},
+        stage::{Layout, Request as StageRequest, Stage},
     },
     timeline::*,
 };
@@ -139,7 +143,9 @@ fn save_dialog() -> rfd::FileDialog {
     rfd::FileDialog::new().add_filter("AnimationAgent", &["aaproj"])
 }
 fn anime_dialog() -> rfd::FileDialog {
-    rfd::FileDialog::new().add_filter("AnimationAgent", &["aaproj", "aapack", "anime"])
+    rfd::FileDialog::new()
+        .add_filter("AnimationAgent", &["aaproj", "aapack", "anime"])
+        .add_filter("FAA工程文件", &["anime"])
 }
 enum Finished {
     Import(crate::project::imports::Batch),
@@ -150,15 +156,22 @@ enum Finished {
     Shared(PathBuf),
 }
 struct View {
-    gpu: Renderer,
-    preview: Option<Worker>,
+    stage: Stage,
     node_image: Option<e::TextureHandle>,
-    revision: String,
-    feedback: bool,
     id: e::TextureId,
+    owner: egui_wgpu::RenderState,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        self.owner.renderer.write().free_texture(&self.id);
+    }
 }
 #[derive(Default)]
 struct Studio {
+    tools: assist::Tools,
+    notices: notices::Notices,
+    taskbar: taskbar::Taskbar,
+    batch_progress: Option<(Arc<AtomicU32>, u32)>,
     pending_http: Option<(PathBuf, u16)>,
     mcp_status: mcp_status::Status,
     startup: Option<startup::Startup>,
@@ -167,6 +180,8 @@ struct Studio {
     timings: startup::Timings,
     doc: Document,
     importing: Option<import::Dialog>,
+    import_screenplay: Option<import_screenplay::State>,
+    pending_screenplay_import: Option<PathBuf>,
     view: Option<View>,
     workspace: workspace::Workspace,
     filter: String,
@@ -206,7 +221,13 @@ struct Studio {
     source: usize,
     confirm: bool,
     path_editor: Option<crate::workbench::PathEditor>,
-    render_key: String,
+    presence: Option<(PathBuf, std::fs::File)>,
+    #[cfg(feature = "smoke-sp04")]
+    sp04_capture_ready: bool,
+    #[cfg(feature = "smoke-sp04")]
+    sp04_applied: bool,
+    #[cfg(feature = "smoke-sp04")]
+    sp04_undo_done: bool,
 }
 impl Studio {
     fn open(&mut self, path: &Path, new: bool) -> Result<()> {
@@ -246,6 +267,8 @@ impl Studio {
             self.recent.truncate(8);
         }
         self.clipboard = None;
+        self.chat.attach(&doc.path);
+        self.import_screenplay = None;
         self.doc = doc;
         self.script_search.clear();
         self.layer_filter.clear();
@@ -253,7 +276,7 @@ impl Studio {
         self.reset();
         self.targets.clear();
         self.status = if self.doc.import_only {
-            "已打开旧工程，首次保存将创建同目录 .aaproj 副本"
+            "已打开FAA工程文件，首次保存将创建同目录 .aaproj 副本"
         } else {
             "已打开"
         }
@@ -262,11 +285,29 @@ impl Studio {
         self.drag = None;
         self.path_editor = None;
         if let Some(v) = &mut self.view {
-            v.preview = None;
-            v.gpu.clear();
+            v.stage.clear();
+        }
+        self.sync_presence();
+    }
+    fn sync_presence(&mut self) {
+        let target = (!self.doc.path.as_os_str().is_empty()).then(|| self.doc.path.clone());
+        if self.presence.as_ref().map(|(path, _)| path) == target.as_ref() {
+            return;
+        }
+        self.presence = None;
+        if let Some(path) = target {
+            self.presence = screenplay_core::handoff::hold_project_presence(&path)
+                .ok()
+                .map(|file| (path, file));
+        }
+    }
+    fn invalidate_stage(&mut self) {
+        if let Some(v) = &mut self.view {
+            v.stage.invalidate();
         }
     }
     fn reset(&mut self) {
+        self.tools.reset_scene();
         self.time = 0.;
         self.setup = true;
         self.group.clear();
@@ -274,7 +315,7 @@ impl Studio {
         self.zoom = 1.;
         self.pan = e::Vec2::ZERO;
         self.drag = None;
-        self.render_key.clear();
+        self.invalidate_stage();
     }
     fn stop(&mut self) {
         self.audio = None;
@@ -304,6 +345,7 @@ impl Studio {
     fn finish_task(&mut self) {
         self.worker = None;
         self.task = None;
+        self.batch_progress = None;
         self.progress.store(0, Ordering::Relaxed);
     }
     fn task_view(&self) -> TaskDisplay {
@@ -575,6 +617,33 @@ impl Studio {
         Ok(())
     }
     fn work(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) -> Result<()> {
+        self.sync_presence();
+        if self.pending_screenplay_import.is_some()
+            && self.startup.is_none()
+            && !self.doc.p.is_null()
+            && let Some(path) = self.pending_screenplay_import.take()
+            && let Err(error) = self.begin_screenplay_import(path)
+        {
+            self.status = format!("{error:#}");
+        }
+        if let Some(state) = &mut self.import_screenplay {
+            state.poll();
+            if state.loading() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(80));
+            } else if matches!(
+                self.status.as_str(),
+                "正在读取剧本设计…" | "正在刷新剧本设计预览…"
+            ) {
+                self.status = if state.has_plan() {
+                    "导入预览已生成".into()
+                } else {
+                    "导入预览生成失败".into()
+                };
+            }
+        }
+        #[cfg(feature = "smoke-sp04")]
+        self.sp04_smoke();
         self.poll_http(ui);
         let title = if self.doc.p.is_null() {
             "AnimationAgent".to_owned()
@@ -597,6 +666,7 @@ impl Studio {
                 if self.chat.busy()
                     || self.worker.is_some()
                     || self.importing.is_some()
+                    || self.import_screenplay.is_some()
                     || self.source_editor.active()
                 {
                     ui.disable()
@@ -607,6 +677,7 @@ impl Studio {
         if self.source_tabs(ui)? {
             return Ok(());
         }
+        self.sync_range();
         self.tick(ui)?;
         self.chat_tick(ui);
         if !self.doc.warnings.is_empty() {
@@ -626,7 +697,9 @@ impl Studio {
         if self.importing.is_some() {
             self.import_dialog(ui)?;
         }
-        let busy = self.worker.is_some() || self.importing.is_some();
+        self.screenplay_import_dialog(ui)?;
+        let busy =
+            self.worker.is_some() || self.importing.is_some() || self.import_screenplay.is_some();
         if busy {
             ui.disable();
         }
@@ -660,7 +733,8 @@ impl Studio {
                 self.begin_import(imports, false);
             }
         }
-        let overlay_active = self.models.show(ui)
+        let overlay_active = self.import_screenplay.is_some()
+            || self.models.show(ui, &mut self.doc)
             || self.export_dialog(ui)?
             || self.about_dialog(ui)
             || self.palette_ui(ui)?;
@@ -668,7 +742,12 @@ impl Studio {
             .exact_size(workspace_layout::STATUS_BAR_HEIGHT)
             .frame(appearance::frame(appearance::CHROME, 12, 2))
             .show(ui, |ui| self.status_bar(ui));
-        if !overlay_active && self.can_run_commands() && !ui.ctx().egui_wants_keyboard_input() {
+        if !overlay_active
+            && !self.tools.jump_open
+            && self.can_run_commands()
+            && !ui.ctx().egui_wants_keyboard_input()
+        {
+            self.range_keys(ui);
             self.command_shortcuts(ui)?;
         }
         if self.doc.p.is_null() {
@@ -756,6 +835,31 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.timings.first_ui();
+        self.notices.init(ui.ctx());
+        if self.tools.diagnostics.is_empty() {
+            let gpu = frame
+                .wgpu_render_state()
+                .map(|state| {
+                    let info = state.adapter.get_info();
+                    format!(
+                        "{} · {:?} · {} {}",
+                        info.name, info.backend, info.driver, info.driver_info
+                    )
+                })
+                .unwrap_or_else(|| "不可用".into());
+            self.tools.diagnostics = format!(
+                "AnimationAgent {} ({})\n平台：{} / {}\nCPU 逻辑线程：{}\n图形后端：egui / WGPU\n显卡：{gpu}",
+                env!("CARGO_PKG_VERSION"),
+                if cfg!(debug_assertions) {
+                    "Debug"
+                } else {
+                    "Release"
+                },
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                std::thread::available_parallelism().map_or(0, usize::from)
+            );
+        }
         let loading = self.poll_startup(ui);
         if loading && !(self.smoke && self.startup.as_ref().is_some_and(|s| s.failed())) {
             return;
@@ -765,10 +869,23 @@ impl eframe::App for Studio {
         } else if let Err(e) = self.work(ui, frame) {
             assert!(!self.smoke, "桌面验证失败 {e:#}");
             self.status = format!("{e:#}");
-            ui.colored_label(C::LIGHT_RED, &self.status);
+            self.notices.error(&self.status);
         } else {
             self.timings.interactive();
         }
+        self.tools.windows(ui.ctx(), &self.doc.path);
+        self.notices.show(ui.ctx(), &self.status);
+        let progress = self
+            .task
+            .filter(|task| task.kind == TaskKind::Export)
+            .map(|_| self.progress.load(Ordering::Relaxed));
+        let progress = progress.map(|p| match &self.batch_progress {
+            Some((index, total)) if *total > 0 => {
+                ((index.load(Ordering::Acquire) as u64 * 100 + p as u64) / *total as u64) as u32
+            }
+            _ => p,
+        });
+        self.taskbar.update(frame, progress);
         if self.smoke && !self.source_editor.busy() {
             static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             let is_menu =
@@ -786,7 +903,9 @@ impl eframe::App for Studio {
             if capture_export && frame_nr == 1 {
                 self.export().expect("open export options");
             }
-            let capture_now = if capture_export {
+            let capture_now = if self.sp04_capture_now() {
+                true
+            } else if capture_export {
                 self.export_options.ready_for_capture() && !DONE.load(Ordering::SeqCst)
             } else {
                 frame_nr == if is_menu { 30 } else { 3 }
@@ -813,7 +932,11 @@ impl eframe::App for Studio {
                 self.time = frame as f32 * 40.;
                 ready = frame >= 64;
                 if ready {
-                    assert!(self.view.as_ref().is_some_and(|v| v.gpu.warning.is_empty()));
+                    assert!(
+                        self.view
+                            .as_ref()
+                            .is_some_and(|v| v.stage.warning().is_empty())
+                    );
                 }
             }
             if feedback_test {
@@ -832,12 +955,11 @@ impl eframe::App for Studio {
                     _ => {}
                 }
                 ready = self.view.as_ref().is_some_and(|v| {
-                    v.preview.as_ref().is_some_and(|w| {
-                        let status = w.status();
-                        !w.pending
+                    v.stage.worker_status().is_some_and(|status| {
+                        !v.stage.pending()
                             && status.stats.0 > 0
                             && status.error.is_empty()
-                            && v.gpu.warning.is_empty()
+                            && v.stage.warning().is_empty()
                     })
                 });
                 assert!(ready || frame < 1800, "feedback preview did not complete");
@@ -863,19 +985,49 @@ impl eframe::App for Studio {
         }
     }
 }
+impl Studio {
+    #[cfg(feature = "smoke-sp04")]
+    fn sp04_capture_now(&self) -> bool {
+        self.sp04_capture_ready
+            && std::env::var("ANIMATION_AGENT_SMOKE")
+                .as_deref()
+                .is_ok_and(|mode| mode.starts_with("sp04-"))
+    }
+
+    #[cfg(not(feature = "smoke-sp04"))]
+    fn sp04_capture_now(&self) -> bool {
+        false
+    }
+}
+
 pub fn start(path: Option<&String>) -> Result<()> {
-    launch(path, None)
+    launch(path, None, None)
 }
 pub fn start_http(path: &Path, port: u16) -> Result<()> {
     let target = path.canonicalize()?;
     let name = target.to_str().context("路径编码无效")?.to_owned();
-    launch(Some(&name), Some((target, port)))
+    launch(Some(&name), Some((target, port)), None)
 }
-fn launch(path: Option<&String>, pending_http: Option<(PathBuf, u16)>) -> Result<()> {
+pub fn start_import(project: &Path, script: &Path) -> Result<()> {
+    let target = project.canonicalize().context("无法打开动画工程")?;
+    let source = script.canonicalize().context("无法打开剧本设计")?;
+    ensure!(
+        !screenplay_core::handoff::project_is_open(&target).unwrap_or(true),
+        "目标工程正在动画编辑器中打开，未启动第二个写入进程"
+    );
+    let name = target.to_str().context("路径编码无效")?.to_owned();
+    launch(Some(&name), None, Some(source))
+}
+fn launch(
+    path: Option<&String>,
+    pending_http: Option<(PathBuf, u16)>,
+    pending_screenplay_import: Option<PathBuf>,
+) -> Result<()> {
     let mut app = Studio {
         models: models::Center::new(),
         about_open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("about"),
         pending_http,
+        pending_screenplay_import,
         timings: startup::Timings::new(),
         workspace: workspace::Workspace::load(std::env::var_os("ANIMATION_AGENT_SMOKE").is_some()),
         zoom: 1.,

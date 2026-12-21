@@ -364,10 +364,8 @@ impl Studio {
                     commit(&self.doc.path, &changes)?;
                     self.doc.accepted(&changes)?;
                     self.stop();
-                    self.render_key.clear();
                     if let Some(view) = &mut self.view {
-                        view.preview = None;
-                        view.gpu.clear();
+                        view.stage.clear();
                     }
                     self.status = "MCP 已更新场景，可撤销".into();
                     ui.ctx().request_repaint();

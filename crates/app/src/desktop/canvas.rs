@@ -65,143 +65,69 @@ impl Studio {
             .resizable(false)
             .show(ui, |ui| self.player_tools(ui))
             .inner?;
-        let res = &self.doc.p["meta"]["resolution"];
-        let aspect = (n(res, "w", 1920.) / n(res, "h", 1080.).max(1.)).clamp(0.2, 5.);
-        let w = (1280. * aspect.min(1.)) as u32;
-        let h = (w as f32 / aspect) as u32;
-        if self
-            .view
-            .as_ref()
-            .is_none_or(|v| v.gpu.target.height() != h || v.gpu.target.width() != w)
-        {
-            if let Some(old) = self.view.take() {
-                state.renderer.write().free_texture(&old.id)
-            }
-            let gpu = Renderer::new(state.device.clone(), state.queue.clone(), w, h);
+        let layout = Layout::for_project(&self.doc.p);
+        let [w, h] = layout.pixels;
+        if self.view.as_ref().is_none_or(|v| {
+            let texture = v.stage.texture();
+            [texture.width(), texture.height()] != layout.pixels
+                || !std::sync::Arc::ptr_eq(&v.owner.renderer, &state.renderer)
+        }) {
+            self.view = None;
+            let stage = Stage::new(
+                &state.device,
+                &state.queue,
+                format!("{:?}", state.adapter.get_info()),
+                layout,
+            );
             let id = state.renderer.write().register_native_texture(
                 &state.device,
-                &gpu.target.create_view(&Default::default()),
+                &stage.texture().create_view(&Default::default()),
                 wgpu::FilterMode::Linear,
             );
             self.view = Some(View {
-                gpu,
+                stage,
                 id,
-                preview: None,
                 node_image: None,
-                revision: String::new(),
-                feedback: false,
+                owner: state.clone(),
             });
-            self.render_key.clear();
         }
         let view = self.view.as_mut().unwrap();
-        let s = self.doc.scene();
         let draft = nodes::Preview::take(ui);
-        let revision = format!(
-            "{}-{}-{}-{}-{}-{:?}",
-            version(s),
-            version(&self.doc.p["assets"]),
-            version(&self.doc.p["meta"]),
-            version(&self.doc.p["expressions"]),
-            version(&self.doc.p["backgrounds"]),
-            draft.as_ref().map(nodes::Preview::key)
-        );
-        let changed = view.revision != revision;
-        if changed || self.render_key.is_empty() {
-            view.feedback = [
-                s,
-                &self.doc.p["assets"],
-                &self.doc.p["expressions"],
-                &self.doc.p["backgrounds"],
-            ]
-            .iter()
-            .any(|v| {
-                let mut found = false;
-                let _ = crate::effects::visit(v, &mut |q| {
-                    if q["api"] == 3
-                        && crate::effects::snapshot()
-                            .resolve(q)
-                            .is_ok_and(|fx| fx.graph.plan(&q["nodes"]).is_ok_and(|g| g.feedback))
-                    {
-                        found = true;
-                    }
-                    Ok(())
-                });
-                found
-            });
-        }
-        let playing = self.playing.is_some();
-        let key = format!(
-            "{:?}-{revision}-{}-{}-{playing}",
-            self.path_editor, self.time, self.setup
-        );
-        let background = draft.is_some() || view.feedback;
-        let async_display =
-            draft.is_some() || (!self.setup && self.path_editor.is_none() && view.feedback);
         if draft.is_none() {
             view.node_image = None;
         }
-        if !background {
-            view.preview = None;
-        }
-        let mut status = view
-            .preview
-            .as_mut()
-            .map(|w| w.poll(&mut view.gpu))
-            .unwrap_or_default();
-        if view.preview.as_ref().is_some_and(|w| w.published) {
+        let playing = self.playing.is_some();
+        let request = StageRequest {
+            root: self.doc.root(),
+            project: &self.doc.p,
+            scene: self.doc.scene(),
+            time: self.time,
+            setup: self.setup,
+            playing,
+        };
+        let draft_key = draft.as_ref().map(nodes::Preview::key);
+        let path_key = self.path_editor.as_ref().map(|p| format!("{p:?}"));
+        let apply_draft = |s: &V| draft.as_ref().unwrap().scene(s);
+        let apply_path = |f: &mut Frame| self.path_editor.as_ref().unwrap().preview(&self.doc, f);
+        let status = view.stage.render_with(
+            request,
+            draft_key
+                .as_deref()
+                .map(|k| (k, &apply_draft as &dyn Fn(&V) -> V)),
+            path_key
+                .as_deref()
+                .map(|k| (k, &apply_path as &dyn Fn(&mut Frame))),
+        )?;
+        if status.published {
             ui.ctx().request_repaint();
         }
-        let waiting = playing
-            && async_display
-            && !changed
-            && view.preview.as_ref().is_some_and(|w| w.pending);
-        if key != self.render_key && !waiting {
-            if background {
-                if view.preview.is_none() {
-                    view.preview = Some(Worker::new(
-                        &view.gpu,
-                        format!("{:?}", state.adapter.get_info()),
-                    )?);
-                }
-                let worker = view.preview.as_mut().unwrap();
-                worker.request(
-                    &revision,
-                    || Scene {
-                        root: self.doc.root().to_owned(),
-                        project: ["meta", "assets", "expressions", "backgrounds"]
-                            .into_iter()
-                            .map(|k| (k.to_owned(), self.doc.p[k].clone()))
-                            .collect::<serde_json::Map<_, _>>()
-                            .into(),
-                        scene: draft.as_ref().map_or_else(|| s.clone(), |d| d.scene(s)),
-                        key: revision.clone(),
-                        draft: draft.is_some(),
-                        feedback: view.feedback,
-                    },
-                    async_display.then_some(self.time),
-                    playing,
-                );
-                status = worker.status();
-            }
-            if !async_display {
-                // egui samples this exact texture on the same device and queue.
-                let start = Instant::now();
-                if let Some(path) = &self.path_editor {
-                    let mut f = evaluate(self.doc.root(), &self.doc.p, s, self.time, true);
-                    path.preview(&self.doc, &mut f);
-                    view.gpu.draw(self.doc.root(), &self.doc.p, &f);
-                } else {
-                    view.gpu
-                        .draw_scene(self.doc.root(), &self.doc.p, s, self.time, self.setup);
-                }
-                if self.smoke && std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("canvas") {
-                    eprintln!("canvas {w}x{h} total_us={}", start.elapsed().as_micros());
-                }
-            }
-            view.revision = revision;
-            self.render_key = key;
+        if self.smoke
+            && let Some(elapsed) = status.draw_time
+            && std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("canvas")
+        {
+            eprintln!("canvas {w}x{h} total_us={}", elapsed.as_micros());
         }
-        let pending = view.preview.as_ref().is_some_and(|w| w.pending);
+        let pending = status.pending;
         if status.busy || pending {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(if pending {
@@ -231,17 +157,17 @@ impl Studio {
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             self.zoom = (self.zoom * (dy * 0.002).exp()).clamp(0.25, 6.);
         }
-        let width = (area.width() - 36.)
-            .min((area.height() - 36.) * aspect)
-            .max(1.)
-            * self.zoom;
-        let size = vec2(width, width / aspect);
-        let rect = Rect::from_center_size(area.center() + self.pan, size);
-        let screen = |xy: [f32; 2]| rect.min + size * vec2(xy[0], xy[1]);
-        if !pending
-            && view.gpu.warning.is_empty()
-            && (!async_display || view.preview.as_ref().is_some_and(|w| w.published))
-        {
+        let viewport = layout.fit(
+            area.center().into(),
+            area.size().into(),
+            self.pan.into(),
+            self.zoom,
+        );
+        let size = e::Vec2::from(viewport.size);
+        let rect = Rect::from_min_size(viewport.min.into(), size);
+        let screen = |xy| Pos2::from(viewport.screen(xy));
+        let normalized = |p: Pos2| e::Vec2::from(viewport.normalized(p.into()));
+        if status.ready {
             self.timings.preview();
         }
         paint.image(
@@ -278,16 +204,16 @@ impl Studio {
                 );
             }
         }
-        if !view.gpu.warning.is_empty() {
+        if !view.stage.warning().is_empty() {
             paint.text(
                 area.left_bottom() + vec2(6., -5.),
                 e::Align2::LEFT_BOTTOM,
-                &view.gpu.warning,
+                view.stage.warning(),
                 e::FontId::proportional(13.),
                 C::LIGHT_RED,
             );
         }
-        let label = if view.preview.as_ref().is_some_and(|w| w.quick) {
+        let label = if status.quick {
             "草稿快览 · 暂未叠加历史"
         } else if draft.is_some() {
             "节点草稿 · 未应用"
@@ -321,7 +247,7 @@ impl Studio {
         if playing || pending || draft.is_some() {
             return Ok(());
         }
-        for hit in &view.gpu.hits {
+        for hit in view.stage.hits() {
             if self.group.contains(&hit.id) {
                 let pts = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
                     .map(|(x, y)| screen(hit.transform.xy(x, y)));
@@ -336,7 +262,7 @@ impl Studio {
         let origin = ui
             .input(|i| i.pointer.press_origin())
             .or(response.interact_pointer_pos());
-        if let Some(hit) = view.gpu.hits.iter().find(|h| h.id == self.doc.object) {
+        if let Some(hit) = view.stage.hits().iter().find(|h| h.id == self.doc.object) {
             let pts = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
                 .map(|(x, y)| screen(hit.transform.xy(x, y)));
             if let Some(i) = self.doc.selected()
@@ -373,11 +299,11 @@ impl Studio {
         if (response.clicked() || response.drag_started_by(e::PointerButton::Primary))
             && let Some(pos) = origin
         {
-            let d = (pos - rect.min) / size;
+            let d = normalized(pos);
             let hit = if handle.is_some() {
-                view.gpu.hits.iter().find(|h| h.id == self.doc.object)
+                view.stage.hits().iter().find(|h| h.id == self.doc.object)
             } else {
-                view.gpu.hits.iter().rev().find(|hit| {
+                view.stage.hits().iter().rev().find(|hit| {
                     let local = hit.transform.inv().xy(d.x, d.y);
                     let Some(o) = self.doc.objs().iter().find(|o| o["id"] == hit.id) else {
                         return false;
@@ -416,12 +342,12 @@ impl Studio {
         }
         if response.dragged_by(e::PointerButton::Primary)
             && let Some(i) = self.doc.selected()
-            && let Some(hit) = view.gpu.hits.iter().find(|h| h.id == self.doc.object)
+            && let Some(hit) = view.stage.hits().iter().find(|h| h.id == self.doc.object)
             && let Some((op, start, sx, sy, rotation)) = self.drag
             && let Some(pos) = response.interact_pointer_pos()
         {
             self.setup = true;
-            let d = (pos - rect.min) / size;
+            let d = normalized(pos);
             let inv = hit.parent.inv();
             let o = &mut self.doc.scene_mut()["setup"]["objects"][i];
             match op {
@@ -432,7 +358,7 @@ impl Studio {
                 }
                 1 => {
                     let [x, y] = start.xy(d.x, d.y);
-                    let p = origin.map(|p| (p - rect.min) / size).unwrap_or(d);
+                    let p = origin.map(normalized).unwrap_or(d);
                     let [x0, y0] = start.xy(p.x, p.y);
                     let pivot_x = n(o, "transformOriginX", 0.) / n(o, "width", 100.).max(1.);
                     let pivot_y = n(o, "transformOriginY", 0.) / n(o, "height", 100.).max(1.);
@@ -454,7 +380,7 @@ impl Studio {
                 }
                 2 => {
                     if let Some(initial) = origin {
-                        let start = (initial - rect.min) / size;
+                        let start = normalized(initial);
                         let pivot = crate::render::Aff::local(o)
                             .xy(n(o, "transformOriginX", 0.), n(o, "transformOriginY", 0.));
                         let angle = |p: e::Vec2| {

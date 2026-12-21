@@ -4,6 +4,7 @@ mod disk;
 mod frame;
 mod plugins;
 pub(crate) mod preview;
+pub mod stage;
 mod temporal;
 mod transform;
 mod typography;
@@ -187,7 +188,7 @@ pub struct Renderer {
     fills: vector::BitmapCache,
 
     pub hits: Vec<Hit>,
-    pub(crate) deferred_subtitle: Option<String>,
+    pub(crate) deferred_subtitle: Option<(String,V)>,
     pub warning: String,
     root: PathBuf,
 }

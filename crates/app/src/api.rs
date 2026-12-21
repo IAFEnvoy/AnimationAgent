@@ -303,9 +303,25 @@ impl Profile {
                 ctx["steps"][id] = json!({"body":body});
             }
         }
-        render(&w.output, &ctx)
+        let mut out = render(&w.output, &ctx)?;
+        // Preserve optional timing siblings of a mapped ASR text without
+        // requiring text-only services to return the extra keys.
+        if let Some(parent) = w.output["text"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("${"))
+            .and_then(|s| s.strip_suffix(".text}"))
+            && parent.starts_with("steps.")
+            && let Ok(body) = lookup(&ctx, parent)
+        {
+            for key in ["characters", "durationMs"] {
+                if out[key].is_null() && !body[key].is_null() {
+                    out[key] = body[key].clone();
+                }
+            }
+        }
+        Ok(out)
     }
-    pub fn transcribe(&self, url: String, file: Option<PathBuf>) -> Result<String> {
+    pub fn transcribe(&self, url: String, file: Option<PathBuf>) -> Result<V> {
         ensure!(self.recognition(), "未选择转写服务");
         let (remote, local) = self.audio_inputs();
         let mut input = json!({"language":"zh"});
@@ -336,10 +352,8 @@ impl Profile {
             input["audio_url"] = V::String(url);
         }
         let out = runtime()?.block_on(self.run(input))?;
-        Ok(out["text"]
-            .as_str()
-            .context("转写结果缺少 text")?
-            .to_owned())
+        out["text"].as_str().context("转写结果缺少 text")?;
+        Ok(out)
     }
 }
 fn audio_link(link: &str) -> Result<Url> {
@@ -539,7 +553,7 @@ mod tests {
             for (i, body) in [
                 r#"{"task_id":"abc"}"#,
                 r#"{"status":"pending"}"#,
-                r#"{"status":"completed","text":"你好"}"#,
+                r#"{"status":"completed","text":"你好","durationMs":500,"characters":[{"text":"你","startMs":10,"endMs":100},{"text":"好","startMs":120,"endMs":490}]}"#,
                 "RIFF-test",
                 "RIFF-test",
                 r#"{"text":"转写"}"#,
@@ -612,11 +626,12 @@ mod tests {
         });
         let mut p = profile(&STT.replace("\"interval_seconds\":2", "\"interval_seconds\":1"));
         p.base = base;
-        assert_eq!(
-            p.run(json!({"audio_url":"https://example.org/a.wav"}))
-                .await?["text"],
-            "你好"
-        );
+        let recognized = p
+            .run(json!({"audio_url":"https://example.org/a.wav"}))
+            .await?;
+        assert_eq!(recognized["text"], "你好");
+        assert_eq!(recognized["characters"][1]["startMs"], 120);
+        assert_eq!(recognized["durationMs"], 500);
         p.adapter = TTS.into();
         assert_eq!(
             p.run(json!({"text":"测试","speed":1.2})).await?["audio"],

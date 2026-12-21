@@ -185,7 +185,7 @@ pub enum Command {
         setup: V,
     },
 }
-fn validate(s: &V) -> Result<()> {
+pub(crate) fn validate(s: &V) -> Result<()> {
     ensure!(
         s["type"] == "scene_container"
             && s["title"].is_string()

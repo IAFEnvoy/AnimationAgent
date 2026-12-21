@@ -111,10 +111,8 @@ impl Studio {
             self.reset();
             self.targets.clear();
             self.path_editor = None;
-            self.render_key.clear();
             if let Some(v) = &mut self.view {
-                v.preview = None;
-                v.gpu.clear();
+                v.stage.clear();
             }
             self.status = format!(
                 "已合并 · 处理 {} 处冲突 · 新增 {} 个素材文件 · 可撤销",
@@ -141,10 +139,8 @@ impl Studio {
         ) {
             self.doc.accept_changes()?;
             self.status = "素材指纹已更新".into();
-            self.render_key.clear();
             if let Some(v) = &mut self.view {
-                v.preview = None;
-                v.gpu.clear();
+                v.stage.clear();
             }
         }
         Ok(())

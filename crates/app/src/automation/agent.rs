@@ -17,7 +17,8 @@ pub struct Job {
 }
 pub(crate) mod config;
 mod session;
-mod stream;
+pub(crate) mod single;
+pub(crate) mod stream;
 pub use config::Config;
 pub use session::{Event, Input, Reply};
 pub(crate) async fn chat(

@@ -15,7 +15,10 @@ pub fn cues(b: &V, data: &V) -> Vec<V> {
     if b["type"] == "action" {
         return vec![];
     }
-    if let Some(v) = b["aaSubtitleCues"].as_array() {
+    if let Some(v) = b["aaSubtitleCues"]
+        .as_array()
+        .or_else(|| b["ttsConfig"]["aaAlignedCues"].as_array())
+    {
         return v.clone();
     }
     let d = duration(b);
@@ -90,10 +93,47 @@ pub fn at(b: &V, data: &V, local: f32) -> String {
         .map(|c| st(c, "text").to_owned())
         .unwrap_or_default()
 }
+// Offset is in UTF-8 bytes, only used for this frame, never in SRT text.
+pub fn highlight(b: &V, text: &str, local: f32) -> Option<usize> {
+    let cfg = &b["ttsConfig"];
+    if cfg["aaHighlight"] != true {
+        return None;
+    }
+    let mut offset = 0;
+    let marks = arr(cfg, "aaCharacters");
+    let from = if text == st(b, "text") {
+        0.
+    } else {
+        b["aaSubtitleCues"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| arr(cfg, "aaAlignedCues"))
+            .iter()
+            .find(|c| {
+                st(c, "text") == text && n(c, "startMs", 0.) <= local && local < n(c, "endMs", 0.)
+            })
+            .map(|c| n(c, "startMs", 0.))?
+    };
+    for mark in &marks[marks.partition_point(|m| n(m, "startMs", 0.) < from)..] {
+        let glyph = st(mark, "text");
+        if glyph.is_empty() {
+            break;
+        }
+        let start = offset + text[offset..].find(glyph)?;
+        offset = start + glyph.len();
+        if n(mark, "startMs", 0.) <= local && local < n(mark, "endMs", 0.) {
+            return Some(start);
+        }
+    }
+    None
+}
 
 // Work in a short-edge design space so portrait and landscape use the same scale.
 pub fn layout(raw: &V, text: &str, w: u32, h: u32) -> (V, f32, f32, f32) {
     let mut v = style(raw);
+    if raw["_highlight"].is_u64() {
+        v["_highlight"] = raw["_highlight"].clone();
+    }
     let scale = w.min(h) as f32 / 819.;
     let dw = w as f32 / scale;
     let dh = h as f32 / scale;

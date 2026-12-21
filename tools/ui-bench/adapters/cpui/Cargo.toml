@@ -1,0 +1,16 @@
+[package]
+name = "ui-bench-cpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "cpui"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+aa-ui-bench = { path = "../.." }
+aa-bench-common = { path = "../common" }
+cpui = { version = "=0.4.3", features = ["png"] }

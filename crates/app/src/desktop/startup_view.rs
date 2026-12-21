@@ -186,7 +186,25 @@ fn activity_bar(ui: &mut Ui, width: f32) {
 
 fn failure(ui: &mut Ui, width: f32, error: Option<&str>) -> Action {
     ui.add_space(24.);
-    ui.add(e::Label::new(R::new("启动未完成").size(21.).strong()).selectable(false));
+    let title = ui.painter().layout_no_wrap(
+        "启动未完成".into(),
+        e::FontId::proportional(21.),
+        C::LIGHT_RED,
+    );
+    let icon_size = 54.;
+    let row_width = icon_size + ui.spacing().item_spacing.x + title.size().x;
+    ui.allocate_ui_with_layout(
+        vec2(row_width, icon_size),
+        e::Layout::left_to_right(e::Align::Center),
+        |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(icon_size, icon_size),
+                e::Layout::right_to_left(e::Align::Center),
+                |ui| super::notices::error_icon(ui, icon_size),
+            );
+            ui.add(e::Label::new(title).selectable(false));
+        },
+    );
     ui.add_space(4.);
     ui.add(
         e::Label::new(

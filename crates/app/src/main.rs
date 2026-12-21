@@ -23,14 +23,14 @@ fn main() -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     #[cfg(all(windows, not(debug_assertions)))]
     let desktop = match args.first().map(String::as_str) {
-        None | Some("desktop" | "desktop-http") => true,
+        None | Some("desktop" | "desktop-http" | "import-screenplay") => true,
         Some("mcp-http") => false,
         Some(_) => {
             attach_cli_console();
             false
         }
     };
-    let result = aa_core::bridge::invoke("editor", 0, &args, |_, _| Ok(()));
+    let result = aa_core::run(args);
     #[cfg(all(windows, not(debug_assertions)))]
     if desktop
         && std::env::var_os("ANIMATION_AGENT_SMOKE").is_none()

@@ -55,6 +55,15 @@ pub fn catalog() -> Result<Vec<Model>> {
             "模型目录无效：{}",
             m.repo
         );
+        if m.adapter == "modnet" {
+            ensure!(
+                m.files.len() == 1
+                    && m.files[0].name == "model.onnx"
+                    && m.files[0].size > 0
+                    && m.files[0].sha256.len() == 64,
+                "抠图模型清单错误"
+            );
+        }
         if m.adapter == "vits-zh" {
             ensure!(
                 m.files.len() == 3
@@ -91,7 +100,10 @@ impl Model {
         )
     }
     pub fn verify(&self, dir: &Path) -> Result<()> {
-        ensure!(self.adapter == "vits-zh", "模型尚未适配");
+        ensure!(
+            matches!(self.adapter.as_str(), "vits-zh" | "modnet"),
+            "模型尚未适配"
+        );
         for f in &self.files {
             f.check(&dir.join(&f.name))?;
         }
@@ -103,7 +115,10 @@ impl Model {
         source: Option<&Path>,
         progress: Arc<AtomicU64>,
     ) -> Result<()> {
-        ensure!(self.adapter == "vits-zh", "模型尚未适配");
+        ensure!(
+            matches!(self.adapter.as_str(), "vits-zh" | "modnet"),
+            "模型尚未适配"
+        );
         fs::create_dir_all(dir)?;
         let mut missing = vec![];
         for f in &self.files {
@@ -125,7 +140,13 @@ impl Model {
             } else {
                 let url = format!(
                     "https://huggingface.co/{}/resolve/{}/{}",
-                    self.repo, self.revision, f.name
+                    self.repo,
+                    self.revision,
+                    if self.adapter == "modnet" {
+                        "onnx/model.onnx"
+                    } else {
+                        &f.name
+                    }
                 );
                 let mut resp = reqwest::Client::builder()
                     .connect_timeout(std::time::Duration::from_secs(20))
@@ -189,7 +210,7 @@ pub fn synth(
         Provider::LocalCpu(repo) => {
             let m = catalog()?
                 .into_iter()
-                .find(|m| m.repo == repo)
+                .find(|m| m.repo == repo && m.adapter == "vits-zh")
                 .context("未找到本地模型")?;
             let dir = m.dir()?;
             m.verify(&dir)?;

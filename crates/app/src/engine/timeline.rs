@@ -73,6 +73,12 @@ pub fn action_times(b: &V, a: &V) -> (f32, f32) {
     let end = start
         .saturating_add(n(a, "slotSpan", 1.).max(1.) as usize)
         .min(v.len() - 1);
+    if let Some(index) = a["aaCharacter"].as_u64()
+        && let Some(mark) = arr(&b["ttsConfig"], "aaCharacters").get(index as usize)
+    {
+        let at = n(mark, "startMs", 0.).clamp(0., duration(b));
+        return (at, (at + v[end].0 - v[start].0).min(duration(b)));
+    }
     (v[start].0, v[end].0)
 }
 fn ease(k: &str, t: f32) -> f32 {
@@ -608,6 +614,7 @@ pub fn evaluate_with(
     let mut objects = arr(&s["setup"], "objects").to_vec();
     let mut camera = s["setup"]["camera"].clone();
     let mut subtitle = String::new();
+    let mut subtitle_style = s["aaSubtitles"].clone();
 
     let mut elapsed = 0.;
     let lookup: HashMap<_, _> = objects
@@ -656,6 +663,12 @@ pub fn evaluate_with(
                 }
                 if s["aaSubtitles"]["enabled"] != false {
                     subtitle = subtitles::at(b, data, local);
+                    if let Some(i) = subtitles::highlight(b, &subtitle, local) {
+                        if !subtitle_style.is_object() {
+                            subtitle_style = json!({});
+                        }
+                        subtitle_style["_highlight"] = json!(i);
+                    }
                 }
                 if !speaker.is_empty() {
                     let affected = objects
@@ -840,7 +853,7 @@ pub fn evaluate_with(
         objects,
         camera,
         subtitle,
-        subtitle_style: s["aaSubtitles"].clone(),
+        subtitle_style,
         time: t,
     }
 }

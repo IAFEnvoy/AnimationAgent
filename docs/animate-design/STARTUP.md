@@ -6,7 +6,7 @@
 
 ```text
 执行 D05。项目 E:\Rust\AnimationAgent。只允许修改已有 crates/app/src/desktop/startup_view.rs。先阅读 docs/animate-design/README.md、TASKS.md 的通用约束、desktop/startup.rs、startup_view.rs、appearance.rs。已有视图已经接入，不新建模块，不改 mod.rs、启动逻辑、Cargo、图标库和工作区。保留其他人的修改，不进行 Git 覆盖操作。
-保留 pub(super) fn show(ui: &mut Ui, state: State<'_>) -> Action 签名。沿用 CentralPanel，设计简洁居中的深灰蓝色启动画面，使用现有主题和中文字体，避免整屏大卡片。state.closing 优先，显示正在等待后台结束，禁止操作。state.error 为 Some 时立即显示失败原因，支持长路径换行、滚动和三个按钮，分别返回 Action::Retry、Welcome、Copy，默认 Action::None。不要直接开线程、读文件、复制剪贴板、操作工程、管理窗口或添加全局重绘。正常阶段为 Configuration、InspectPack、Unpack、Open。elapsed 是当前阶段耗时，180ms 内只显示稳定的品牌区域，之后显示真实阶段和不定进度指示器，超过 10 秒显示耗时。无总量字段，禁止模拟百分比、固定延迟、虚构工作区加载。不要让错误文案撑开布局。用 egui 离屏测试覆盖关闭、失败长文本和短任务。只格式化 startup_view.rs。运行 cargo check -p animation-agent --locked 和 cargo test -p animation-agent --lib --locked -- --test-threads=1。基线 143 通过、3 忽略。需要截图时先构建匹配的 aa_editor 和 animation-agent，按本文的 startup 冒烟方法测试临时损坏工程。汇报真实截图、测试和未测项，完成 D05 后停止。
+保留 pub(super) fn show(ui: &mut Ui, state: State<'_>) -> Action 签名。沿用 CentralPanel，设计简洁居中的深灰蓝色启动画面，使用现有主题和中文字体，避免整屏大卡片。state.closing 优先，显示正在等待后台结束，禁止操作。state.error 为 Some 时立即显示失败原因，支持长路径换行、滚动和三个按钮，分别返回 Action::Retry、Welcome、Copy，默认 Action::None。不要直接开线程、读文件、复制剪贴板、操作工程、管理窗口或添加全局重绘。正常阶段为 Configuration、InspectPack、Unpack、Open。elapsed 是当前阶段耗时，180ms 内只显示稳定的品牌区域，之后显示真实阶段和不定进度指示器，超过 10 秒显示耗时。无总量字段，禁止模拟百分比、固定延迟、虚构工作区加载。不要让错误文案撑开布局。用 egui 离屏测试覆盖关闭、失败长文本和短任务。只格式化 startup_view.rs。运行 cargo check -p animation-agent --locked 和 cargo test -p animation-agent --lib --locked -- --test-threads=1。基线 143 通过、3 忽略。需要截图时先构建animation-agent 和所需功能模块，按本文的 startup 冒烟方法测试临时损坏工程。汇报真实截图、测试和未测项，完成 D05 后停止。
 ```
 
 ## 复现与计时
@@ -14,7 +14,7 @@
 在独立 PowerShell 会话中运行。正常使用不设置环境变量。未指定日志时不写计时文件。
 
 ```powershell
-cargo build --release --locked -p aa_editor -p animation-agent
+cargo build --release --locked -p animation-agent
 $dir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
 $env:ANIMATION_AGENT_STARTUP_LOG = Join-Path $dir.FullName 'startup.txt'
 $env:ANIMATION_AGENT_SMOKE = 'startup'

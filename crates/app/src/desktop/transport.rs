@@ -353,8 +353,12 @@ impl Default for PreviewControls {
     }
 }
 
-fn timecode(ms: f32, fps: f32) -> String {
-    let frame = (f64::from(ms) * f64::from(fps) / 1000. + 0.0001).floor() as u64;
+pub(super) fn frame_index(ms: f32, fps: f32) -> u64 {
+    (f64::from(ms) * f64::from(fps) / 1000. + 0.0001).floor() as u64
+}
+
+pub(super) fn timecode(ms: f32, fps: f32) -> String {
+    let frame = frame_index(ms, fps);
     let nominal = fps.ceil() as u64;
     let sec = frame / nominal;
     format!(
@@ -598,16 +602,62 @@ fn player_label(ui: &mut Ui, text: &str, width: f32) {
     );
 }
 
-fn player_timecode(ui: &mut Ui, text: &str) {
-    let fill = ui.visuals().extreme_bg_color;
-    e::Frame::new()
-        .fill(fill)
+fn player_timecode(
+    ui: &mut Ui,
+    ms: f32,
+    duration: f32,
+    fps: f32,
+    status: &mut String,
+    jump: &mut bool,
+) {
+    let current = timecode(ms, fps);
+    let text = format!("{current} / {}", timecode(duration, fps));
+    let frame = e::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
         .stroke(Stroke::new(1., appearance::LINE))
         .corner_radius(4.)
         .inner_margin(e::Margin::symmetric(5, 3))
         .show(ui, |ui| {
-            ui.label(R::new(text).monospace().size(10.).color(appearance::ACCENT));
+            ui.add(
+                e::Label::new(R::new(text).monospace().size(10.).color(appearance::ACCENT))
+                    .sense(Sense::hover()),
+            );
         });
+    let id = ui.scope_id().with("player_timecode");
+    let response = ui
+        .interact(frame.response.rect, id, Sense::click())
+        .on_hover_cursor(e::CursorIcon::PointingHand)
+        .on_hover_text("单击复制时间码 · 双击跳转 · 右键更多");
+    if response.double_clicked() {
+        *jump = true;
+    } else if response.clicked() {
+        *status = format!("已复制时间码 {current}");
+        ui.ctx().copy_text(current);
+    }
+    // Keep the position at menu opening even if playback continues.
+    if response.secondary_clicked() {
+        ui.data_mut(|data| data.insert_temp(id, (ms, fps)));
+    }
+    response.context_menu(|ui| {
+        if ui.button("跳转到帧…").clicked() {
+            *jump = true;
+            ui.close();
+        }
+        let (at, rate) = ui
+            .data(|data| data.get_temp::<(f32, f32)>(id))
+            .unwrap_or((ms, fps));
+        for (label, value) in [
+            ("时间码", timecode(at, rate)),
+            ("帧号（从 0 开始）", frame_index(at, rate).to_string()),
+            ("毫秒数", format!("{at:.0}")),
+        ] {
+            if ui.button(format!("复制{label}  {value}")).clicked() {
+                *status = format!("已复制{label} {value}");
+                ui.ctx().copy_text(value);
+                ui.close();
+            }
+        }
+    });
 }
 
 fn player_volume_slider(ui: &mut Ui, player: &mut PreviewControls, width: f32) -> bool {
@@ -693,6 +743,10 @@ impl Studio {
     }
 
     fn player_toggle_loop(&mut self) {
+        if self.tools.range.enabled {
+            self.stop();
+            self.tools.range.enabled = false;
+        }
         self.player.looping = !self.player.looping;
     }
 
@@ -1061,7 +1115,8 @@ impl Studio {
             }
         }
         ui.separator();
-        if super::menu::check_item(ui, "循环播放", self.player.looping) {
+        self.range_menu(ui);
+        if super::menu::check_item(ui, "循环播放本集", self.player.looping) {
             self.player_toggle_loop();
         }
         if super::menu::check_item(ui, "静音", self.player.muted) {
@@ -1088,6 +1143,7 @@ impl Studio {
                 ),
             )
         };
+        self.jump_window(ui, fps);
         let duration = length(self.doc.scene());
         let last = last_frame_time(duration, fps);
         let width = ui.available_width().max(0.);
@@ -1112,10 +1168,11 @@ impl Studio {
                 info_ui.label(R::new(&resolution).small().monospace().weak());
             }
             info_ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                player_timecode(
-                    ui,
-                    &format!("{} / {}", timecode(self.time, fps), timecode(duration, fps)),
-                );
+                let mut jump = false;
+                player_timecode(ui, self.time, duration, fps, &mut self.status, &mut jump);
+                if jump {
+                    self.open_jump();
+                }
             });
         }
         ui.add_space(PLAYER_ROW_GAP);
@@ -1166,6 +1223,19 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_frame_matches_displayed_timecode() {
+        for (ms, fps, index, code) in [
+            (0., 25., 0, "00:00:00:00"),
+            (999., 25., 24, "00:00:00:24"),
+            (1000., 25., 25, "00:00:01:00"),
+            (1000., 29.97, 29, "00:00:00:29"),
+        ] {
+            assert_eq!(frame_index(ms, fps), index);
+            assert_eq!(timecode(ms, fps), code);
+        }
+    }
 
     fn layout(width: f32) -> PlayerToolbarLayout {
         player_toolbar_layout(width)
@@ -1341,6 +1411,6 @@ mod tests {
     }
 }
 
-fn last_frame_time(duration: f32, fps: f32) -> f32 {
+pub(super) fn last_frame_time(duration: f32, fps: f32) -> f32 {
     ((duration * fps / 1000.).ceil() - 1.).max(0.) * 1000. / fps
 }

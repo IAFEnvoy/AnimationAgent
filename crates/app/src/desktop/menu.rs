@@ -173,8 +173,42 @@ impl Studio {
                 Ok(())
             },
         )?;
+        if action(ui, opened, "工程统计与素材检查…", "") {
+            self.tools.scan(&self.doc);
+        }
         if action(ui, self.can_run_commands(), "打开示例工程", "") {
             self.open_example()?;
+        }
+        ui.separator();
+        let workbench = Self::workbench_available();
+        if action(ui, self.can_run_commands() && workbench, "新建剧本设计", "")
+            && let Err(error) = self.start_workbench(None)
+        {
+            self.status = format!("{error:#}");
+        }
+        if action(
+            ui,
+            self.can_run_commands() && workbench,
+            "打开剧本设计…",
+            "",
+        ) && let Some(path) = rfd::FileDialog::new()
+            .add_filter("剧本设计", &["aascript"])
+            .pick_file()
+            && let Err(error) = self.start_workbench(Some(path))
+        {
+            self.status = format!("{error:#}");
+        }
+        if action(
+            ui,
+            self.can_run_commands() && !self.doc.p.is_null(),
+            "从剧本设计导入…",
+            "",
+        ) && let Err(error) = self.pick_screenplay_import()
+        {
+            self.status = format!("{error:#}");
+        }
+        if !workbench && self.can_run_commands() {
+            ui.weak("未找到 aa_screenplay.exe；剧本设计导入仍可使用");
         }
         ui.separator();
         if action(
@@ -203,10 +237,8 @@ impl Studio {
         if action(ui, opened && !dirty, "从磁盘重新加载", "") {
             self.stop();
             self.doc.reload()?;
-            self.render_key.clear();
             if let Some(view) = &mut self.view {
-                view.preview = None;
-                view.gpu.clear();
+                view.stage.clear();
             }
         }
         ui.separator();
@@ -424,6 +456,17 @@ impl Studio {
                 );
                 ui.label("通过“窗口 → 工作区”切换、保存或重置布局。");
             });
+            ui.separator();
+            if action(ui, true, "复制系统诊断信息", "") {
+                ui.ctx().copy_text(self.tools.diagnostics.clone());
+                self.status = "已复制系统诊断信息（不含工程路径和凭据）".into();
+            }
+            if action(ui, true, "通知记录…", "") {
+                self.notices.history = true;
+            }
+            if check_item(ui, "报错时显示趣味图标", self.notices.mascot) {
+                self.notices.toggle(ui.ctx());
+            }
             ui.separator();
             if action(ui, true, "关于 AnimationAgent…", "") {
                 self.about_open = true;

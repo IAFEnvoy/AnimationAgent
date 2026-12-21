@@ -45,13 +45,16 @@ try {
     if (!$hostLine -or $env:CARGO_BUILD_TARGET) { throw '请用 Windows x64 MSVC 主机构建，清除交叉编译目标设置。' }
     cargo build --release --workspace @flags
     if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败。' }
+    # Keep the standalone Glow feature set, even after a workspace build.
+    cargo build --release -p screenplay @flags
+    if ($LASTEXITCODE -ne 0) { throw '剧本工作台构建失败。' }
     $dist = Join-Path $metadata.target_directory 'dist'
     $build = Join-Path $metadata.target_directory ('nsis-' + [guid]::NewGuid())
     $stage = Join-Path $build 'payload'
     New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\docs\effects","$stage\packaging\windows" | Out-Null
     Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination "$stage\packaging\windows"
     $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' })
-    if ($modules.Count -ne 6) { throw "预期六个 cdylib，实际找到 $($modules.Count)" }
+    if ($modules.Count -ne 5) { throw "预期五个 cdylib，实际找到 $($modules.Count)" }
     # CPU runtime from the Windows x64 onnxruntime 1.28.0 wheel, never copy model caches.
     if (!$OrtRoot) { $OrtRoot = python -c "import importlib.util; print(next(iter(importlib.util.find_spec('onnxruntime').submodule_search_locations)))" }
     $ort = Join-Path $OrtRoot 'capi/onnxruntime.dll'
@@ -59,7 +62,7 @@ try {
     Copy-Item -LiteralPath $ort,'crates/app/data/models.json' -Destination $stage
     Copy-Item -LiteralPath "$OrtRoot/LICENSE" -Destination "$stage/licenses/onnxruntime.txt"
     Copy-Item -LiteralPath "$OrtRoot/ThirdPartyNotices.txt" -Destination "$stage/licenses/onnxruntime-third-party.txt"
-    foreach ($binary in (@('animation-agent.exe','aa_infer.exe') + $modules)) {
+    foreach ($binary in (@('animation-agent.exe','aa_screenplay.exe','aa_infer.exe') + $modules)) {
         Copy-Item -LiteralPath "$($metadata.target_directory)\release\$binary" -Destination $stage
     }
     Copy-Item -LiteralPath 'LICENSE','NOTICE','README.md','mcp.example.json' -Destination $stage
@@ -74,7 +77,7 @@ try {
     Copy-Item -LiteralPath 'crates\app\data\LICENSE','crates\app\data\NOTICE','crates\app\data\calibration\LICENSE-glow','crates\app\data\calibration\LICENSE-motion-blur' -Destination "$stage\licenses"
     foreach ($dir in 'examples','effects') {
         foreach ($file in Get-ChildItem -LiteralPath $dir -File -Recurse) {
-            if ($file.Name -match '\.(lock|tmp|bak)$') { continue }
+            if ($file.Name -match '\.(lock|tmp|bak|aaproj\.open)$') { continue }
             $rel = [IO.Path]::GetRelativePath($root,$file.FullName)
             $dest = Join-Path $stage $rel
             New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null

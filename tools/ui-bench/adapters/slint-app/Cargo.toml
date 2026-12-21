@@ -1,0 +1,21 @@
+[package]
+name = "aa-bench-slint"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "aa_bench_slint"
+path = "src/lib.rs"
+
+[workspace]
+
+[features]
+default = []
+wgpu = ["slint/unstable-wgpu-30", "slint/renderer-femtovg-wgpu"]
+software = ["slint/renderer-software"]
+
+[dependencies]
+aa-ui-bench = { path = "../.." }
+aa-bench-common = { path = "../common" }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "compat-1-2"] }

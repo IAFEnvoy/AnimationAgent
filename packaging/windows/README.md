@@ -7,7 +7,22 @@
 | `windows-x64-setup.exe` | 完整版，沿用原文件名。自带 tools/ffmpeg.exe、构建信息、许可说明及 GPLv3 文本 |
 | `windows-x64-no-ffmpeg-setup.exe` | 不附带上述四个文件。编辑、预览和 PNG 可直接使用。导出 MP4 需自行提供含 libx264 和 AAC 的 FFmpeg |
 
-两版都安装 animation-agent.exe 和[六个同目录 DLL](../../docs/modules.md)。两版均优先使用程序旁的 tools/ffmpeg.exe，再通过 PATH 查找。共用安装位置和卸载入口，不用于并排安装。无内置版不会主动删除原目录中已有的 FFmpeg。若要从完整包切换到纯外部编码器，先备份修改过的示例并卸载完整版。
+两版都安装 animation-agent.exe、aa_screenplay.exe、CPU 推理组件和[五个应用模块 DLL](../../docs/modules.md)。两版均优先使用程序旁的 tools/ffmpeg.exe，再通过 PATH 查找。共用安装位置和卸载入口，不用于并排安装。无内置版不会主动删除原目录中已有的 FFmpeg。若要从完整包切换到纯外部编码器，先备份修改过的示例并卸载完整版。
+
+## 文件关联
+
+安装向导的“选择组件”页可分别勾选下列关联。选项仅对当前用户生效，升级时沿用上次勾选状态；再次运行安装包可调整。首次静默安装使用下表默认值。`/NOINTEGRATION` 跳过关联、开始菜单和卸载注册，供隔离安装测试使用。
+
+| 格式 | 首次默认 | 打开命令 |
+| --- | --- | --- |
+| `.aaproj` 动画工程 | 勾选 | `animation-agent.exe desktop "%1"` |
+| `.aapack` 分享包 | 勾选 | `animation-agent.exe desktop "%1"` |
+| `.aascript` 剧本设计稿 | 勾选 | `aa_screenplay.exe --open "%1"` |
+| `.anime` FAA工程文件 | 不勾选，仅加入“打开方式” | `animation-agent.exe desktop "%1"` |
+
+安装器注册当前用户的 ProgID、文件图标和打开命令。不覆盖已有默认程序，不改 Explorer 的 UserChoice。若双击仍由其他应用打开，请在 Windows 的“打开方式”里手动选择对应程序。取消勾选或卸载只清理本程序的关联，不删除用户文档。不会接管 FLA、XFL 等外部素材格式。
+
+运行 `pwsh -File packaging/windows/test-associations.ps1` 可用临时 HKCU 子树验证安装、升级保留选择、命令引用和卸载；可传 `-MakeNSIS` 指定编译器。测试不会改真实扩展名注册或开始菜单。
 
 ## 定制 FFmpeg
 

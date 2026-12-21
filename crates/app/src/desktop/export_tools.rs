@@ -276,6 +276,7 @@ pub(super) fn run(
     p: &V,
     progress: Arc<AtomicU32>,
     tx: mpsc::Sender<String>,
+    current: Arc<AtomicU32>,
 ) -> String {
     let total = jobs.len();
     let mut errors = vec![];
@@ -289,6 +290,7 @@ pub(super) fn run(
         );
         let dest = dir.join(&name);
         progress.store(0, Ordering::Relaxed);
+        current.store(i as u32, Ordering::Release);
         let _ = tx.send(format!("队列 {}/{} · {name}", i + 1, total));
         if let Err(err) = media::export(
             root,
@@ -350,6 +352,7 @@ fn queue_continues_after_existing_file() -> Result<()> {
         &json!({"episodes":[{},{}]}),
         Default::default(),
         tx,
+        Default::default(),
     );
     assert_eq!(rx.try_iter().count(), 2);
     assert!(report.contains("没有场景"));
@@ -380,7 +383,15 @@ fn mixed_container_queue() -> Result<()> {
         cfg.fit = fit;
         jobs.push(Job { ep: 0, cfg });
     }
-    let report = run(jobs, &dir, doc.root(), &doc.p, Default::default(), tx);
+    let report = run(
+        jobs,
+        &dir,
+        doc.root(),
+        &doc.p,
+        Default::default(),
+        tx,
+        Default::default(),
+    );
     println!("{report}");
     assert!(report.contains("成功 4 / 4"));
     Ok(())

@@ -1,0 +1,21 @@
+[package]
+name = "ui-bench-gpui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "gpui"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+aa-ui-bench = { path = "../.." }
+aa-bench-common = { path = "../common" }
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+image = { version = "0.25.1", default-features = false }
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

@@ -1,0 +1,15 @@
+[package]
+name = "aa-bench-common"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "bench_common"
+path = "src/lib.rs"
+
+[workspace]
+
+[dependencies]
+aa-ui-bench = { path = "../.." }
+png = "0.18"

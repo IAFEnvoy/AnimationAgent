@@ -41,7 +41,7 @@ cargo run --release --locked -- export examples/stage.aaproj output.mp4 1
 
 ## 工程与分享
 
-**日常编辑用 .aaproj，发给别人用 .aapack。** 新建、另存和自动保存默认写入 .aaproj。桌面打开 .anime 后，首次保存会创建同目录的原生工程，原文件保留。旧版 JSON 容器已停用，仓库内三个示例已转换，均引用旁边的 [chimes.wav](examples/chimes.wav)。
+**日常编辑用 .aaproj，发给别人用 .aapack。** 新建、另存和自动保存默认写入 .aaproj。桌面打开 FAA工程文件（.anime）后，首次保存会创建同目录的原生工程，原文件保留。旧版 JSON 容器已停用，仓库内三个示例已转换，均引用旁边的 [chimes.wav](examples/chimes.wav)。
 
 ### .aaproj 版本 2
 

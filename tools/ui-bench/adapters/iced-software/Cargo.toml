@@ -1,0 +1,14 @@
+[package]
+name = "ui-bench-iced-software"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "iced-software"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+aa-bench-iced = { path = "../iced-app", features = ["software"] }

@@ -10,7 +10,7 @@
 | 导入外部素材 | [素材导入指南](imports.md) · [Animate 样本取证及设计](animate-import.md) |
 | 编辑节点、编写和分发插件 | [特效插件](effects/README.md) |
 | 比较原始渲染结果 | [参考帧与校准方法](../crates/app/data/calibration/README.md) |
-| Windows 构建、模块职责和性能 | [六个 DLL](modules.md) |
+| Windows 构建、模块职责和性能 | [主程序与五个模块 DLL](modules.md) |
 | 音频解码、DLL 部署和 C ABI | [音频模块](audio-abi.md) |
 | 选择编码器和发布方式 | [FFmpeg 设计](ffmpeg-design.md) · [Windows 打包](../packaging/windows/README.md) |
 

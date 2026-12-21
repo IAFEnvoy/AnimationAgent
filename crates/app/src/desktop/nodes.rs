@@ -464,10 +464,9 @@ pub(super) fn display(ui: &Ui, view: Option<&mut View>) {
     }
 
     let info = view.map(|v| {
-        if let Some(w) = &mut v.preview
-            && std::mem::take(&mut w.published)
+        if let Some(node) = v.stage.take_node()
         {
-            if let Some(image) = w.node.take() {
+            if let Some(image) = node {
                 let rgba = e::ColorImage::from_rgba_premultiplied(image.size, &image.pixels);
                 if let Some(t) = v.node_image.as_mut() {
                     t.set(rgba, e::TextureOptions::LINEAR);
@@ -492,9 +491,9 @@ pub(super) fn display(ui: &Ui, view: Option<&mut View>) {
         });
         (
             v.id,
-            v.gpu.target.width() as f32 / v.gpu.target.height() as f32,
-            v.preview.as_ref().is_some_and(|p| p.pending),
-            v.gpu.warning.clone(),
+            v.stage.texture().width() as f32 / v.stage.texture().height() as f32,
+            v.stage.pending(),
+            v.stage.warning().to_owned(),
         )
     });
     ui.data_mut(|m| m.insert_temp(e::Id::unique("draft-screen"), info));

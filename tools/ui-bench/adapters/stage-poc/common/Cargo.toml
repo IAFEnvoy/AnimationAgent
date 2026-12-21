@@ -1,0 +1,11 @@
+[package]
+name = "aa-stage-poc-common"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+animation-agent = { path = "../../../../../crates/app" }
+anyhow = "1"
+serde_json = "1"
+

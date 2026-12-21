@@ -144,7 +144,7 @@ pub(crate) fn invoke_bytes(
     ensure!(
         matches!(
             name,
-            "editor" | "import" | "typography" | "agent" | "project"
+            "import" | "typography" | "agent" | "project"
         ),
         "未知组件"
     );
@@ -152,7 +152,6 @@ pub(crate) fn invoke_bytes(
     #[cfg(test)]
     {
         let f: Handler = match name {
-            "editor" => crate::services::editor,
             "agent" => crate::services::agent,
             "import" => crate::services::import,
             "project" => crate::services::project,
@@ -163,6 +162,9 @@ pub(crate) fn invoke_bytes(
     }
     #[cfg(not(test))]
     {
+        if name == "agent" {
+            return aa_agent_api::client::invoke(op, bytes, &mut sink);
+        }
         let f = entry(name)?;
         let mut r = Receiver {
             sink: &mut sink,

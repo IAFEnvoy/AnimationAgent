@@ -1,0 +1,14 @@
+[package]
+name = "ui-bench-egui-wgpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "egui-wgpu"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+aa-bench-egui = { path = "../egui-app", features = ["wgpu"] }

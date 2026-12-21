@@ -82,7 +82,7 @@ impl Disk {
                 let exe = std::env::current_exe().ok()?;
                 let mut builds = vec![package::fingerprint(&exe).ok()?];
                 if !cfg!(test) {
-                    for name in ["aa_typography", "aa_audio", "aa_editor"] {
+                    for name in ["aa_typography", "aa_audio"] {
                         builds.push(
                             package::fingerprint(
                                 &exe.with_file_name(libloading::library_filename(name)),

@@ -78,7 +78,7 @@ fn wav(audio: &[f32]) -> Result<Vec<u8>> {
 }
 fn main() -> Result<()> {
     let req: Value = serde_json::from_reader(io::stdin().lock())?;
-    ensure!(req["adapter"] == "vits-zh", "未知模型适配器");
+
     let root = Path::new(req["path"].as_str().context("缺少路径")?);
     let dll = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "onnxruntime.dll"
@@ -86,6 +86,10 @@ fn main() -> Result<()> {
         "libonnxruntime.so"
     });
     ort::init_from(dll)?.commit();
+    if req["adapter"] == "modnet" {
+        return matte(root, &req);
+    }
+    ensure!(req["adapter"] == "vits-zh", "未知模型适配器");
     let mut session = Session::builder()?
         .with_intra_threads(4)
         .map_err(|e| anyhow::anyhow!("{e}"))?
@@ -112,5 +116,55 @@ fn main() -> Result<()> {
         stdout.write_all(&bytes)?;
         stdout.flush()?;
     }
+    Ok(())
+}
+fn matte(root: &Path, req: &Value) -> Result<()> {
+    use image::{
+        GrayImage,
+        imageops::{FilterType::Triangle, resize},
+    };
+    let mut reader = image::ImageReader::open(req["image"].as_str().context("缺少图片")?)?
+        .with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12000);
+    limits.max_image_height = Some(12000);
+    limits.max_alloc = Some(160_000_000);
+    reader.limits(limits);
+    let mut src = reader.decode()?.into_rgba8();
+    let (w, h) = src.dimensions();
+    ensure!(
+        w > 0 && h > 0 && w as u64 * h as u64 <= 32_000_000,
+        "图片过大或为空"
+    );
+    let scale = (512. / w.min(h) as f32).min(1024. / w.max(h) as f32);
+    let side = |x: u32| ((x as f32 * scale / 32.).round() as u32).max(1) * 32;
+    let (x, y) = (side(w), side(h));
+    let small = resize(&src, x, y, Triangle);
+    let mut data = Vec::new();
+    for i in 0..3 {
+        data.extend(small.pixels().map(|p| p[i] as f32 / 127.5 - 1.));
+    }
+    let mut session = Session::builder()?
+        .with_intra_threads(4)
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .commit_from_file(root.join("model.onnx"))?;
+    let out = session.run(ort::inputs![Tensor::from_array((
+        [1, 3, y as usize, x as usize],
+        data
+    ))?])?;
+    let (_, alpha) = out[0].try_extract_tensor::<f32>()?;
+    let mask = GrayImage::from_raw(
+        x,
+        y,
+        alpha.iter().map(|a| (a * 255.).round() as u8).collect(),
+    )
+    .context("蒙版尺寸异常")?;
+    for (p, m) in src.pixels_mut().zip(resize(&mask, w, h, Triangle).pixels()) {
+        p[3] = ((p[3] as u16 * m[0] as u16 + 127) / 255) as u8;
+    }
+    src.save_with_format(
+        req["output"].as_str().context("缺少输出")?,
+        image::ImageFormat::Png,
+    )?;
     Ok(())
 }

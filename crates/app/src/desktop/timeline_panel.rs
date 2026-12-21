@@ -301,6 +301,38 @@ impl Studio {
                 appearance::MUTED,
             );
         }
+        let range = &self.tools.range;
+        let rate = n(&self.doc.p["meta"], "fps", 25.).clamp(1., 120.);
+        if let Some((start, end)) = self.region() {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x(start), y + 16.), pos2(x(end), y + 20.)),
+                0.,
+                appearance::ACCENT,
+            );
+        }
+        for (frame, label) in [(range.start, "I"), (range.end, "O")] {
+            if let Some(index) = frame {
+                let t = (index as f32 + if label == "O" { 1. } else { 0. }) * 1000. / rate;
+                let px = x(t.min(total));
+                let color = if range.enabled {
+                    appearance::ACCENT
+                } else {
+                    appearance::MUTED
+                };
+                painter.vline(px, y + 16.0..=rect.bottom(), Stroke::new(1., color));
+                painter.text(
+                    pos2(px, y + 20.),
+                    if label == "I" {
+                        e::Align2::LEFT_TOP
+                    } else {
+                        e::Align2::RIGHT_TOP
+                    },
+                    label,
+                    e::FontId::monospace(12.),
+                    color,
+                );
+            }
+        }
         let px = x(self.time);
         let playhead = C::from_rgb(248, 92, 106);
         painter.line_segment(

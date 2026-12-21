@@ -1,12 +1,86 @@
 use super::*;
 use agent::{Config, Event, Input, Reply};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+mod store;
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Usage {
+    input: u64,
+    output: u64,
+    requests: u64,
+    last_input: u64,
+    total: u64,
+    cached: u64,
+    cache_reports: u64,
+    unknown: u64,
+    // Read only during import of pre-metering archives.
+    #[serde(skip_serializing)]
+    estimated: u64,
+    legacy: u64,
+}
+impl Usage {
+    fn from_legacy(&mut self) {
+        if self.estimated > 0 {
+            *self = Self {
+                legacy: self.requests,
+                ..Default::default()
+            };
+        } else {
+            self.total = self.input.saturating_add(self.output);
+        }
+    }
+    fn record(&mut self, event: &str) {
+        let Ok(report) = serde_json::from_str::<Option<agent::stream::Reported>>(event) else {
+            return;
+        };
+        self.requests += 1;
+        let Some(r) = report else {
+            self.unknown += 1;
+            return;
+        };
+        self.input = self.input.saturating_add(r.input);
+        self.output = self.output.saturating_add(r.output);
+        self.total = self.total.saturating_add(r.total);
+        self.last_input = r.input;
+        if let Some(c) = r.cached {
+            self.cached = self.cached.saturating_add(c);
+            self.cache_reports += 1;
+        }
+    }
+    fn label(&self) -> String {
+        if self.requests == self.unknown {
+            return if self.requests + self.legacy == 0 {
+                "暂无用量"
+            } else {
+                "用量未知"
+            }
+            .into();
+        }
+        format!(
+            "{} tokens{}",
+            self.total,
+            if self.unknown + self.legacy > 0 {
+                "（部分）"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
 struct Session {
+    #[serde(skip)]
+    saved: Option<(i64, usize)>,
+    #[serde(default)]
+    usage: Usage,
+    #[serde(skip)]
     work: bool,
     turns: Vec<Turn>,
     histories: HashMap<String, Vec<V>>,
+    #[serde(skip)]
     draft: String,
 }
 impl Session {
@@ -16,13 +90,14 @@ impl Session {
             .map_or_else(|| "新对话".into(), |t| t.task.chars().take(12).collect())
     }
 }
+#[derive(Serialize, Deserialize)]
 struct Turn {
     task: String,
     replies: Vec<Row>,
     note: String,
     failed: bool,
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 struct Row {
     id: String,
     title: String,
@@ -37,6 +112,7 @@ enum Update {
 }
 #[derive(Default)]
 pub(super) struct Chat {
+    store: store::Store,
     cfg: Config,
     settings: Option<Config>,
     sessions: Vec<Session>,
@@ -56,6 +132,7 @@ impl Chat {
         self.rx.is_some()
     }
     pub fn init(&mut self) {
+        self.store = Default::default();
         self.settings = None;
         self.sessions = vec![Session::default()];
         self.active = 0;
@@ -129,6 +206,7 @@ impl Chat {
         let turn = self.current().turns.last_mut().unwrap();
         turn.note = message;
         turn.failed = true;
+        self.persist();
     }
     fn send(&mut self, doc: &Document, ids: &BTreeSet<String>) -> Result<()> {
         ensure!(self.config_error.is_empty(), "请先修复 AI 配置");
@@ -278,6 +356,7 @@ impl Chat {
                     self.cfg = c.clone();
                     self.config_error.clear();
                     self.error.clear();
+                    self.persist();
                     close = true;
                 }
                 Err(e) => self.config_error = e.to_string(),
@@ -301,6 +380,10 @@ impl Studio {
             match rx.try_recv() {
                 Ok(Update::Tick) => {}
                 Ok(Update::Delta(ev)) => {
+                    if ev.kind == "usage" {
+                        chat.current().usage.record(&ev.text);
+                        continue;
+                    }
                     let turn = chat.current().turns.last_mut().unwrap();
                     let Some(row) = turn.replies.get_mut(ev.index) else {
                         continue;
@@ -316,18 +399,30 @@ impl Studio {
                     chat.rx = None;
                     match chat.finish(r, &mut self.doc) {
                         Ok(n) if n > 0 => {
-                            self.render_key.clear();
+                            if let Some(view) = &mut self.view {
+                                view.stage.invalidate();
+                            }
                             self.status = format!("已更新 {n} 个场景，可以撤销")
                         }
                         Ok(_) => {}
-                        Err(e) => chat.failed(format!("{e:#}")),
+                        Err(e) => {
+                            self.notices.error(&format!("Agent 请求失败 · {e:#}"));
+                            chat.failed(format!("{e:#}"));
+                            continue;
+                        }
                     }
+                    chat.persist();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => chat.failed("Agent 意外结束".into()),
             }
         }
-        chat.configure(ui.ctx());
+        if !chat.busy() && chat.store.project != self.doc.path {
+            chat.attach(&self.doc.path);
+        }
+        if !chat.busy() {
+            chat.configure(ui.ctx());
+        }
     }
     pub(super) fn chat_ui(&mut self, ui: &mut Ui) {
         let chat = &mut self.chat;
@@ -365,9 +460,11 @@ impl Studio {
                 }
                 if chat.active != id {
                     chat.error.clear();
+                    chat.persist();
                 }
             });
         });
+        chat.local_controls(ui, locked);
         let empty = chat.current().turns.is_empty();
         let height = ui.available_height();
         if empty && height > 325. {
@@ -382,7 +479,7 @@ impl Studio {
             ui.add_space(5.);
         }
         let space =
-            (ui.available_height() - if chat.error.is_empty() { 156. } else { 181. }).max(26.);
+            (ui.available_height() - if chat.error.is_empty() { 183. } else { 208. }).max(26.);
         let mut retry = None;
         let mut suggestion = None;
         let active = chat.active;
@@ -511,6 +608,22 @@ impl Studio {
         } else {
             format!("已选 {} 个场景", self.targets.len())
         };
+        ui.add_enabled_ui(!locked, |ui| {
+            ui.menu_button("＋ 引用", |ui| {
+                for (label, text) in super::assist::references(&self.doc, self.time) {
+                    if ui.button(label).on_hover_text(&text).clicked() {
+                        let draft = &mut chat.current().draft;
+                        if !draft.is_empty() {
+                            draft.push(' ');
+                        }
+                        draft.push_str(&text);
+                        draft.push(' ');
+                        ui.close();
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                }
+            });
+        });
         let focused = ui.memory(|m| m.has_focus(id));
         e::Frame::new()
             .fill(C::from_rgb(29, 32, 38))
@@ -656,6 +769,7 @@ impl Studio {
             chat.error.clear();
             if let Err(e) = chat.send(&self.doc, &self.targets) {
                 chat.error = e.to_string();
+                self.notices.error(&chat.error);
             }
             ui.ctx().request_repaint();
         }

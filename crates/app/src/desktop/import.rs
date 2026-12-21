@@ -282,7 +282,7 @@ impl Studio {
             self.workspace.request(PanelId::Layers);
             self.workspace.request(PanelId::Properties);
             self.setup = true;
-            self.render_key.clear();
+            self.invalidate_stage();
         } else if apply {
             let count = d.batch.commit(
                 &mut self.doc,
@@ -295,7 +295,7 @@ impl Studio {
             self.workspace.request(PanelId::Assets);
             self.workspace.request(PanelId::Properties);
             self.setup = true;
-            self.render_key.clear();
+            self.invalidate_stage();
         }
         if apply || cancel || resp.should_close() {
             self.importing = None;

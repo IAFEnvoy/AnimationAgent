@@ -31,7 +31,7 @@ struct Clip {
     fade_in: f64,
     fade_out: f64,
 }
-fn timing(samples: &[f32], rate: f64, url: &str) -> V {
+pub(crate) fn timing(samples: &[f32], rate: f64, url: &str) -> V {
     let duration = (samples.len() as f64 * 500. / rate).round() as usize;
     let frame = (rate / 100.).floor().max(1.) as usize * 2;
     let mut pauses: Vec<(usize, usize)> = Vec::new();
@@ -309,8 +309,9 @@ impl Mix {
         t: f32,
         speed: f32,
         gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        bounds: Option<(f32, f32)>,
     ) -> Result<Option<cpal::Stream>> {
-        self.output(t, speed, gain, None)
+        self.output(t, speed, gain, None, bounds)
     }
     pub(crate) fn audition(
         root: &Path,
@@ -324,7 +325,7 @@ impl Mix {
         if cursor.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX {
             return Ok(None);
         }
-        mix.output(0., 1., gain, Some(cursor))
+        mix.output(0., 1., gain, Some(cursor), None)
     }
     fn output(
         self,
@@ -332,6 +333,7 @@ impl Mix {
         speed: f32,
         gain: Arc<std::sync::atomic::AtomicU32>,
         cursor: Option<Arc<std::sync::atomic::AtomicU32>>,
+        bounds: Option<(f32, f32)>,
     ) -> Result<Option<cpal::Stream>> {
         if self.0.is_empty() {
             return Ok(None);
@@ -342,13 +344,13 @@ impl Mix {
         let config = device.default_output_config()?;
         let stream = match config.sample_format() {
             cpal::SampleFormat::F32 => {
-                self.stream::<f32>(&device, &config.into(), t, speed, gain, cursor)?
+                self.stream::<f32>(&device, &config.into(), t, speed, gain, cursor, bounds)?
             }
             cpal::SampleFormat::I16 => {
-                self.stream::<i16>(&device, &config.into(), t, speed, gain, cursor)?
+                self.stream::<i16>(&device, &config.into(), t, speed, gain, cursor, bounds)?
             }
             cpal::SampleFormat::U16 => {
-                self.stream::<u16>(&device, &config.into(), t, speed, gain, cursor)?
+                self.stream::<u16>(&device, &config.into(), t, speed, gain, cursor, bounds)?
             }
             _ => bail!("不支持当前音频设备格式"),
         };
@@ -363,7 +365,11 @@ impl Mix {
         speed: f32,
         gain: std::sync::Arc<std::sync::atomic::AtomicU32>,
         cursor: Option<Arc<std::sync::atomic::AtomicU32>>,
+        bounds: Option<(f32, f32)>,
     ) -> Result<cpal::Stream> {
+        let bounds = bounds
+            .filter(|(a, b)| b > a)
+            .map(|(a, b)| (a as f64 / 1000., b as f64 / 1000.));
         let mut last = u32::MAX;
         let mut age = 1.0_f64;
         let channels = cfg.channels as usize;
@@ -384,6 +390,11 @@ impl Mix {
                     }
                 }
                 for frame in out.chunks_mut(channels) {
+                    if let Some((a, b)) = bounds
+                        && t >= b
+                    {
+                        t = a + (t - a).rem_euclid(b - a);
+                    }
                     let lr = if cursor.is_none() {
                         self.sample(t)
                     } else if age >= 0.040 {
@@ -471,7 +482,7 @@ pub fn export(
         let same_ratio = source.0 * h == source.1 * w;
         let pipe = if same_ratio { source } else { (w, h) };
         if !same_ratio {
-            r.deferred_subtitle = Some(String::new());
+            r.deferred_subtitle = Some((String::new(), V::Null));
         }
         let mut overlay = SubtitleOverlay::default();
         let mut cmd = encoder::command(pipe.0, pipe.1, fps)?;
@@ -512,10 +523,12 @@ pub fn export(
                 r.draw_scene(root, p, &scenes[index], ms - start, false);
                 ensure!(r.warning.is_empty(), "{}", r.warning);
                 let pixels = fit_frame(r.pixels()?, source, pipe, settings.fit)?;
-                if let Some(text) = r.deferred_subtitle.as_deref().filter(|s| !s.is_empty()) {
+                if let Some((text, style)) =
+                    r.deferred_subtitle.as_ref().filter(|s| !s.0.is_empty())
+                {
                     let mut frame =
                         image::RgbaImage::from_raw(w, h, pixels).context("字幕画幅尺寸异常")?;
-                    overlay.paint(&mut frame, &scenes[index]["aaSubtitles"], text);
+                    overlay.paint(&mut frame, style, text);
                     input.write_all(frame.as_raw())?;
                 } else {
                     input.write_all(&pixels)?;

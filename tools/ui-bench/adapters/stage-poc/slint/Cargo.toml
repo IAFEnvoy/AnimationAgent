@@ -1,0 +1,17 @@
+[package]
+name = "aa-stage-poc-slint"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "stage-poc-slint"
+path = "src/main.rs"
+
+[dependencies]
+aa-stage-poc-common = { path = "../common" }
+animation-agent = { path = "../../../../../crates/app" }
+anyhow = "1"
+serde_json = "1"
+pollster = "1"
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "compat-1-2", "unstable-wgpu-30", "renderer-femtovg-wgpu"] }

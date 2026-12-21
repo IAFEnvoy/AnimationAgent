@@ -1,0 +1,6 @@
+stress=false tree=1000 clips=500 duration_ms=1203365 messages=200 paragraphs=1000
+stress=true tree=10000 clips=5000 duration_ms=12027657 messages=2000 paragraphs=10000
+frame 0 fnv32=f9f67a5f
+frame 1 fnv32=2a34d1df
+frame 2 fnv32=a503d05f
+frame 3 fnv32=00bd93df

@@ -6,6 +6,7 @@ mod effects;
 mod engine;
 mod project;
 mod render;
+pub use render::stage;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +18,7 @@ use project::{document, editor, package};
 use std::path::Path;
 pub mod bridge;
 pub mod services;
-fn run(args: Vec<String>) -> Result<()> {
+pub fn run(args: Vec<String>) -> Result<()> {
     let mode = args.first().map(String::as_str).unwrap_or("desktop");
     let project = || {
         args.get(1)
@@ -30,6 +31,10 @@ fn run(args: Vec<String>) -> Result<()> {
             args.get(2).map(String::as_str).unwrap_or("17863").parse()?,
         ),
         "desktop" => desktop::start(args.get(1)),
+        "import-screenplay" => desktop::start_import(
+            project()?,
+            Path::new(args.get(2).context("需要 .aascript 剧本设计路径")?),
+        ),
         "import-info" => {
             let batch = project::imports::Batch::load(vec![project()?.to_owned()], false)?;
             println!(
@@ -113,7 +118,7 @@ fn run(args: Vec<String>) -> Result<()> {
             desktop::start(args.first())
         }
         _ => bail!(
-            "desktop | desktop-http | new | share | estimate | extract | pack | import-info | audio-info | export | mcp-editor | mcp-agent | mcp-source | mcp-http | agent"
+            "desktop | desktop-http | import-screenplay | new | share | estimate | extract | pack | import-info | audio-info | export | mcp-editor | mcp-agent | mcp-source | mcp-http | agent"
         ),
     }
 }

@@ -2,6 +2,9 @@ mod merge;
 mod plugin;
 mod project;
 mod render;
+mod screenplay_import;
+#[cfg(feature = "smoke-sp04")]
+mod sp04_fixtures;
 mod storage;
 mod timeline;
 mod transforms;

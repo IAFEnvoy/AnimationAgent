@@ -28,14 +28,16 @@ try {
     Write-Host "文件一致 $($manifest.Count)"
     $env:LOCALAPPDATA=Join-Path $work 'user'
     $env:ANIMATION_AGENT_SMOKE='1'
-    foreach ($required in 'aa_infer.exe','onnxruntime.dll','models.json') {
+    foreach ($required in 'aa_screenplay.exe','aa_infer.exe','onnxruntime.dll','models.json') {
         if (!(Test-Path -LiteralPath (Join-Path $dest $required) -PathType Leaf)) {throw "AI 组件缺失 $required"}
     }
     if (Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Extension -in '.onnx','.gguf','.safetensors','.pth') { throw '安装包不应包含模型权重' }
+    Invoke-CheckedProcess (Join-Path $dest 'aa_screenplay.exe') '--version'
     $app=Join-Path $dest 'animation-agent.exe'
-    foreach ($module in 'editor','agent','project','audio','typography','import') {
+    foreach ($module in 'agent','project','audio','typography','import') {
         if (!(Test-Path -LiteralPath "$dest\aa_$module.dll" -PathType Leaf)) { throw "模块缺失 $module" }
     }
+    if (Test-Path -LiteralPath "$dest\aa_editor.dll") { throw "安装包包含旧编辑器 DLL" }
     if (Test-Path -LiteralPath "$dest\aa_render.dll") { throw "安装包包含旧渲染 DLL" }
     $fixture=Join-Path $dest 'examples\animate-advanced'
     $report=& $app import-info $fixture | ConvertFrom-Json

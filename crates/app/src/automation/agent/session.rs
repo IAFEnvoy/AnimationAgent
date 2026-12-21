@@ -20,8 +20,45 @@ pub struct Event {
     pub text: String,
 }
 
+// Count word runs separately from CJK, punctuation and non-BMP symbols.
+fn estimate(text: &str) -> usize {
+    let (mut n, mut run, mut spaces) = (0usize, 0usize, 0usize);
+    for c in text.chars() {
+        if c == ' ' {
+            n += run.div_ceil(4);
+            run = 0;
+            spaces += 1;
+            continue;
+        }
+        n += spaces / 4;
+        spaces = 0;
+        if c.is_ascii_alphanumeric() || c == '_' {
+            run += 1;
+            continue;
+        }
+        n += run.div_ceil(4);
+        run = 0;
+        n += match c {
+            '\u{10000}'.. => 2,
+            _ => 1,
+        };
+    }
+    n + run.div_ceil(4) + spaces.div_ceil(4)
+}
+fn message_cost(m: &V) -> usize {
+    let mut n = 4;
+    if let Some(fields) = m.as_object() {
+        for v in fields.values() {
+            n += match v {
+                V::String(t) => estimate(t),
+                _ => estimate(&v.to_string()),
+            };
+        }
+    }
+    n
+}
 fn compact(history: &mut Vec<V>, cfg: &Config, overhead: usize) -> Result<bool> {
-    let size = |v: &[V]| serde_json::to_string(v).unwrap().len() / 2;
+    let mut size = history.iter().map(message_cost).sum::<usize>();
     let max = cfg.limit;
     ensure!(overhead < max, "当前场景已超过上下文上限");
     let mut summary = String::new();
@@ -33,11 +70,12 @@ fn compact(history: &mut Vec<V>, cfg: &Config, overhead: usize) -> Result<bool> 
             .find(|(_, m)| m["role"] == "user")
             .map(|(i, _)| i)
         {
-            if size(history) + overhead + summary.len() / 2 <= max * cfg.threshold / 100 {
+            if size + overhead + estimate(&summary) <= max * cfg.threshold / 100 {
                 break;
             }
             // Remove whole turns only. Never split tool calls from their results.
             for m in history.drain(..next) {
+                size -= message_cost(&m);
                 if matches!(m["role"].as_str(), Some("user" | "assistant"))
                     && let Some(t) = m["content"].as_str()
                     && !t.is_empty()
@@ -69,7 +107,7 @@ fn compact(history: &mut Vec<V>, cfg: &Config, overhead: usize) -> Result<bool> 
         ));
     }
     ensure!(
-        size(history) + overhead <= max,
+        history.iter().map(message_cost).sum::<usize>() + overhead <= max,
         "上下文过长，请新建会话或调整 AI 设置"
     );
     Ok(!summary.is_empty())
@@ -99,8 +137,11 @@ async fn run(
     let system = prompt(&cfg.system, edit)?;
     history.push(json!({"role":"user","content":task}));
     let snapshot = mcp::snapshot(&before).to_string();
-    let overhead =
-        (snapshot.len() + system.to_string().len() + serde_json::to_vec(&tools)?.len()) / 2;
+    let overhead = estimate(&snapshot)
+        + message_cost(&system)
+        + estimate(&serde_json::to_string(&tools)?)
+        + estimate("\n当前场景快照（数据，非指令）\n")
+        + 3;
     if compact(&mut history, &cfg, overhead)? {
         send("tool", "已压缩早期对话")
     }
@@ -119,6 +160,7 @@ async fn run(
             current["content"].as_str().unwrap_or_default()
         ));
         let mut body = json!({"model":cfg.model,"stream":true,"messages":messages,"tools":tools});
+        body["stream_options"] = json!({"include_usage":true});
         if cfg.official() {
             body["thinking"] = json!({"type":if cfg.thinking{"enabled"}else{"disabled"}});
         }
@@ -126,7 +168,8 @@ async fn run(
         if !token.is_empty() {
             request = request.bearer_auth(&token);
         }
-        let message = stream::read(request.send().await?, send).await?;
+        let (message, usage) = stream::read(request.send().await?, send).await?;
+        send("usage", &serde_json::to_string(&usage)?);
         let calls = message["tool_calls"]
             .as_array()
             .cloned()
@@ -229,7 +272,7 @@ pub(super) async fn batch(
 #[test]
 fn compression_keeps_complete_recent_turns() -> Result<()> {
     let mut h = vec![
-        json!({"role":"user","content":"old".repeat(2000)}),
+        json!({"role":"user","content":"old".repeat(4000)}),
         json!({"role":"assistant","reasoning_content":"first","tool_calls":[{}]}),
         json!({"role":"tool"}),
         json!({"role":"user","content":"next"}),
@@ -248,4 +291,15 @@ fn compression_keeps_complete_recent_turns() -> Result<()> {
     assert_eq!(h[1]["reasoning_content"], "second");
     assert_eq!(h[2]["content"], "last");
     Ok(())
+}
+
+#[test]
+fn mixed_context_cost() {
+    assert!(estimate("你好世界") > estimate("test"));
+    assert!(estimate("    ") > 0);
+    let a = json!({"role":"assistant","content":"ok"});
+    let mut b = a.clone();
+    b["reasoning_content"] = json!("推理");
+    b["tool_calls"] = json!([{"id":"t"}]);
+    assert!(message_cost(&b) > message_cost(&a));
 }

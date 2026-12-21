@@ -1,3 +1,5 @@
+mod cutout;
+pub(super) mod recording;
 use crate::ai::{Model, Provider, catalog};
 use crate::api::{PLATFORMS, Profile, Settings};
 use egui::{Color32, Ui};
@@ -26,7 +28,9 @@ pub(crate) struct Center {
     url: String,
     wav: Option<std::path::PathBuf>,
     transcript: String,
-    transcribing: Option<JoinHandle<anyhow::Result<String>>>,
+    transcribing: Option<JoinHandle<anyhow::Result<recording::Source>>>,
+    recording: recording::Editor,
+    matte: Option<JoinHandle<anyhow::Result<String>>>,
     load_error: bool,
     task: Option<Task>,
     message: String,
@@ -79,7 +83,7 @@ impl Center {
             ui.add(egui::DragValue::new(voice).prefix("默认音色 ID "));
         }
     }
-    pub fn show(&mut self, ui: &Ui) -> bool {
+    pub fn show(&mut self, ui: &Ui, doc: &mut super::Document) -> bool {
         if !self.open {
             return false;
         }
@@ -91,10 +95,23 @@ impl Center {
         }
         if self.task.as_ref().is_some_and(|t| t.handle.is_finished()) {
             self.message = match self.task.take().unwrap().handle.join() {
-                Ok(Ok(())) => "SHA256 校验通过，可选择本地配音".into(),
+                Ok(Ok(())) => "SHA256 校验通过，模型可用".into(),
                 Ok(Err(e)) => format!("{e:#}"),
                 Err(_) => "安装线程异常".into(),
             };
+        }
+        if let Some(task) = &self.matte {
+            if task.is_finished() {
+                self.message = match self.matte.take().unwrap().join() {
+                    Ok(Ok(msg)) => msg,
+                    Ok(Err(e)) => format!("抠图失败：{e:#}"),
+                    Err(_) => "抠图线程中断".into(),
+                };
+            } else {
+                self.message = "CPU 正在抠图…".into();
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(150));
+            }
         }
         let modal = egui::Modal::new(egui::Id::unique("ai-center"))
             .frame(
@@ -123,7 +140,7 @@ impl Center {
                         egui::ScrollArea::vertical()
                             .id_salt("defaults")
                             .max_height(h)
-                            .show(ui, |ui| self.defaults(ui));
+                            .show(ui, |ui| self.defaults(ui,doc));
                     });
                     ui.add_sized([1., h], egui::Separator::default().vertical());
                     ui.vertical(|ui| {
@@ -213,11 +230,11 @@ impl Center {
                                         ui.horizontal_wrapped(|ui| {
                                             ui.hyperlink_to(&m.repo, m.url());
                                             ui.weak(&m.license);
-                                            if m.adapter != "vits-zh" {
+                                            if !matches!(m.adapter.as_str(),"vits-zh"|"modnet") {
                                                 ui.weak("候选 · 未适配");
                                             }
                                         });
-                                        if m.adapter == "vits-zh"
+                                        if matches!(m.adapter.as_str(),"vits-zh"|"modnet")
                                             && let Ok(dir) = m.dir()
                                         {
                                             let total = m.files.iter().map(|a| a.size).sum::<u64>();
@@ -241,7 +258,8 @@ impl Center {
                                             None
                                         };
                                         let verify = ui.button("校验目录").clicked();
-                                        if ui
+                                        if m.adapter=="modnet" && ui.add_enabled(ready && self.matte.is_none(),egui::Button::new("选择图片抠图…")).clicked(){self.matte=cutout::start(m.clone());}
+                                        if m.adapter=="vits-zh" && ui
                                             .add_enabled(ready, egui::Button::new("选为配音"))
                                             .clicked()
                                         {
@@ -487,7 +505,7 @@ impl Center {
         }
         id == "http" || (id.is_empty() && matches!(self.provider, Provider::Http))
     }
-    fn defaults(&mut self, ui: &mut Ui) {
+    fn defaults(&mut self, ui: &mut Ui, doc: &mut super::Document) {
         ui.strong("默认服务");
         ui.add_space(12.);
         ui.label("语音合成");
@@ -616,36 +634,47 @@ impl Center {
             {
                 let url = self.url.clone();
                 self.transcript.clear();
-                self.transcribing = Some(std::thread::spawn(move || p.transcribe(url, file)));
+                self.recording = Default::default();
+                self.transcribing = Some(std::thread::spawn(move || {
+                    recording::recognize(p, url, file)
+                }));
             }
-            if let Some(t) = &self.transcribing {
-                if t.is_finished() {
-                    match self.transcribing.take().unwrap().join() {
-                        Ok(Ok(text)) => self.transcript = text,
-                        Ok(Err(e)) => self.message = format!("{e:#}"),
-                        Err(_) => self.message = "转写任务中断".into(),
+        }
+        if let Some(t) = &self.transcribing {
+            if t.is_finished() {
+                match self.transcribing.take().unwrap().join() {
+                    Ok(Ok(src)) => {
+                        self.transcript = src.text.clone();
+                        self.recording.source = Some(src);
                     }
-                } else {
-                    ui.spinner();
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(200));
+                    Ok(Err(e)) => self.message = format!("{e:#}"),
+                    Err(_) => self.message = "转写任务中断".into(),
                 }
+            } else {
+                ui.spinner();
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(200));
             }
-            if !self.transcript.is_empty() {
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.transcript).desired_width(f32::INFINITY),
-                );
-                if ui.button("复制文本").clicked() {
-                    ui.ctx().copy_text(self.transcript.clone());
-                }
+        }
+        if self.recording.source.is_some() {
+            ui.add(egui::TextEdit::multiline(&mut self.transcript).desired_width(f32::INFINITY));
+            if ui.button("复制文本").clicked() {
+                ui.ctx().copy_text(self.transcript.clone());
             }
         }
         ui.separator();
+        ui.strong("录音生成台词 · 逐字对齐");
+        self.recording.ui(
+            ui,
+            doc,
+            &mut self.transcript,
+            &mut self.message,
+            self.transcribing.is_none(),
+        );
+        ui.weak("智能抠图：右侧模型列表 → MODNet → 选择图片抠图");
+        ui.separator();
         ui.strong("更多 AI 能力");
         for (name, description) in [
-            ("录音生成台词与字幕", "将识别文本写回剧本和字幕轨"),
-            ("智能抠图", "将人物图片转换成透明素材"),
-            ("精确字幕对齐", "逐字字幕及动作触发"),
             ("人声分离", "从已有视频提取对白"),
             ("音频降噪", "清理录音噪声"),
             ("图片超分辨率", "修复低清素材"),

@@ -3,6 +3,16 @@
 version = 4
 
 [[package]]
+name = "aa-agent-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libloading 0.8.9",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aa-animate-core"
 version = "0.1.0"
 dependencies = [
@@ -17,10 +27,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "aa-typed-xml"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "roxmltree",
+ "serde_json",
+]
+
+[[package]]
 name = "aa_agent"
 version = "0.1.0"
 dependencies = [
+ "aa-agent-api",
  "animation-agent",
+ "anyhow",
+ "screenplay-core",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -29,13 +55,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "symphonia 0.5.5",
-]
-
-[[package]]
-name = "aa_editor"
-version = "0.1.0"
-dependencies = [
- "animation-agent",
 ]
 
 [[package]]
@@ -50,6 +69,7 @@ name = "aa_infer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "ort",
  "serde_json",
 ]
@@ -376,7 +396,9 @@ dependencies = [
 name = "animation-agent"
 version = "0.1.0"
 dependencies = [
+ "aa-agent-api",
  "aa-animate-core",
+ "aa-typed-xml",
  "anyhow",
  "base64 0.22.1",
  "bytemuck",
@@ -404,6 +426,7 @@ dependencies = [
  "rfd",
  "roxmltree",
  "rusqlite",
+ "screenplay-core",
  "serde",
  "serde_json",
  "sha2",
@@ -413,6 +436,7 @@ dependencies = [
  "tiny-skia",
  "tokio",
  "wgpu",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
  "zeno",
@@ -693,6 +717,15 @@ name = "cfg_aliases"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "cgl"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ced0551234e87afee12411d535648dd89d2e7f34c78b753395567aff3d447ff"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "chrono"
@@ -1322,6 +1355,10 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "egui_glow",
+ "glow",
+ "glutin",
+ "glutin-winit",
  "image",
  "js-sys",
  "log",
@@ -1427,6 +1464,19 @@ dependencies = [
  "egui",
  "paste",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "egui_glow"
+version = "0.38.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a0b25f3049f3c6a8dd5b5ed60276e3e8d2f0b36835bdecd5d68c1ed0fa245e7"
+dependencies = [
+ "bytemuck",
+ "egui",
+ "glow",
+ "log",
+ "profiling",
 ]
 
 [[package]]
@@ -1866,6 +1916,50 @@ dependencies = [
  "slotmap",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "glutin"
+version = "0.32.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12124de845cacfebedff80e877bb37b5b75c34c5a4c89e47e1cdd67fb6041325"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg_aliases",
+ "cgl",
+ "dispatch2",
+ "glutin_egl_sys",
+ "glutin_wgl_sys",
+ "libloading 0.8.9",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-foundation 0.3.2",
+ "once_cell",
+ "raw-window-handle",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "glutin-winit"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85edca7075f8fc728f28cb8fbb111a96c3b89e930574369e3e9c27eb75d3788f"
+dependencies = [
+ "cfg_aliases",
+ "glutin",
+ "raw-window-handle",
+ "winit",
+]
+
+[[package]]
+name = "glutin_egl_sys"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c4680ba6195f424febdc3ba46e7a42a0e58743f2edb115297b86d7f8ecc02d2"
+dependencies = [
+ "gl_generator",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2918,6 +3012,7 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
 ]
@@ -3948,6 +4043,39 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "screenplay"
+version = "0.1.0"
+dependencies = [
+ "aa-agent-api",
+ "anyhow",
+ "eframe",
+ "egui",
+ "egui-elegance",
+ "png",
+ "rfd",
+ "rusqlite",
+ "screenplay-core",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "screenplay-core"
+version = "0.1.0"
+dependencies = [
+ "aa-agent-api",
+ "aa-typed-xml",
+ "anyhow",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "zip 2.6.1",
+]
 
 [[package]]
 name = "sctk-adwaita"

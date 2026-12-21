@@ -89,6 +89,25 @@ impl Typography {
         let span = (w as f32 * cos.abs() + h as f32 * sine.abs()).max(1.);
         let last = passes.len() - 1;
         for (index, (dx, dy, c)) in passes.into_iter().enumerate() {
+            if index == last
+                && let Some(i) = o["_highlight"].as_u64().map(|v| v as usize)
+                && let Some(tail) = content.get(i..)
+                && let Some(c) = tail.chars().next()
+            {
+                let len = c.len_utf8();
+                buf.set_rich_text(
+                    &mut self.system,
+                    [
+                        (&content[..i], attrs.clone()),
+                        (&tail[..len], attrs.clone().color(Color::rgb(255, 204, 55))),
+                        (&tail[len..], attrs.clone()),
+                    ],
+                    &attrs,
+                    Shaping::Advanced,
+                    Some(align),
+                );
+                buf.shape_until_scroll(&mut self.system, false);
+            }
             let gradient = index == last && o["fillType"] == "linear_gradient" && !stops.is_empty();
             let [r, g, b, _] = rgb(c);
             buf.draw(

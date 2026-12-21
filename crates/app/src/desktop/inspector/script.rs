@@ -287,6 +287,7 @@ pub(in crate::desktop) fn script_detail(
         }
     });
     let max = slots(b).len() - 1;
+    let marks=arr(&b["ttsConfig"],"aaCharacters").to_vec();
     let mut remove = None;
     if let Some(actions) = b["actions"].as_array_mut() {
         for (i, a) in actions.iter_mut().enumerate() {
@@ -301,6 +302,13 @@ pub(in crate::desktop) fn script_detail(
                 });
                 if !k.starts_with("camera") && k != "set_scene_structure" {
                     choice(ui, a, "target", "对象", &opts)
+                }
+                if !marks.is_empty(){
+                    let mut pos=a["aaCharacter"].as_u64().map_or(0,|i|i.saturating_add(1) as usize);
+                    if ui.add(DragValue::new(&mut pos).range(0..=marks.len()).prefix("触发字序（0 用槽） ")).changed(){
+                        if pos==0{a.as_object_mut().unwrap().remove("aaCharacter");}else{a["aaCharacter"]=json!(pos-1);}
+                    }
+                    if pos>0 && let Some(m)=marks.get(pos-1){ui.weak(format!("{} · {} ms",st(m,"text"),m["startMs"]));}
                 }
                 let mut start = n(a, "slotIndex", 0.) as usize;
                 if ui
@@ -580,12 +588,43 @@ fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
         }
     }
     ui.separator();
+    let b = &mut d.scene_mut()["script"][idx];
+    if !arr(&b["ttsConfig"], "aaCharacters").is_empty() {
+        let mut show = b["ttsConfig"]["aaHighlight"] == true;
+        if ui.checkbox(&mut show, "逐字高亮").changed() {
+            b["ttsConfig"]["aaHighlight"] = json!(show);
+        }
+    }
     let b = &d.scene()["script"][idx];
     if b["type"] == "action" {
         ui.weak("演出片段不生成字幕");
         return;
     }
     let manual = b["aaSubtitleCues"].is_array();
+    if b["ttsConfig"]["audioPath"].is_string() && !manual {
+        let estimate = ui.button("根据录音停顿估算逐字时间").clicked();
+        let path = if ui.button("精确对齐 · 导入逐字 JSON…").clicked() {
+            rfd::FileDialog::new()
+                .add_filter("逐字时间戳", &["json"])
+                .pick_file()
+        } else {
+            None
+        };
+        if estimate || path.is_some() {
+            let root = d.root().to_owned();
+            if let Err(e) = crate::desktop::models::recording::align_block(
+                &mut d.scene_mut()["script"][idx],
+                &root,
+                path,
+            ) {
+                rfd::MessageDialog::new()
+                    .set_title("对齐失败")
+                    .set_description(e.to_string())
+                    .show();
+            }
+            return;
+        }
+    }
     let timing = if manual {
         None
     } else {
@@ -595,7 +634,11 @@ fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
     let mut cues = subtitles::cues(b, data);
     let dur = duration(b);
     if !manual {
-        ui.strong(if arr(data, "speechSegments").is_empty() {
+        ui.strong(if b["ttsConfig"]["aaAlignment"] == "provided" {
+            "逐字 · 已导入时间戳"
+        } else if b["ttsConfig"]["aaAlignment"] == "estimated" {
+            "逐字 · 估算时间"
+        } else if arr(data, "speechSegments").is_empty() {
             "自动 · 按台词和时长估算"
         } else {
             "自动 · 按配音停顿对齐"

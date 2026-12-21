@@ -5,6 +5,8 @@
 *.anime.*.tmp
 
 *.aaproj.lock
+*.aaproj.open
+*.aascript.lock
 
 assets
 !crates/app/assets/
@@ -12,5 +14,10 @@ crates/app/assets/*
 !crates/app/assets/app.ico
 !crates/app/assets/app.rc
 !crates/app/assets/logo.png
+!crates/screenplay/assets/
+crates/screenplay/assets/*
+!crates/screenplay/assets/app.ico
+!crates/screenplay/assets/app.rc
+!crates/screenplay/assets/logo.png
 vendor
 research

@@ -1,0 +1,17 @@
+[package]
+name = "ui-bench-slint-wgpu"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "slint-wgpu"
+path = "src/main.rs"
+
+[workspace]
+
+[dependencies]
+aa-bench-slint = { path = "../slint-app", features = ["wgpu"] }
+aa-ui-bench = { path = "../.." }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "compat-1-2", "unstable-wgpu-30", "renderer-femtovg-wgpu"] }
+pollster = "1"

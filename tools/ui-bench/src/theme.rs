@@ -1,0 +1,19 @@
+// Frozen from desktop/{workspace_layout,appearance}.rs; logical points and sRGB.
+pub const TOOL_COLUMN_WIDTH: f32 = 42.0;
+pub const TOP_BAR_HEIGHT: f32 = 38.0;
+pub const DOCUMENT_BAR_HEIGHT: f32 = 32.0;
+pub const STATUS_BAR_HEIGHT: f32 = 24.0;
+pub const DEFAULT_LEFT_DOCK_SIZE: f32 = 240.0;
+pub const DEFAULT_RIGHT_DOCK_SIZE: f32 = 300.0;
+pub const DEFAULT_TOP_DOCK_SIZE: f32 = 160.0;
+pub const DEFAULT_BOTTOM_DOCK_SIZE: f32 = 220.0;
+pub const MIN_DOCK_SIZE: f32 = 80.0;
+pub const MAX_DOCK_SIZE: f32 = 4000.0;
+pub const DEFAULT_GROUP_SHARE: f32 = 1.0;
+pub const MIN_GROUP_SHARE: f32 = 0.05;
+pub const MAX_GROUP_SHARE: f32 = 20.0;
+pub const CHROME: [u8; 3] = [41, 44, 50];
+pub const SURFACE: [u8; 3] = [37, 40, 46];
+pub const LINE: [u8; 3] = [23, 25, 29];
+pub const MUTED: [u8; 3] = [172, 181, 194];
+pub const ACCENT: [u8; 3] = [132, 194, 255];

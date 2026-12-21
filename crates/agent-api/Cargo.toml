@@ -1,13 +1,12 @@
 [package]
-name = "aa_editor"
+name = "aa-agent-api"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
 
-[lib]
-crate-type = ["cdylib"]
-path = "src/lib.rs"
-
 [dependencies]
-animation-agent = { path="../../app" }
+anyhow = "1"
+libloading = "0.8.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

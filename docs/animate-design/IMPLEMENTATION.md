@@ -18,7 +18,7 @@
 
 ## 构建与回归
 
-`cargo build --release --locked -p aa_editor -p animation-agent`。AniCraft 固定在 08ab8e5a1a36079f50d9495d9c62e12885091be3，通过 aa-animate-core 链接进现有编辑器，不额外启动 AniCraft 进程。Windows 的 aa_editor.dll 从 22,304,768 增至 53,614,080 字节；文件大小不代表常驻内存。素材会话按需创建，打开在后台执行，当前帧 CPU 渲染和副本保存仍同步执行。
+`cargo build --release --locked -p animation-agent`。AniCraft 固定在 08ab8e5a1a36079f50d9495d9c62e12885091be3，通过 aa-animate-core 链接进现有编辑器，不额外启动 AniCraft 进程。历史版本（合入主 EXE 前）的 aa_editor.dll 从 22,304,768 增至 53,614,080 字节；文件大小不代表常驻内存。素材会话按需创建，打开在后台执行，当前帧 CPU 渲染和副本保存仍同步执行。
 
 `cargo test --locked -p animation-agent -p aa-animate-core --lib -- --test-threads=1`。本地源文件回归使用 AA_SOURCE_FIXTURES（Windows 分号分隔路径），运行 `cargo test --release --locked -p aa-animate-core --lib local_sources -- --ignored`。检查打开、渲染、改图层名、保存和回读，不作像素级保真断言。
 
