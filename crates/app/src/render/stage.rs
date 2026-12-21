@@ -58,6 +58,9 @@ pub struct Stage {
     revision: String,
     render_key: String,
     feedback: bool,
+    video: bool,
+    visible: bool,
+    playback_time: Option<f32>,
 }
 pub struct Request<'a> {
     pub root: &'a Path,
@@ -94,11 +97,17 @@ impl Stage {
             revision: String::new(),
             render_key: String::new(),
             feedback: false,
+            video: false,
+            visible: false,
+            playback_time: None,
         }
     }
     /// Stable for the lifetime of this stage. Rebind when replacing the stage.
     pub fn texture(&self) -> &wgpu::Texture {
         &self.gpu.target
+    }
+    pub fn visible(&self) -> bool {
+        self.visible
     }
     pub fn warning(&self) -> &str {
         &self.gpu.warning
@@ -107,7 +116,7 @@ impl Stage {
         self.preview.as_ref().is_some_and(|w| w.pending)
     }
     pub fn hits(&self) -> &[super::Hit] {
-        &self.gpu.hits
+        if self.visible { &self.gpu.hits } else { &[] }
     }
     pub(crate) fn renderer(&self) -> &Renderer {
         &self.gpu
@@ -125,6 +134,7 @@ impl Stage {
         self.invalidate()
     }
     pub(crate) fn clear_feedback(&mut self, files: bool) {
+        self.invalidate();
         if let Some(w) = &mut self.preview {
             w.clear(files)
         } else if !files {
@@ -132,6 +142,8 @@ impl Stage {
         }
     }
     pub fn invalidate(&mut self) {
+        self.playback_time = None;
+        self.visible = false;
         self.render_key.clear()
     }
     pub fn clear(&mut self) {
@@ -167,8 +179,9 @@ impl Stage {
         let view = self;
         let mut draw_time = None;
         let revision = format!(
-            "{}-{}-{}-{}-{}-{:?}",
+            "{}-{}-{}-{}-{}-{}-{:?}",
             version(s),
+            version(&project["actors"]),
             version(&project["assets"]),
             version(&project["meta"]),
             version(&project["expressions"]),
@@ -177,6 +190,7 @@ impl Stage {
         );
         let changed = view.revision != revision;
         if changed || view.render_key.is_empty() {
+            view.video = super::video::project_has_video(project);
             view.feedback = [
                 s,
                 &project["assets"],
@@ -206,21 +220,33 @@ impl Stage {
             time,
             setup
         );
-        let background = draft.is_some() || view.feedback;
-        let async_display = draft.is_some() || (!setup && path.is_none() && view.feedback);
+        let async_display =
+            draft.is_some() || (!setup && path.is_none() && (view.feedback || view.video));
+        let background = async_display || view.feedback;
         if !background {
             view.preview = None;
         }
-        let mut status = view
-            .preview
-            .as_mut()
-            .map(|w| w.poll(&mut view.gpu))
-            .unwrap_or_default();
-        let waiting = playing
+        // Never upload a queued result after a seek, edit or mode switch. Playback
+        // alone may consume the previous sample while advancing the clock.
+        let new_request = key != view.render_key;
+        let advancing = playing
             && async_display
             && !changed
-            && view.preview.as_ref().is_some_and(|w| w.pending);
-        if key != view.render_key && !waiting {
+            && view.playback_time.is_some_and(|previous| time >= previous);
+        if changed {
+            view.visible = false;
+        }
+        let mut status = Status::default();
+        let mut published = false;
+        if (!new_request || advancing)
+            && let Some(worker) = &mut view.preview
+        {
+            status = worker.poll(&mut view.gpu);
+            published = worker.published;
+            view.visible |= published;
+        }
+        let waiting = advancing && view.pending();
+        if new_request && !waiting {
             if background {
                 if view.preview.is_none() {
                     view.preview = Some(Worker::new(&view.gpu, view.adapter.clone())?);
@@ -230,7 +256,7 @@ impl Stage {
                     &revision,
                     || Scene {
                         root: root.to_owned(),
-                        project: ["meta", "assets", "expressions", "backgrounds"]
+                        project: ["meta", "assets", "expressions", "backgrounds", "actors"]
                             .into_iter()
                             .map(|k| (k.to_owned(), project[k].clone()))
                             .collect::<serde_json::Map<_, _>>()
@@ -256,13 +282,14 @@ impl Stage {
                     view.gpu.draw_scene(root, project, s, time, setup);
                 }
                 draw_time = Some(start.elapsed());
+                view.visible = true;
             }
+            view.playback_time = (playing && async_display).then_some(time);
             view.revision = revision;
             view.render_key = key;
         }
         let pending = view.preview.as_ref().is_some_and(|w| w.pending);
 
-        let published = view.preview.as_ref().is_some_and(|w| w.published);
         let quick = view.preview.as_ref().is_some_and(|w| w.quick);
         let Status {
             busy,
@@ -273,7 +300,7 @@ impl Stage {
         Ok(Outcome {
             pending,
             published,
-            ready: !pending && view.warning().is_empty() && (!async_display || published),
+            ready: !pending && view.visible && view.warning().is_empty() && error.is_empty(),
             quick,
             busy,
             message,
@@ -318,6 +345,92 @@ mod tests {
             stage.invalidate();
             assert!(stage.render(request())?.draw_time.is_some());
         }
+        Ok(())
+    }
+    #[test]
+    fn feedback_seek_switch_and_export_parity() -> Result<()> {
+        use std::time::Instant;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples")
+            .canonicalize()?;
+        let project = crate::package::read(&root.join("post-feedback.aaproj"))?;
+        let scene = &project["episodes"][0]["scenes"][0];
+        let mut other = scene.clone();
+        other["id"] = "second".into();
+        // Odd width forces a padded transfer.
+        let mut export = Renderer::headless(97, 55)?;
+        let mut stage = Stage::new(
+            &export.device,
+            &export.queue,
+            String::new(),
+            Layout {
+                aspect: 97. / 55.,
+                pixels: [97, 55],
+            },
+        );
+        let texture = stage.texture().clone();
+        let request = |scene, time, playing| Request {
+            root: &root,
+            project: &project,
+            scene,
+            time,
+            playing,
+            setup: false,
+        };
+        stage.render(request(scene, 18000., false))?;
+        for i in 0..32 {
+            let outcome = stage.render(request(
+                if i % 2 == 0 { &other } else { scene },
+                (i * 439) as f32,
+                false,
+            ))?;
+            assert!(
+                outcome.pending
+                    && !outcome.published
+                    && !stage.visible()
+                    && stage.hits().is_empty()
+            );
+        }
+        for (index, (s, time)) in [(&other, 400.), (&other, 80.), (scene, 240.), (scene, 0.)]
+            .into_iter()
+            .enumerate()
+        {
+            let start = Instant::now();
+            loop {
+                let result = stage.render(request(s, time, true))?;
+                assert!(result.error.is_empty(), "{}", result.error);
+                if result.ready {
+                    assert!(result.published);
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "{}",
+                    result.message
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(stage.texture(), &texture);
+            let cached = stage.render(request(s, time, true))?;
+            assert!(cached.ready && !cached.published);
+            export.draw_scene(&root, &project, s, time, false);
+            let expected = export.pixels()?;
+            let actual = stage.gpu.pixels()?;
+            assert!(expected == actual, "sample {index}");
+            for fit in [
+                crate::media::Fit::Pad,
+                crate::media::Fit::Crop,
+                crate::media::Fit::Blur,
+            ] {
+                let resize = |pixels| crate::media::fit_frame(pixels, (97, 55), (64, 64), fit);
+                assert!(resize(expected.clone())? == resize(actual.clone())?);
+            }
+        }
+        stage.clear_feedback(false);
+        assert!(!stage.visible());
+        assert!(stage.render(request(scene, 0., false))?.pending);
+        stage.clear();
+        assert!(!stage.pending() && !stage.visible());
         Ok(())
     }
     #[test]

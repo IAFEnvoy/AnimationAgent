@@ -78,6 +78,8 @@ struct Session {
     usage: Usage,
     #[serde(skip)]
     work: bool,
+    #[serde(skip)]
+    attach_frame: bool,
     turns: Vec<Turn>,
     histories: HashMap<String, Vec<V>>,
     #[serde(skip)]
@@ -104,6 +106,68 @@ struct Row {
     thinking: String,
     tools: Vec<String>,
     answer: String,
+    #[serde(skip)]
+    question: Option<agent::questions::Question>,
+    #[serde(skip)]
+    question_draft: String,
+    #[serde(skip)]
+    question_error: String,
+}
+impl Row {
+    fn clear_question(&mut self) {
+        self.question = None;
+        self.question_draft.clear();
+        self.question_error.clear();
+    }
+
+    fn question_ui(&mut self, ui: &mut Ui) {
+        let Some(question) = &self.question else {
+            return;
+        };
+        let mut reply = None;
+        ui.group(|ui| {
+            ui.label(R::new("等待你的回答").strong());
+            ui.add(e::Label::new(&question.prompt.question).wrap());
+            for option in &question.prompt.options {
+                if ui.add(e::Button::new(option).wrap()).clicked() {
+                    reply = Some(option.clone());
+                }
+            }
+            ui.add(
+                e::TextEdit::multiline(&mut self.question_draft)
+                    .desired_width(ui.available_width())
+                    .desired_rows(2)
+                    .char_limit(2000)
+                    .hint_text("或输入自己的回答"),
+            );
+            if ui
+                .add_enabled(
+                    !self.question_draft.trim().is_empty(),
+                    e::Button::new("提交回答"),
+                )
+                .clicked()
+            {
+                reply = Some(self.question_draft.clone());
+            }
+            ui.weak("回答会发给当前模型，不改变权限。可用下方的停止按钮取消整批任务。");
+            if !self.question_error.is_empty() {
+                ui.colored_label(C::LIGHT_RED, &self.question_error);
+            }
+        });
+        if let Some(reply) = reply {
+            match crate::bridge::invoke("agent", 5, &(question.id, &reply), |_, _| Ok(())) {
+                Ok(()) => {
+                    self.tools.push(format!(
+                        "Agent 提问：{}\n你的回答：{}",
+                        question.prompt.question,
+                        reply.trim()
+                    ));
+                    self.clear_question();
+                }
+                Err(err) => self.question_error = err.to_string(),
+            }
+        }
+    }
 }
 enum Update {
     Tick,
@@ -153,6 +217,9 @@ impl Chat {
         &mut self.sessions[self.active]
     }
     fn finish(&mut self, result: Result<Vec<Reply>>, doc: &mut Document) -> Result<usize> {
+        for row in &mut self.current().turns.last_mut().unwrap().replies {
+            row.clear_question();
+        }
         let replies = result?;
         let s = self.current();
         let t = s.turns.last_mut().unwrap();
@@ -204,11 +271,20 @@ impl Chat {
     fn failed(&mut self, message: String) {
         self.rx = None;
         let turn = self.current().turns.last_mut().unwrap();
+        for row in &mut turn.replies {
+            row.clear_question();
+        }
         turn.note = message;
         turn.failed = true;
         self.persist();
     }
-    fn send(&mut self, doc: &Document, ids: &BTreeSet<String>) -> Result<()> {
+    fn send(
+        &mut self,
+        doc: &Document,
+        ids: &BTreeSet<String>,
+        time: f32,
+        setup: bool,
+    ) -> Result<()> {
         ensure!(self.config_error.is_empty(), "请先修复 AI 配置");
         self.cfg.endpoint()?;
         self.cfg.token()?;
@@ -220,12 +296,23 @@ impl Chat {
         let s = self.current();
         let task = s.draft.trim().to_owned();
         ensure!(!task.is_empty(), "请输入问题或任务");
+        let attachment = if s.attach_frame {
+            ensure!(
+                targets.len() == 1 && targets.contains(id(doc.scene())?),
+                "附图仅支持当前场景，请切换到仅当前场景"
+            );
+            let permit = crate::mcp::http::RenderPermit::acquire()?;
+            Some((doc.p.clone(), doc.root().to_owned(), permit))
+        } else {
+            None
+        };
         let mut inputs = vec![];
         let mut rows = vec![];
         for key in targets {
             let before = scene(&doc.p, &key)?;
             inputs.push(Input {
                 before: before.clone(),
+                image: None,
                 task: task.clone(),
                 history: s.histories.get(&key).cloned().unwrap_or_default(),
             });
@@ -235,6 +322,7 @@ impl Chat {
                 ..Default::default()
             });
         }
+        s.attach_frame = false;
         s.draft.clear();
         s.turns.push(Turn {
             task,
@@ -251,7 +339,17 @@ impl Chat {
         std::thread::spawn(move || {
             let run = || -> Result<Vec<Reply>> {
                 let mut result = None;
-                crate::bridge::invoke("agent", 2, &(inputs, cfg), |tag, data| {
+                if let Some((project, root, _permit)) = attachment {
+                    let input = &mut inputs[0];
+                    input.image = Some(crate::mcp::agent_frame(
+                        &project,
+                        &root,
+                        &input.before,
+                        time,
+                        setup,
+                    )?);
+                }
+                crate::bridge::invoke("agent", 4, &(inputs, cfg), |tag, data| {
                     match tag {
                         0 => result = Some(serde_json::from_slice(data)?),
                         1 => tx
@@ -392,6 +490,10 @@ impl Studio {
                         "answer" => row.answer.push_str(&ev.text),
                         "thinking" => row.thinking.push_str(&ev.text),
                         "tool" => row.tools.push(ev.text),
+                        "question" => match serde_json::from_str(&ev.text) {
+                            Ok(question) => row.question = Some(question),
+                            Err(err) => row.tools.push(format!("无法显示 Agent 提问：{err}")),
+                        },
                         _ => {}
                     }
                 }
@@ -526,8 +628,9 @@ impl Studio {
                     }
                 }
             }
-            for (i, t) in session.turns.iter().enumerate() {
-                let pending = busy && i + 1 == session.turns.len();
+            let turn_count = session.turns.len();
+            for (i, t) in session.turns.iter_mut().enumerate() {
+                let pending = busy && i + 1 == turn_count;
                 ui.add_space(6.);
                 e::Frame::new()
                     .fill(C::from_rgb(43, 66, 94))
@@ -536,7 +639,7 @@ impl Studio {
                     .show(ui, |ui| {
                         ui.add(e::Label::new(&t.task).wrap().selectable(true));
                     });
-                for (j, r) in t.replies.iter().enumerate() {
+                for (j, r) in t.replies.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.colored_label(LILAC, "助手");
                         ui.add(e::Label::new(R::new(&r.title).small().weak()).truncate());
@@ -569,6 +672,7 @@ impl Studio {
                     if !r.answer.is_empty() {
                         answer(ui, &r.answer);
                     }
+                    r.question_ui(ui);
                 }
                 if pending {
                     ui.horizontal(|ui| {
@@ -609,7 +713,9 @@ impl Studio {
             format!("已选 {} 个场景", self.targets.len())
         };
         ui.add_enabled_ui(!locked, |ui| {
-            ui.menu_button("＋ 引用", |ui| {
+            ui.menu_button(if chat.current().attach_frame{"已附当前帧 · 本次发送"}else{"＋ 引用"}, |ui| {
+                ui.checkbox(&mut chat.current().attach_frame,"本次向模型发送当前帧").on_hover_text("仅当前场景，按发送时的播放头合成，不含未应用的草稿。需支持图片的模型，可能额外计费。图片不写入对话历史。");
+                ui.separator();
                 for (label, text) in super::assist::references(&self.doc, self.time) {
                     if ui.button(label).on_hover_text(&text).clicked() {
                         let draft = &mut chat.current().draft;
@@ -767,7 +873,7 @@ impl Studio {
         ui.add(e::Label::new(R::new(if work{"修改自动应用 · Ctrl+Z 撤销 · 可能计费"}else{"只读对话 · 发送场景与上下文 · 可能计费"}).small().weak()).truncate()).on_hover_text("将发送所选场景和相关对话，可能产生费用。对话仅在当前工程窗口保留。Enter 发送，Shift+Enter 换行。");
         if send && !locked && !chat.current().draft.trim().is_empty() {
             chat.error.clear();
-            if let Err(e) = chat.send(&self.doc, &self.targets) {
+            if let Err(e) = chat.send(&self.doc, &self.targets, self.time, self.setup) {
                 chat.error = e.to_string();
                 self.notices.error(&chat.error);
             }

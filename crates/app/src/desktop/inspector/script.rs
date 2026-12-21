@@ -257,322 +257,15 @@ pub(in crate::desktop) fn script_detail(
         .transpose()?;
     }
     ui.push_id(st(b, "id").to_owned(), |ui| {
-    section(ui, "动作与运镜", false, |ui| {
-    let obj = objs.iter().find(|o| o["id"] == selected);
-    ui.horizontal_wrapped(|ui|{
-        for (kind,name) in [("set_transform","定位"),("tween_transform","补间"),("set_visual","显隐"),("set_mask","遮罩"),("set_composite","组合模式"),("set_scene_structure","改组"),("set_light","切换灯光"),("set_screen_effect","切换转场"),("camera_move","运镜"),("camera_cut","切镜"),("camera_shake","震屏"),("camera_follow","跟随"),("set_text","换字"),("tween_text","文字渐变"),("set_text_reveal","打字"),("set_lifecycle","出生 / 消失"),("set_anim","动画"),("set_material","换素材"),("set_audio","音效"),("tween_light","灯光"),("tween_screen_effect","转场")]{
-            let camera=kind.starts_with("camera");let duration=kind.starts_with("tween")||matches!(kind,"camera_move"|"camera_shake"|"camera_follow");
-            if ui.add_enabled(obj.is_some()||camera,egui::Button::new(name)).clicked(){
-                let params=match kind{
-                    "camera_move"|"camera_cut"=>json!({"x":cam["x"],"y":cam["y"],"zoom":cam["zoom"]}),
-                    "camera_shake"=>json!({"intensity":12,"frequency":12,"decay":true}),
-                    "camera_follow"=>json!({"followTarget":selected}),
-                    "set_mask"=>json!({"shape":"ellipse"}),
-                    "set_composite"=>json!({"compositeMode":"entity"}),
-                    "set_scene_structure"=>json!({"operations":[{"id":uid(),"kind":"reparent","objectIds":[selected],"parentId":null}]}),
-                    "set_visual"=>json!({"visible":false}),
-                    "set_text"=>json!({"content":"文字"}),
-                    "set_anim"=>json!({"animations":[{"animName":obj.and_then(|o|o["animations"].as_object()?.values().next()).map(|a|st(a,"name")).unwrap_or(""),"action":"play"}]}),
-                    "set_text_reveal"=>json!({"action":"play","mode":"typewriter"}),
-                    "tween_text"=>json!({"color":"#ffffff","fontSize":56}),
-                    "set_lifecycle"=>json!({"spawned":true,"autoDespawnOnBlockEnd":true}),
-                    "set_material"=>json!({"materialId":obj.map(|o|st(o,"currentMaterialId")).unwrap_or("")}),
-                    "set_audio"=>json!({"action":"play"}),
-                    "tween_light"|"set_light"=>json!({"lightIntensity":1.5}),
-                    "tween_screen_effect"|"set_screen_effect"=>json!({"openRatio":0}),
-                    _=>{let o=obj.unwrap();json!({"x":o["x"],"y":o["y"],"scaleX":o["scaleX"],"scaleY":o["scaleY"],"rotation":o["rotation"],"alpha":o["alpha"]})}
-                };
-                push(b,"actions",json!({"id":uid(),"type":kind,"category":if duration{"duration"}else{"point"},"target":if camera{"camera"}else if kind=="set_scene_structure"{"_scene_"}else{&selected},"slotIndex":0,"slotSpan":slots(b).len()-1,"easing":"linear","params":params}));
-            }
-        }
-    });
-    let max = slots(b).len() - 1;
-    let marks=arr(&b["ttsConfig"],"aaCharacters").to_vec();
-    let mut remove = None;
-    if let Some(actions) = b["actions"].as_array_mut() {
-        for (i, a) in actions.iter_mut().enumerate() {
-            ui.push_id(i, |ui| {
-                ui.separator();
-                let k = st(a, "type").to_string();
-                ui.horizontal(|ui| {
-                    ui.strong(&k);
-                    if ui.small_button("删除").clicked() {
-                        remove = Some(i)
-                    }
-                });
-                if !k.starts_with("camera") && k != "set_scene_structure" {
-                    choice(ui, a, "target", "对象", &opts)
-                }
-                if !marks.is_empty(){
-                    let mut pos=a["aaCharacter"].as_u64().map_or(0,|i|i.saturating_add(1) as usize);
-                    if ui.add(DragValue::new(&mut pos).range(0..=marks.len()).prefix("触发字序（0 用槽） ")).changed(){
-                        if pos==0{a.as_object_mut().unwrap().remove("aaCharacter");}else{a["aaCharacter"]=json!(pos-1);}
-                    }
-                    if pos>0 && let Some(m)=marks.get(pos-1){ui.weak(format!("{} · {} ms",st(m,"text"),m["startMs"]));}
-                }
-                let mut start = n(a, "slotIndex", 0.) as usize;
-                if ui
-                    .add(
-                        DragValue::new(&mut start)
-                            .range(0..=max - 1)
-                            .prefix("起始槽 "),
-                    )
-                    .changed()
-                {
-                    a["slotIndex"] = json!(start)
-                }
-                if a["category"] == "duration" {
-                    let mut span = n(a, "slotSpan", 1.) as usize;
-                    if ui
-                        .add(
-                            DragValue::new(&mut span)
-                                .prefix("跨度 ")
-                                .range(1..=max.saturating_sub(start).max(1)),
-                        )
-                        .changed()
-                    {
-                        a["slotSpan"] = json!(span)
-                    }
-                    easing(ui, a);
-                }
-                let target = objs.iter().find(|v| v["id"] == a["target"]);
-                let q = &mut a["params"];
-                match k.as_str() {
-                    "camera_move" | "camera_cut" => camera(ui, q),
-                    "camera_follow" => choice(ui, q, "followTarget", "目标", &opts),
-                    "camera_shake" => {
-                        num(ui, q, "intensity", "强度", 12., 0., 100., 0.1);
-                        num(ui, q, "frequency", "频率", 12., 0., 100., 0.1);
-                    }
-                    "set_mask" => {
-                        choice(
-                            ui,
-                            q,
-                            "shape",
-                            "形状",
-                            &[("ellipse", "椭圆"), ("rectangle", "矩形")],
-                        );
-                        num(ui, q, "width", "宽", 200., 1., 10000., 1.);
-                        num(ui, q, "height", "高", 200., 1., 10000., 1.);
-                        ui.collapsing("替换遮罩目标", |ui| {
-                            for &(id, label) in &opts {
-                                if target.is_some_and(|v| v["id"] == id) {
-                                    continue;
-                                }
-                                let mut checked = arr(q, "targetIds").iter().any(|v| v == id);
-                                if ui.checkbox(&mut checked, label).changed() {
-                                    if checked {
-                                        push(q, "targetIds", json!(id))
-                                    } else if let Some(ids) = q["targetIds"].as_array_mut() {
-                                        ids.retain(|v| v != id)
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    "set_composite" => choice(
-                        ui,
-                        q,
-                        "compositeMode",
-                        "模式",
-                        &[("entity", "实体"), ("union", "联合")],
-                    ),
-                    "set_scene_structure" => {
-                        if let Some(operations) = q.get_mut("operations").and_then(V::as_array_mut)
-                        {
-                            for (index, op) in operations.iter_mut().enumerate() {
-                                ui.push_id(index, |ui| {
-                                    let field = if op["kind"] == "reparent" {
-                                        "objectIds"
-                                    } else {
-                                        "memberIds"
-                                    };
-                                    ui.label(format!(
-                                        "{} · {} 个成员",
-                                        st(op, "kind"),
-                                        arr(op, field).len()
-                                    ));
-                                    if op["kind"] == "group" {
-                                        check(ui, op, "autoRestoreOnBlockEnd", "段末还原", true);
-                                    }
-                                    let parent = if op["kind"] == "ungroup" {
-                                        "restoreParentId"
-                                    } else {
-                                        "parentId"
-                                    };
-                                    let groups = objs
-                                        .iter()
-                                        .filter(|o| {
-                                            o["type"] == "composite"
-                                                && o["id"] != op["groupId"]
-                                                && !arr(op, field).iter().any(|id| {
-                                                    within(&objs, o, id.as_str().unwrap_or(""))
-                                                })
-                                        })
-                                        .map(|o| (st(o, "id"), st(o, "name")))
-                                        .collect::<Vec<_>>();
-                                    choice(ui, op, parent, "父组合", &groups);
-                                    if ui.small_button("移到根层").clicked() {
-                                        op[parent] = V::Null;
-                                    }
-                                    if op["kind"] == "reparent" {
-                                        for &(id, label) in &opts {
-                                            if objs.iter().any(|o| {
-                                                o["id"] == op[parent] && within(&objs, o, id)
-                                            }) {
-                                                continue;
-                                            }
-                                            let mut checked =
-                                                arr(op, field).iter().any(|v| v == id);
-                                            if ui.checkbox(&mut checked, label).changed() {
-                                                if checked {
-                                                    push(op, field, json!(id))
-                                                } else if let Some(ids) = op[field].as_array_mut() {
-                                                    ids.retain(|v| v != id)
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    "set_transform" | "tween_transform" => geometry(ui, q),
-                    "set_anim" => {
-                        let names = target
-                            .and_then(|v| v["animations"].as_object())
-                            .into_iter()
-                            .flat_map(|m| m.values())
-                            .map(|a| (st(a, "name"), st(a, "name")))
-                            .collect::<Vec<_>>();
-                        if let Some(items) = q["animations"].as_array_mut() {
-                            for (i, v) in items.iter_mut().enumerate() {
-                                ui.push_id(i, |ui| {
-                                    if names.is_empty() {
-                                        text(ui, v, "animName", "动作名称", false);
-                                    } else {
-                                        choice(ui, v, "animName", "动画", &names);
-                                    }
-                                    choice(
-                                        ui,
-                                        v,
-                                        "action",
-                                        "操作",
-                                        &[("play", "播放"), ("stop", "停止")],
-                                    );
-                                    choice(
-                                        ui,
-                                        v,
-                                        "timingMode",
-                                        "播放时机",
-                                        &[("continuous", "连续"), ("tts_speech", "仅语音段")],
-                                    );
-                                    check(ui, v, "autoStopOnBlockEnd", "本段结束停止", false);
-                                });
-                            }
-                        }
-                        if ui.button("＋ 同槽动画").clicked() {
-                            push(q, "animations", json!({"animName":"","action":"play"}))
-                        }
-                    }
-                    "tween_text" => {
-                        color(ui, q, "color", "颜色");
-                        num(ui, q, "fontSize", "字号", 48., 1., 500., 1.);
-                    }
-                    "set_lifecycle" => {
-                        check(ui, q, "spawned", "存在", true);
-                        check(ui, q, "autoDespawnOnBlockEnd", "段末消失", true);
-                    }
-                    "set_text_reveal" => choice(
-                        ui,
-                        q,
-                        "action",
-                        "打字",
-                        &[("play", "开始"), ("stop", "完成")],
-                    ),
-                    "set_material" => {
-                        if let Some(o) = target {
-                            let opts = arr(o, "materials")
-                                .iter()
-                                .map(|m| (st(m, "id"), st(m, "name")))
-                                .collect::<Vec<_>>();
-                            choice(ui, q, "materialId", "素材", &opts);
-                        }
-                    }
-                    "set_text" => {
-                        text(ui, q, "content", "内容", true);
-                    }
-                    "set_visual" => check(ui, q, "visible", "显示", true),
-                    "set_audio" => choice(
-                        ui,
-                        q,
-                        "action",
-                        "控制",
-                        &[
-                            ("play", "播放"),
-                            ("stop", "停止"),
-                            ("pause", "暂停"),
-                            ("resume", "继续"),
-                        ],
-                    ),
-                    "tween_light" | "set_light" => {
-                        num(ui, q, "lightIntensity", "强度", 1., 0., 2., 0.01)
-                    }
-                    "tween_screen_effect" | "set_screen_effect" => {
-                        num(ui, q, "openRatio", "开合", 1., 0., 2., 0.01)
-                    }
-                    _ => {
-                        ui.label(q.to_string());
-                    }
-                }
-            });
-        }
-        if let Some(i) = remove {
-            actions.remove(i);
-        }
-    }
-    });
+        section(ui, "动作与运镜", false, |ui| {
+            actions_panel(ui, b, &objs, &opts, &selected, &cam)
+        });
     });
     Ok(tts)
 }
 
 fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
-    let mut v = subtitles::style(&d.scene()["aaSubtitles"]);
-    let before = v.clone();
-    check(ui, &mut v, "enabled", "本场景显示字幕并烧录到视频", true);
-    text(
-        ui,
-        &mut v,
-        "fontFamily",
-        "系统字体名称（留空自动选择）",
-        false,
-    );
-    ui.horizontal_wrapped(|ui| {
-        num(ui, &mut v, "fontSize", "字号", 44., 12., 110., 1.);
-        choice(
-            ui,
-            &mut v,
-            "fontWeight",
-            "字重",
-            &[("normal", "常规"), ("bold", "粗体")],
-        );
-    });
-    ui.horizontal_wrapped(|ui| {
-        color(ui, &mut v, "color", "文字");
-        color(ui, &mut v, "stroke", "描边");
-    });
-    ui.horizontal_wrapped(|ui| {
-        num(ui, &mut v, "strokeThickness", "描边宽度", 3., 0., 10., 1.);
-        check(ui, &mut v, "dropShadow", "投影", false);
-    });
-    num(ui, &mut v, "margin", "底部留白 %", 5., 0., 60., 0.5);
-    if ui.small_button("恢复默认样式").clicked() {
-        v = subtitles::style(&V::Null);
-        v["enabled"] = before["enabled"].clone();
-    }
-    if v != before {
-        d.scene_mut()["aaSubtitles"] = v;
-    }
+    captions::panel(ui, d, idx);
     if ui.button("导出本场景 SRT…").clicked()
         && let Some(path) = rfd::FileDialog::new()
             .add_filter("SubRip", &["srt"])
@@ -705,4 +398,545 @@ fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
             d.scene_mut()["script"][idx]["aaSubtitleCues"] = V::Array(cues);
         }
     }
+}
+
+pub(in crate::desktop) fn actions_panel(
+    ui: &mut Ui,
+    b: &mut V,
+    objs: &[V],
+    opts: &[(&str, &str)],
+    selected: &str,
+    cam: &V,
+) {
+    let obj = objs.iter().find(|o| o["id"] == selected);
+    let boundaries = slots(b);
+    let last = boundaries.len().saturating_sub(2);
+    let slot_id = ui.scope_id().with("add-at-slot");
+    let mut slot = ui
+        .data(|m| m.get_temp::<usize>(slot_id))
+        .unwrap_or(0)
+        .min(last);
+    if ui
+        .add(
+            DragValue::new(&mut slot)
+                .prefix("新增动作起始槽  ")
+                .range(0..=last),
+        )
+        .changed()
+    {
+        ui.data_mut(|m| m.insert_temp(slot_id, slot));
+    }
+    ui.weak(format!(
+        "{} ms · {}",
+        boundaries[slot].0.round(),
+        boundaries[slot].1
+    ));
+    ui.horizontal_wrapped(|ui|{
+        for (kind,name) in [("set_transform","定位"),("tween_transform","补间"),("set_visual","显隐"),("set_mask","遮罩"),("set_composite","组合模式"),("set_scene_structure","改组"),("set_light","切换灯光"),("set_screen_effect","切换转场"),("camera_move","运镜"),("camera_cut","切镜"),("camera_shake","震屏"),("camera_follow","跟随"),("set_text","换字"),("tween_text","文字渐变"),("set_text_reveal","打字"),("set_lifecycle","出生 / 消失"),("set_anim","动画"),("set_material","换素材"),("set_audio","音效"),("tween_light","灯光"),("tween_screen_effect","转场")]{
+            let camera=kind.starts_with("camera");let duration=kind.starts_with("tween")||matches!(kind,"camera_move"|"camera_shake"|"camera_follow");
+            let category=if duration{"duration"}else{"point"};
+            let span=if camera { camera_span(arr(b,"actions"),kind,category,slot,last+1-slot) }else{last+1-slot};
+            let conflict=span==0;
+            if ui.add_enabled((obj.is_some()||camera)&&!conflict,egui::Button::new(name)).on_disabled_hover_text(if conflict{"目标槽与已有镜头动作冲突"}else{"请先选择对象"}).clicked(){
+                let params=match kind{
+                    "camera_move"|"camera_cut"=>json!({"x":cam["x"],"y":cam["y"],"zoom":cam["zoom"]}),
+                    "camera_shake"=>json!({"intensity":12,"frequency":12,"decay":true}),
+                    "camera_follow"=>json!({"followTarget":selected}),
+                    "set_mask"=>json!({"shape":"ellipse"}),
+                    "set_composite"=>json!({"compositeMode":"entity"}),
+                    "set_scene_structure"=>json!({"operations":[{"id":uid(),"kind":"reparent","objectIds":[selected],"parentId":null}]}),
+                    "set_visual"=>json!({"visible":false}),
+                    "set_text"=>json!({"content":"文字"}),
+                    "set_anim"=>json!({"animations":[{"animName":obj.and_then(|o|o["animations"].as_object()?.values().next()).map(|a|st(a,"name")).unwrap_or(""),"action":"play"}]}),
+                    "set_text_reveal"=>json!({"action":"play","mode":"typewriter"}),
+                    "tween_text"=>json!({"color":"#ffffff","fontSize":56}),
+                    "set_lifecycle"=>json!({"spawned":true,"autoDespawnOnBlockEnd":true}),
+                    "set_material"=>json!({"materialId":obj.map(|o|st(o,"currentMaterialId")).unwrap_or("")}),
+                    "set_audio"=>json!({"action":"play"}),
+                    "tween_light"|"set_light"=>json!({"lightIntensity":1.5}),
+                    "tween_screen_effect"|"set_screen_effect"=>json!({"openRatio":0}),
+                    _=>{let o=obj.unwrap();json!({"x":o["x"],"y":o["y"],"scaleX":o["scaleX"],"scaleY":o["scaleY"],"rotation":o["rotation"],"alpha":o["alpha"]})}
+                };
+                if arr(b,"actions").is_empty(){b["aaSlotVersion"]=json!(2);}
+                push(b,"actions",json!({"id":uid(),"type":kind,"category":if duration{"duration"}else{"point"},"target":if camera{"camera"}else if kind=="set_scene_structure"{"_scene_"}else{selected},"slotIndex":slot,"slotSpan":span,"easing":"linear","params":params}));
+            }
+        }
+    });
+    let max = boundaries.len() - 1;
+    let marks = arr(&b["ttsConfig"], "aaCharacters").to_vec();
+    let mut remove = None;
+    if let Some(actions) = b.get_mut("actions").and_then(V::as_array_mut) {
+        let mut reorder = None;
+        let order = action_controls::filter(ui, actions, objs, selected);
+        let mut clear = false;
+        if !order.is_empty() {
+            ui.menu_button(
+                format!("清除显示的 {} 个动作…", order.len()),
+                |ui| {
+                    if ui.button("确认删除这些动作").clicked() {
+                        clear = true;
+                        ui.close();
+                    }
+                },
+            );
+        }
+        if clear {
+            let mut i = 0;
+            actions.retain(|_| {
+                i += 1;
+                !order.contains(&(i - 1))
+            });
+            return;
+        }
+        for (rank, &i) in order.iter().enumerate() {
+            let before = actions[i].clone();
+            let a = &mut actions[i];
+            ui.push_id(i, |ui| {
+                ui.separator();
+                let k = st(a, "type").to_string();
+                ui.horizontal(|ui| {
+                    ui.strong(format!("{} · {}", rank + 1, k));
+                    if ui.small_button("删除").clicked() {
+                        remove = Some(i)
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (label, dir) in [("提前", -1), ("延后", 1), ("同槽恢复默认", 0)] {
+                        if ui.small_button(label).clicked() {
+                            reorder = Some((i, dir));
+                        }
+                    }
+                });
+                if !k.starts_with("camera") && k != "set_scene_structure" {
+                    choice(ui, a, "target", "对象", opts)
+                }
+                if !marks.is_empty() {
+                    let mut pos = a["aaCharacter"]
+                        .as_u64()
+                        .map_or(0, |i| i.saturating_add(1) as usize);
+                    if ui
+                        .add(
+                            DragValue::new(&mut pos)
+                                .range(0..=marks.len())
+                                .prefix("触发字序（0 用槽） "),
+                        )
+                        .changed()
+                    {
+                        if pos == 0 {
+                            a.as_object_mut().unwrap().remove("aaCharacter");
+                        } else {
+                            a["aaCharacter"] = json!(pos - 1);
+                        }
+                    }
+                    if pos > 0
+                        && let Some(m) = marks.get(pos - 1)
+                    {
+                        ui.weak(format!("{} · {} ms", st(m, "text"), m["startMs"]));
+                    }
+                }
+                action_controls::time_bar(ui, a, &boundaries);
+                let mut start = n(a, "slotIndex", 0.) as usize;
+                if ui
+                    .add_enabled(
+                        !(a["type"] == "set_lifecycle" && a["params"]["spawned"] == true),
+                        DragValue::new(&mut start)
+                            .range(0..=max - 1)
+                            .prefix("起始槽 "),
+                    )
+                    .changed()
+                {
+                    a["slotIndex"] = json!(start);
+                    if a["category"] == "duration" {
+                        a["slotSpan"] = json!(
+                            (n(a, "slotSpan", 1.) as usize)
+                                .clamp(1, max.saturating_sub(start).max(1))
+                        );
+                    }
+                }
+                if a["category"] == "duration" {
+                    let mut span = n(a, "slotSpan", 1.) as usize;
+                    if ui
+                        .add(
+                            DragValue::new(&mut span)
+                                .prefix("跨度 ")
+                                .range(1..=max.saturating_sub(start).max(1)),
+                        )
+                        .changed()
+                    {
+                        a["slotSpan"] = json!(span)
+                    }
+                    easing(ui, a);
+                }
+                let target = objs.iter().find(|v| v["id"] == a["target"]);
+                let q = &mut a["params"];
+                match k.as_str() {
+                    "camera_move" | "camera_cut" => camera(ui, q),
+                    "camera_follow" => {
+                        choice(ui, q, "followTarget", "目标", opts);
+                        text(ui, q, "followTarget", "对象 ID 或唯一别名", false);
+                        check(ui, q, "smoothEntry", "平滑入场", false);
+                        if q["smoothEntry"] == true {
+                            num(
+                                ui,
+                                q,
+                                "smoothEntryDuration",
+                                "入场时长 (ms)",
+                                300.,
+                                1.,
+                                60000.,
+                                1.,
+                            );
+                        }
+                        action_controls::offsets(ui, q);
+                        num(ui, q, "zoom", "变焦", 1., 0.01, 100., 0.01);
+                    }
+                    "camera_shake" => {
+                        check(ui, q, "decay", "强度衰减", false);
+                        num(ui, q, "intensity", "强度", 12., 0., 100., 0.1);
+                        num(ui, q, "frequency", "频率", 12., 0., 100., 0.1);
+                    }
+                    "set_mask" => {
+                        choice(
+                            ui,
+                            q,
+                            "shape",
+                            "形状",
+                            &[("ellipse", "椭圆"), ("rectangle", "矩形")],
+                        );
+                        num(ui, q, "width", "宽", 200., 1., 10000., 1.);
+                        num(ui, q, "height", "高", 200., 1., 10000., 1.);
+                        ui.collapsing("替换遮罩目标", |ui| {
+                            for &(id, label) in opts {
+                                if !target.is_some_and(|v| {
+                                    objs.iter()
+                                        .any(|o| o["id"] == id && mask_target(objs, v, o))
+                                }) {
+                                    continue;
+                                }
+                                let mut checked = arr(q, "targetIds").iter().any(|v| v == id);
+                                if ui.checkbox(&mut checked, label).changed() {
+                                    if checked {
+                                        push(q, "targetIds", json!(id))
+                                    } else if let Some(ids) = q["targetIds"].as_array_mut() {
+                                        ids.retain(|v| v != id)
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    "set_composite" => {
+                        choice(
+                            ui,
+                            q,
+                            "compositeMode",
+                            "模式",
+                            &[("entity", "实体"), ("union", "联合")],
+                        );
+                        action_controls::chain(ui, q, target, objs);
+                    }
+                    "set_scene_structure" => {
+                        if ui.small_button("＋ 结构操作").clicked() {
+                            push(
+                                q,
+                                "operations",
+                                json!({"id":uid(),"kind":"reparent","objectIds":[]}),
+                            );
+                        }
+                        let mut delete_op = None;
+                        if let Some(operations) = q.get_mut("operations").and_then(V::as_array_mut)
+                        {
+                            for (index, op) in operations.iter_mut().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    choice(
+                                        ui,
+                                        op,
+                                        "kind",
+                                        "结构操作",
+                                        &[
+                                            ("reparent", "换父级"),
+                                            ("group", "成组"),
+                                            ("ungroup", "解组"),
+                                        ],
+                                    );
+                                    if ui.small_button("移除此操作").clicked() {
+                                        delete_op = Some(index);
+                                    }
+                                    if op["kind"] != "reparent" {
+                                        let groups = objs
+                                            .iter()
+                                            .filter(|o| o["type"] == "composite")
+                                            .map(|o| (st(o, "id"), st(o, "name")))
+                                            .collect::<Vec<_>>();
+                                        let old = op["groupId"].clone();
+                                        choice(ui, op, "groupId", "目标组合", &groups);
+                                        if old != op["groupId"] {
+                                            op["memberIds"] = json!(
+                                                objs.iter()
+                                                    .filter(|o| o["parentId"] == op["groupId"])
+                                                    .map(|o| &o["id"])
+                                                    .collect::<Vec<_>>()
+                                            );
+                                        }
+                                    }
+                                    let field = if op["kind"] == "reparent" {
+                                        "objectIds"
+                                    } else {
+                                        "memberIds"
+                                    };
+                                    ui.label(format!(
+                                        "{} · {} 个成员",
+                                        st(op, "kind"),
+                                        arr(op, field).len()
+                                    ));
+                                    if op["kind"] == "group" {
+                                        check(ui, op, "autoRestoreOnBlockEnd", "段末还原", true);
+                                    }
+                                    let parent = if op["kind"] == "ungroup" {
+                                        "restoreParentId"
+                                    } else {
+                                        "parentId"
+                                    };
+                                    let groups = objs
+                                        .iter()
+                                        .filter(|o| {
+                                            o["type"] == "composite"
+                                                && o["id"] != op["groupId"]
+                                                && !arr(op, field).iter().any(|id| {
+                                                    within(objs, o, id.as_str().unwrap_or(""))
+                                                })
+                                        })
+                                        .map(|o| (st(o, "id"), st(o, "name")))
+                                        .collect::<Vec<_>>();
+                                    choice(ui, op, parent, "父组合", &groups);
+                                    if ui.small_button("移到根层").clicked() {
+                                        op[parent] = V::Null;
+                                    }
+                                    {
+                                        for &(id, label) in opts {
+                                            if op["kind"] != "reparent"
+                                                && objs.iter().any(|o| {
+                                                    o["id"] == op["groupId"] && within(objs, o, id)
+                                                })
+                                            {
+                                                continue;
+                                            }
+                                            if objs.iter().any(|o| {
+                                                o["id"] == op[parent] && within(objs, o, id)
+                                            }) {
+                                                continue;
+                                            }
+                                            let mut checked =
+                                                arr(op, field).iter().any(|v| v == id);
+                                            if ui.checkbox(&mut checked, label).changed() {
+                                                if checked {
+                                                    push(op, field, json!(id))
+                                                } else if let Some(ids) = op[field].as_array_mut() {
+                                                    ids.retain(|v| v != id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            if let Some(j) = delete_op {
+                                operations.remove(j);
+                            }
+                        }
+                    }
+                    "set_transform" | "tween_transform" => geometry(ui, q),
+                    "set_anim" => {
+                        let names = target
+                            .and_then(|v| v["animations"].as_object())
+                            .into_iter()
+                            .flat_map(|m| m.values())
+                            .map(|a| (st(a, "name"), st(a, "name")))
+                            .collect::<Vec<_>>();
+                        if let Some(items) = q.get_mut("animations").and_then(V::as_array_mut) {
+                            for (i, v) in items.iter_mut().enumerate() {
+                                ui.push_id(i, |ui| {
+                                    if names.is_empty() {
+                                        text(ui, v, "animName", "动作名称", false);
+                                    } else {
+                                        choice(ui, v, "animName", "动画", &names);
+                                    }
+                                    choice(
+                                        ui,
+                                        v,
+                                        "action",
+                                        "操作",
+                                        &[("play", "播放"), ("stop", "停止")],
+                                    );
+                                    choice(
+                                        ui,
+                                        v,
+                                        "timingMode",
+                                        "播放时机",
+                                        &[("continuous", "连续"), ("tts_speech", "仅语音段")],
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (label, value) in [
+                                            ("沿用循环", V::Null),
+                                            ("循环", json!(true)),
+                                            ("单次", json!(false)),
+                                        ] {
+                                            if ui
+                                                .selectable_label(v["loop"] == value, label)
+                                                .clicked()
+                                            {
+                                                v["loop"] = value;
+                                            }
+                                        }
+                                    });
+                                    check(ui, v, "autoStopOnBlockEnd", "本段结束停止", false);
+                                });
+                            }
+                        }
+                        if ui.button("＋ 同槽动画").clicked() {
+                            push(q, "animations", json!({"animName":"","action":"play"}))
+                        }
+                    }
+                    "set_text" | "tween_text" => {
+                        action_controls::text_style(ui, q, k == "set_text")
+                    }
+                    "set_lifecycle" => {
+                        check(ui, q, "spawned", "存在", true);
+                        check(ui, q, "autoDespawnOnBlockEnd", "段末消失", true);
+                    }
+                    "set_text_reveal" => choice(
+                        ui,
+                        q,
+                        "action",
+                        "打字",
+                        &[("play", "开始"), ("stop", "完成")],
+                    ),
+                    "set_material" => {
+                        if let Some(o) = target {
+                            let opts = arr(o, "materials")
+                                .iter()
+                                .map(|m| (st(m, "id"), st(m, "name")))
+                                .collect::<Vec<_>>();
+                            choice(ui, q, "materialId", "素材", &opts);
+                        }
+                    }
+                    "set_visual" => {
+                        check(ui, q, "visible", "显示", true);
+                        check(ui, q, "flipX", "镜像", false);
+                        num(ui, q, "zIndex", "层级", 1., -99999., 99999., 1.);
+                    }
+                    "set_audio" => {
+                        choice(
+                            ui,
+                            q,
+                            "action",
+                            "控制",
+                            &[
+                                ("play", "播放"),
+                                ("stop", "停止"),
+                                ("pause", "暂停"),
+                                ("resume", "继续"),
+                            ],
+                        );
+                        let layer = target.unwrap_or(&V::Null);
+                        check(ui, q, "loop", "循环", layer["loop"] == true);
+                        num(
+                            ui,
+                            q,
+                            "volume",
+                            "音量",
+                            n(layer, "volume", 1.),
+                            0.,
+                            2.,
+                            0.01,
+                        );
+                        num(
+                            ui,
+                            q,
+                            "fadeIn",
+                            "淡入 ms",
+                            n(layer, "fadeIn", 0.),
+                            0.,
+                            60000.,
+                            5.,
+                        );
+                        num(
+                            ui,
+                            q,
+                            "fadeOut",
+                            "淡出 ms",
+                            n(layer, "fadeOut", 0.),
+                            0.,
+                            60000.,
+                            5.,
+                        );
+                    }
+                    "tween_light" | "set_light" => action_controls::light(ui, q, k == "set_light"),
+                    "tween_screen_effect" | "set_screen_effect" => {
+                        action_controls::screen(ui, q, opts, k == "set_screen_effect")
+                    }
+                    _ => {
+                        ui.label(q.to_string());
+                    }
+                }
+            });
+            if (before["slotIndex"] != actions[i]["slotIndex"]
+                || before["slotSpan"] != actions[i]["slotSpan"])
+                && actions
+                    .iter()
+                    .enumerate()
+                    .any(|(j, b)| i != j && camera_conflict(&actions[i], b))
+            {
+                actions[i] = before;
+                ui.colored_label(egui::Color32::LIGHT_RED, "镜头动作冲突，已保留原槽位");
+            }
+        }
+        if let Some((i, dir)) = reorder {
+            action_controls::reorder(actions, i, dir);
+        }
+        if let Some(i) = remove {
+            actions.remove(i);
+        }
+    }
+}
+#[test]
+fn action_inspector_does_not_write_defaults() {
+    let mut b = json!({"id":"b","type":"action","duration":1000,"actions":[]});
+    for kind in [
+        "camera_cut",
+        "camera_shake",
+        "camera_move",
+        "camera_follow",
+        "set_light",
+        "tween_light",
+        "set_text",
+        "tween_text",
+        "set_audio",
+        "set_anim",
+        "set_screen_effect",
+        "tween_screen_effect",
+        "set_composite",
+        "set_scene_structure",
+        "set_visual",
+        "set_lifecycle",
+        "set_transform",
+    ] {
+        push(
+            &mut b,
+            "actions",
+            json!({"id":kind,"type":kind,"target":"obj","slotIndex":0,"category":"point","params":{}}),
+        );
+    }
+    let old = b.clone();
+    let ctx = egui::Context::default();
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        ui.set_max_width(310.);
+        actions_panel(
+            ui,
+            &mut b,
+            &[json!({"id":"obj","type":"prop"})],
+            &[("obj", "对象")],
+            "obj",
+            &V::Null,
+        );
+    });
+    assert_eq!(b, old);
 }

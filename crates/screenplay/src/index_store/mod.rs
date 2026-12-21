@@ -124,11 +124,19 @@ impl IndexStore {
         Ok(connection)
     }
 
+    #[cfg(test)]
     pub fn build_local(
         &self,
         request: &LocalBuildRequest<'_>,
         cancelled: &dyn Fn() -> bool,
         progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<LocalBuildResult> {
+        self.build_scoped(request, None, cancelled, progress)
+    }
+
+    pub fn build_scoped(
+        &self, request: &LocalBuildRequest<'_>, binding: Option<&screenplay_core::serial::Binding>,
+        cancelled: &dyn Fn() -> bool, progress: &mut dyn FnMut(usize, usize),
     ) -> Result<LocalBuildResult> {
         if cancelled() {
             bail!("已取消本地索引构建");
@@ -137,7 +145,8 @@ impl IndexStore {
         if cancelled() {
             bail!("已取消本地索引构建");
         }
-        let built = chapter::build(&normalized, request.chunk_chars);
+        let mut built = chapter::build(&normalized, request.chunk_chars);
+        if let Some(b) = binding { b.restrict(&mut built, &normalized.original_sha256)?; }
         if cancelled() {
             bail!("已取消本地索引构建");
         }
@@ -672,3 +681,6 @@ mod tests {
         assert!(IndexStore::open(&db).unwrap().load_runtime("doc-cancel", &recovered.portable).is_ok());
     }
 }
+
+#[cfg(test)]
+mod serial_tests;

@@ -19,7 +19,7 @@ pub fn tools(delegate: bool) -> Vec<V> {
             &["jobs"],
         )];
     }
-    vec![
+    let mut catalog = vec![
         tool(
             "list_scenes",
             "List episode and scene IDs and revisions.",
@@ -38,13 +38,24 @@ pub fn tools(delegate: bool) -> Vec<V> {
             json!({"scene":string,"revision":string,"commands":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","enum":["title","narrate","dialogue","text","remove","action","set_setup","set_script"]}},"required":["op"]}}}),
             &["scene", "revision", "commands"],
         ),
-    ]
+        tracks::spec(),
+        feedback::spec(),
+        feedback::frame_spec(),
+        feedback::contact_sheet_spec(),
+        validate::spec(),
+    ];
+    catalog.extend(tracks::project_specs());
+    catalog
 }
-pub fn edit(s: &V, args: &V) -> Result<V> {
+fn check_revision(s: &V, args: &V) -> Result<()> {
     ensure!(
-        args["scene"] == s["id"] && args["revision"] == version(s),
+        args["scene"] == id(s)? && args["revision"] == version(s),
         "场景或版本不匹配"
     );
+    Ok(())
+}
+pub fn edit(s: &V, args: &V) -> Result<V> {
+    check_revision(s, args)?;
     apply(s, serde_json::from_value(args["commands"].clone())?)
 }
 pub fn snapshot(s: &V) -> V {
@@ -62,6 +73,9 @@ pub fn scoped(s: &V, name: &str, args: &V) -> Result<Outcome> {
         )),
         "read_scene" if args["scene"] == s["id"] => Ok(Outcome::Read(snapshot(s))),
         "apply_commands" => Ok(Outcome::Write(edit(s, args)?)),
+        "apply_track_edits" => Ok(Outcome::Write(tracks::apply(s, args)?)),
+        "validate_scene" => Ok(Outcome::Read(validate::scene(s, args, None)?)),
+        "preview_scene" => Ok(Outcome::Read(feedback::scene(s, args)?)),
         _ => bail!("工具或场景越权"),
     }
 }
@@ -73,11 +87,30 @@ fn invoke(path: &Path, delegate: bool, name: &str, args: &V) -> Result<V> {
     if delegate {
         return agent::batch(path, serde_json::from_value(args["jobs"].clone())?);
     }
+    if tracks::is_project_write(name) {
+        return commit_project(path, None, name, args).map(|(result, _)| result);
+    }
     let project = load(path)?;
+    if let Some(v) = project_read(
+        &project,
+        path.parent().unwrap_or(Path::new(".")),
+        name,
+        args,
+    )? {
+        return Ok(v);
+    }
     if name == "list_scenes" {
         return Ok(summary(&project));
     }
     let before = scene(&project, args["scene"].as_str().context("scene required")?)?;
+    if is_render(name) {
+        return feedback::render(
+            &project,
+            path.parent().unwrap_or(Path::new(".")),
+            name,
+            args,
+        );
+    }
     match scoped(before, name, args)? {
         Outcome::Read(value) => Ok(value),
         Outcome::Write(after) => {
@@ -87,13 +120,99 @@ fn invoke(path: &Path, delegate: bool, name: &str, args: &V) -> Result<V> {
         }
     }
 }
+// Native image content for visual clients. Keep the legacy layout tool's JSON intact.
+fn tool_result(name: &str, result: Result<V>) -> V {
+    let mut data = match result {
+        Ok(v) => v,
+        Err(e) => return json!({"content":[{"type":"text","text":e.to_string()}],"isError":true}),
+    };
+    let mut blocks = vec![];
+    if is_render(name) && data["frame_image"]["data"].is_string() {
+        let image = data["frame_image"]
+            .as_object_mut()
+            .unwrap()
+            .remove("data")
+            .unwrap();
+        blocks.push(json!({"type":"image","mimeType":"image/png","data":image}));
+    }
+    blocks.insert(0, json!({"type":"text","text":data.to_string()}));
+    json!({"content":blocks,"isError":false})
+}
+pub(crate) fn project_read(project: &V, root: &Path, name: &str, args: &V) -> Result<Option<V>> {
+    if name == "validate_scene" {
+        let s = scene(project, args["scene"].as_str().context("需要场景 ID")?)?;
+        return Ok(Some(validate::scene(s, args, Some((project, root)))?));
+    }
+    tracks::project_read(project, name, args)
+}
+pub(crate) use tracks::is_project_write;
+pub(crate) fn commit_project(
+    path: &Path,
+    expected: Option<&V>,
+    name: &str,
+    args: &V,
+) -> Result<(V, V)> {
+    ensure!(crate::package::native(path), "请先另存为 .aaproj");
+    let mut output = None;
+    transact(path, None, |project| {
+        ensure!(
+            expected.is_none_or(|old| old == project),
+            "工程已在外部修改，请重新打开"
+        );
+        let result = tracks::project_write(project, name, args)?.context("非工程写入工具")?;
+        sync_legacy(project)?;
+        output = Some((result, project.clone()));
+        Ok(())
+    })?;
+    output.context("工程修改未完成")
+}
+pub(crate) fn agent_frame(
+    project: &V,
+    root: &Path,
+    s: &V,
+    time: f32,
+    setup: bool,
+) -> Result<String> {
+    let args = json!({"scene":s["id"],"revision":version(s),"mode":if setup{"setup"}else{"performance"},"time_ms":if setup{0.}else{time.clamp(0.,crate::timeline::length(s))}});
+    let output = feedback::render(project, root, "render_scene_frame", &args)?;
+    Ok(output["frame_image"]["data"]
+        .as_str()
+        .context("未生成画面")?
+        .to_owned())
+}
+pub(crate) fn agent_tools() -> Vec<V> {
+    tools(false)
+        .into_iter()
+        .filter(|spec| {
+            matches!(
+                spec["name"].as_str(),
+                Some(
+                    "list_scenes"
+                        | "read_scene"
+                        | "apply_commands"
+                        | "apply_track_edits"
+                        | "preview_scene"
+                        | "validate_scene"
+                )
+            )
+        })
+        .collect()
+}
+pub(crate) fn is_render(name: &str) -> bool {
+    matches!(name, "render_scene_frame" | "render_scene_contact_sheet")
+}
 fn err(id: V, code: i32, message: &str) -> V {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
+mod feedback;
 pub(crate) mod http;
 mod presence;
 pub(crate) use presence::counts;
 pub(crate) mod source;
+#[cfg(test)]
+mod tests;
+mod tracks;
+mod validate;
 pub(crate) const ENDPOINTS: [&str; 3] = ["mcp-editor", "mcp-agent", "mcp-source"];
 pub fn serve(path: &Path, mode: &str) -> Result<()> {
     let delegate = mode == "mcp-agent";
@@ -175,11 +294,7 @@ pub fn serve(path: &Path, mode: &str) -> Result<()> {
                 } else {
                     invoke(path, delegate, name, args)
                 };
-                let (failed, text) = match call {
-                    Ok(v) => (false, v.to_string()),
-                    Err(e) => (true, e.to_string()),
-                };
-                json!({"content":[{"type":"text","text":text}],"isError":failed})
+                tool_result(name, call)
             }
             _ => {
                 println!("{}", err(id, -32601, "Method not found"));

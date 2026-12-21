@@ -13,6 +13,16 @@ impl Studio {
             ui.with_layout(
                 e::Layout::right_to_left(e::Align::Center),
                 |ui| -> Result<()> {
+                    if self.edit.focus && ui.button("恢复面板").clicked() {
+                        self.edit.focus = false;
+                    }
+                    if self.edit.record.is_some()
+                        && ui
+                            .button(R::new("● 结束录制").color(C::LIGHT_RED))
+                            .clicked()
+                    {
+                        self.edit.record = None;
+                    }
                     if ui
                         .selectable_label(!self.inspector_hidden, "检查器")
                         .on_hover_text("显示或隐藏右侧检查器")
@@ -105,9 +115,18 @@ impl Studio {
             setup: self.setup,
             playing,
         };
-        let draft_key = draft.as_ref().map(nodes::Preview::key);
+        let block_draft = self.edit.preview_block(self.doc.scene());
+        let draft_key = block_draft
+            .map(|idx| format!("actions:{idx}:{}", self.edit.draft))
+            .or_else(|| draft.as_ref().map(nodes::Preview::key));
         let path_key = self.path_editor.as_ref().map(|p| format!("{p:?}"));
-        let apply_draft = |s: &V| draft.as_ref().unwrap().scene(s);
+        let apply_draft = |s: &V| {
+            if block_draft.is_some() {
+                self.edit.preview_scene(s)
+            } else {
+                draft.as_ref().unwrap().scene(s)
+            }
+        };
         let apply_path = |f: &mut Frame| self.path_editor.as_ref().unwrap().preview(&self.doc, f);
         let status = view.stage.render_with(
             request,
@@ -170,12 +189,41 @@ impl Studio {
         if status.ready {
             self.timings.preview();
         }
-        paint.image(
-            view.id,
-            rect,
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            C::WHITE,
-        );
+        if view.stage.visible() {
+            paint.image(
+                view.id,
+                rect,
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                C::WHITE,
+            );
+        }
+        if view.stage.visible() && !self.setup {
+            self.video_overlay
+                .update(ui.ctx(), &self.doc, view.stage.renderer());
+            let fps = n(&self.doc.p["meta"], "fps", 25.).clamp(1., 120.);
+            let clock = crate::engine::video_overlay::Clock::preview(
+                &self.doc.p["episodes"][self.doc.ep],
+                self.doc.sc,
+                self.time,
+                fps,
+            );
+            self.video_overlay.paint(
+                ui.ctx(),
+                &paint.with_clip_rect(rect.intersect(area)),
+                rect,
+                &self.doc.p,
+                &clock,
+            );
+            if !self.video_overlay.issue().is_empty() {
+                paint.text(
+                    area.left_top() + vec2(7., 7.),
+                    e::Align2::LEFT_TOP,
+                    self.video_overlay.issue(),
+                    e::FontId::proportional(12.),
+                    C::LIGHT_RED,
+                );
+            }
+        }
         paint.rect_stroke(
             rect,
             0.,
@@ -215,6 +263,8 @@ impl Studio {
         }
         let label = if status.quick {
             "草稿快览 · 暂未叠加历史"
+        } else if block_draft.is_some() {
+            "编排草稿 · 未应用"
         } else if draft.is_some() {
             "节点草稿 · 未应用"
         } else if pending {
@@ -244,11 +294,36 @@ impl Studio {
             response.on_hover_cursor(e::CursorIcon::Grab);
             return Ok(());
         }
-        if playing || pending || draft.is_some() {
+        if !self.setup
+            && !playing
+            && block_draft.is_none()
+            && draft.is_none()
+            && self.path_editor.is_none()
+            && drag_caption(
+                ui,
+                &response,
+                &mut self.doc,
+                self.time,
+                rect,
+                [w, h],
+                !pending && view.stage.visible(),
+            )
+        {
+            self.drag = None;
+            return Ok(());
+        }
+        if playing || pending || block_draft.is_some() || draft.is_some() {
             return Ok(());
         }
         for hit in view.stage.hits() {
-            if self.group.contains(&hit.id) {
+            if self.group.contains(&hit.id)
+                || self.edit.locked.contains(&self.doc.object)
+                    && self
+                        .doc
+                        .objs()
+                        .iter()
+                        .any(|o| o["id"] == hit.id && within(self.doc.objs(), o, &self.doc.object))
+            {
                 let pts = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
                     .map(|(x, y)| screen(hit.transform.xy(x, y)));
                 paint.add(e::Shape::closed_line(pts.to_vec(), Stroke::new(1., LILAC)));
@@ -308,6 +383,15 @@ impl Studio {
                     let Some(o) = self.doc.objs().iter().find(|o| o["id"] == hit.id) else {
                         return false;
                     };
+                    if self
+                        .edit
+                        .passthrough
+                        .iter()
+                        .any(|key| within(self.doc.objs(), o, key))
+                        || !hit.covers(d.x, d.y)
+                    {
+                        return false;
+                    }
                     if o["shape"] == "ellipse" {
                         local[0] * local[0] + local[1] * local[1] <= 0.25
                     } else {
@@ -315,7 +399,23 @@ impl Studio {
                     }
                 })
             };
-            if ui.input(|i| i.modifiers.command)
+            let locked = hit
+                .and_then(|h| self.doc.objs().iter().find(|o| o["id"] == h.id))
+                .and_then(|o| {
+                    self.edit
+                        .locked
+                        .iter()
+                        .find(|key| within(self.doc.objs(), o, key))
+                });
+            if !ui.input(|i| i.modifiers.shift)
+                && let Some(key) = locked
+            {
+                self.doc.object = key.clone();
+                self.workspace.request(PanelId::Properties);
+                self.drag = None;
+                return Ok(());
+            }
+            if (self.edit.grouping || ui.input(|i| i.modifiers.command))
                 && response.clicked()
                 && let Some(h) = hit
             {
@@ -330,7 +430,8 @@ impl Studio {
             if let Some(hit) = hit
                 && let Some(i) = self.doc.selected()
             {
-                let o = &self.doc.objs()[i];
+                let pose = self.edit.record.as_ref().map(|r| r.pose(&self.doc, i));
+                let o = pose.as_ref().unwrap_or(&self.doc.objs()[i]);
                 self.drag = Some((
                     handle.unwrap_or(0),
                     hit.transform.inv(),
@@ -346,10 +447,19 @@ impl Studio {
             && let Some((op, start, sx, sy, rotation)) = self.drag
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.setup = true;
+            self.setup = self.edit.record.is_none();
             let d = normalized(pos);
             let inv = hit.parent.inv();
-            let o = &mut self.doc.scene_mut()["setup"]["objects"][i];
+            let mut staged = V::Null;
+            if let Some(r) = &self.edit.record {
+                staged = r.pose(&self.doc, i);
+            }
+            let old = staged.clone();
+            let o = if self.edit.record.is_some() {
+                &mut staged
+            } else {
+                &mut self.doc.scene_mut()["setup"]["objects"][i]
+            };
             match op {
                 3 => {
                     let [x, y] = inv.xy(d.x, d.y);
@@ -401,10 +511,132 @@ impl Studio {
                     o["y"] = json!(n(o, "y", 0.) + inv.3 * delta.x + inv.4 * delta.y);
                 }
             }
+            if let Some(r) = &self.edit.record {
+                r.transform(&mut self.doc, &old, &staged)?;
+            }
         }
         if response.drag_stopped() {
             self.drag = None;
         }
         Ok(())
     }
+}
+
+// Capture only a drag originating on the active caption. A feedback render may
+// become pending during the drag; keep the original anchor until release.
+fn drag_caption(
+    ui: &Ui,
+    response: &e::Response,
+    doc: &mut Document,
+    time: f32,
+    rect: Rect,
+    pixels: [u32; 2],
+    ready: bool,
+) -> bool {
+    type Grab = (usize, Pos2, f32, f32);
+    let id = response
+        .id
+        .with(("caption-drag", doc.ep, doc.sc, time.to_bits()));
+    if !response.dragged_by(e::PointerButton::Primary) {
+        ui.data_mut(|m| m.remove::<Grab>(id));
+        return false;
+    }
+    if response.drag_started_by(e::PointerButton::Primary)
+        && ready
+        && let Some(start) = ui.input(|i| i.pointer.press_origin())
+    {
+        let mut local = time;
+        for (idx, b) in arr(doc.scene(), "script").iter().enumerate() {
+            if local >= duration(b) {
+                local -= duration(b);
+                continue;
+            }
+            let style = subtitles::resolve(&doc.p, doc.scene(), b, 3);
+            if style["enabled"] == false {
+                break;
+            }
+            let data = speech_timing(doc.root(), b);
+            let (text, _) = subtitles::sample(b, data.as_deref().unwrap_or(&V::Null), local);
+            if text.is_empty() {
+                break;
+            }
+            let (layout, dw, dh, y) = subtitles::layout(&style, &text, pixels[0], pixels[1]);
+            let center = rect.min + rect.size() * vec2(0.5 + n(&layout, "_center", 0.), 0.5 + y);
+            let bounds = Rect::from_center_size(
+                center,
+                rect.size() * vec2(n(&layout, "width", 1.) / dw, n(&layout, "height", 1.) / dh),
+            );
+            if bounds.contains(start) {
+                ui.data_mut(|m| {
+                    m.insert_temp(
+                        id,
+                        (
+                            idx,
+                            start,
+                            n(&style, "offsetX", 0.),
+                            n(&style, "offsetY", 0.),
+                        ),
+                    )
+                });
+            }
+            break;
+        }
+    }
+    let Some((idx, start, x, y)) = ui.data(|m| m.get_temp::<Grab>(id)) else {
+        return false;
+    };
+    if let Some(pos) = response.interact_pointer_pos()
+        && idx < arr(doc.scene(), "script").len()
+    {
+        let delta = (pos - start) / rect.size() * 100.;
+        let patch = &mut doc.scene_mut()["script"][idx]["aaSubtitles"];
+        patch["offsetX"] = json!((x + delta.x).clamp(-100., 100.));
+        patch["offsetY"] = json!((y + delta.y).clamp(-100., 100.));
+        doc.block = idx;
+        ui.ctx().set_cursor_icon(e::CursorIcon::Grabbing);
+        ui.ctx().request_repaint();
+    }
+    true
+}
+
+#[test]
+fn drag_only_the_visible_caption() -> anyhow::Result<()> {
+    let mut doc = Document::open(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stage.aaproj"),
+    )?;
+    doc.scene_mut()["script"] = json!([{"type":"action","duration":100},{"type":"dialogue","text":"拖动这句话","aaSubtitles":{"anchor":"mc","color":"#00ffaa"}}]);
+    let ctx = e::Context::default();
+    let area = Rect::from_min_size(Pos2::ZERO, vec2(800., 450.));
+    let start = area.center();
+    let end = start + vec2(80., -45.);
+    let button = |pos, pressed| e::Event::PointerButton {
+        pos,
+        button: e::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    for events in [
+        vec![],
+        vec![e::Event::PointerMoved(start), button(start, true)],
+        vec![e::Event::PointerMoved(end)],
+        vec![button(end, false)],
+    ] {
+        let input = e::RawInput {
+            screen_rect: Some(area),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            let response =
+                ui.interact(area, e::Id::unique("caption-test"), Sense::click_and_drag());
+            drag_caption(ui, &response, &mut doc, 500., area, [1280, 720], true);
+        });
+    }
+    let patch = &doc.scene()["script"][1]["aaSubtitles"];
+    assert_eq!(n(patch, "offsetX", 0.), 10.);
+    assert_eq!(n(patch, "offsetY", 0.), -10.);
+    assert_eq!(patch["color"], "#00ffaa");
+    assert_eq!(doc.block, 1);
+    assert!(doc.scene()["script"][0]["aaSubtitles"].is_null());
+    Ok(())
 }

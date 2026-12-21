@@ -22,7 +22,7 @@ pub(super) fn input_view(
         ui.label("目标集数");
         let mut value = doc.header().input.target.episodes.unwrap_or(0);
         if ui
-            .add_enabled(editable, e::DragValue::new(&mut value).range(0..=9999))
+            .add_enabled(editable && !doc.header().extra.contains_key(serial::CHILD), e::DragValue::new(&mut value).range(0..=9999))
             .changed()
         {
             doc.header_mut().input.target.episodes = (value > 0).then_some(value);

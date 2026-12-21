@@ -12,6 +12,8 @@ struct Floating {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Profile {
     name: String,
+    #[serde(default)]
+    aliases: std::collections::BTreeMap<String, String>,
     layout: WorkspaceLayout,
     floating: Vec<Floating>,
     hide_left: bool,
@@ -46,6 +48,7 @@ impl Profile {
         layout.tools_visible = kind != WorkspaceKind::VideoEditing;
         Self {
             name: kind.label().into(),
+            aliases: Default::default(),
             layout,
             floating: vec![],
             hide_left: false,
@@ -53,6 +56,25 @@ impl Profile {
             hide_timeline: false,
             script: false,
             height: DEFAULT_BOTTOM_DOCK_SIZE,
+        }
+    }
+    fn title(&self, p: PanelId) -> &str {
+        self.aliases
+            .get(p.id())
+            .map(String::as_str)
+            .unwrap_or(p.label())
+    }
+    fn rename(&mut self, p: PanelId, name: &str) {
+        let name: String = name
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(12)
+            .collect();
+        if name.is_empty() || name == p.label() {
+            self.aliases.remove(p.id());
+        } else {
+            self.aliases.insert(p.id().into(), name);
         }
     }
     fn locate(&self, p: PanelId) -> Option<(DockSide, usize)> {
@@ -118,6 +140,11 @@ impl Profile {
     fn apply(&mut self, op: Move) {
         match op {
             Move::Place(p, s, i, b) => self.place(p, s, i, b),
+            Move::Only(p) => {
+                if let Some((s, i)) = self.locate(p) {
+                    self.layout.dock_mut(s).groups[i] = group(&[p]);
+                }
+            }
             Move::Close(p) => self.detach(p),
             Move::Float(p, pos) => {
                 self.detach(p);
@@ -182,6 +209,7 @@ impl Preferences {
 enum Move {
     Place(PanelId, DockSide, usize, Option<PanelId>),
     Close(PanelId),
+    Only(PanelId),
     Float(PanelId, Pos2),
 }
 #[derive(Default)]
@@ -192,6 +220,7 @@ pub(super) struct Workspace {
     requests: Vec<PanelId>,
     pending: Option<Move>,
     generation: u64,
+    motion_active: bool,
     name: String,
     pub(super) hand: bool,
     pub(super) grid: bool,
@@ -334,6 +363,8 @@ impl Studio {
         ui.menu_button("另存工作区…", |ui| {
             ui.add(
                 e::TextEdit::singleline(&mut self.workspace.name)
+                    .align(e::Align2::LEFT_CENTER)
+                    .margin(e::Margin::symmetric(8, 5))
                     .hint_text("工作区名称")
                     .char_limit(20)
                     .desired_width(160.),
@@ -416,6 +447,12 @@ impl Studio {
             return;
         }
         ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
+            if self.edit.preview.is_some()
+                && !self.workspace.visible(Script)
+                && ui.button("返回编排预览").clicked()
+            {
+                self.workspace.request(Script);
+            }
             let name = &self.workspace.profile().name;
             let limit = ((ui.available_width() - 35.) / 15.).clamp(3., 12.) as usize;
             let mut label: String = name.chars().take(limit).collect();
@@ -447,7 +484,20 @@ impl Studio {
             .max(0.)
             .min(stacks * MIN_DOCK_SIZE);
         let id = self.workspace.generation;
-        if !self.workspace.profile().hide_timeline && !self.doc.scene().is_null() {
+        let motion_visible =
+            self.workspace.visible(Motion) && crate::motion::draft_active(ui.ctx(), &self.doc);
+        if motion_visible
+            && !self.workspace.motion_active
+            && !self.workspace.profile().hide_left
+            && matches!(self.workspace.profile().locate(Layers), Some((Left, _)))
+            && self.workspace.profile().locate(Layers) != self.workspace.profile().locate(Motion)
+        {
+            self.workspace.current().focus(Layers);
+        }
+        self.workspace.motion_active = motion_visible;
+        if (!self.workspace.profile().hide_timeline || motion_visible)
+            && !self.doc.scene().is_null()
+        {
             let max = (ui.available_height() - PLAYER_MIN_HEIGHT - reserve).max(0.);
             let out = e::Panel::bottom(("timeline", id))
                 .default_size(self.workspace.profile().height)
@@ -459,7 +509,16 @@ impl Studio {
                         if self.chat.busy() {
                             ui.disable();
                         }
-                        self.timeline(ui)
+                        if motion_visible
+                            && crate::motion::timeline(ui, &mut self.doc, &mut self.path_editor)
+                        {
+                            return Ok(());
+                        }
+                        if !self.workspace.profile().hide_timeline {
+                            self.timeline(ui)
+                        } else {
+                            Ok(())
+                        }
                     })
                 });
             out.inner?;
@@ -626,6 +685,65 @@ impl Studio {
         }
         Ok(())
     }
+    fn tab_picker(&self, ui: &mut Ui, s: DockSide, i: usize, g: &TabGroup, op: &mut Option<Move>) {
+        ui.weak("添加或移入本组");
+        for q in PanelId::ALL {
+            if !g.panels.contains(&q)
+                && ui
+                    .button(self.workspace.profile().title(q))
+                    .on_hover_text(q.label())
+                    .clicked()
+            {
+                *op = Some(Move::Place(q, s, i, None));
+                ui.close();
+            }
+        }
+    }
+    fn tab_options(
+        &mut self,
+        ui: &mut Ui,
+        p: PanelId,
+        s: DockSide,
+        i: usize,
+        g: &TabGroup,
+        op: &mut Option<Move>,
+    ) {
+        ui.menu_button("添加或移入标签页", |ui| {
+            self.tab_picker(ui, s, i, g, op)
+        });
+        ui.menu_button("重命名标签页", |ui| {
+            let id = ui.make_persistent_id(("rename", self.workspace.generation, p));
+            let mut name = ui
+                .data(|d| d.get_temp::<String>(id))
+                .unwrap_or_else(|| self.workspace.profile().title(p).to_owned());
+            ui.weak(format!("{} · 仅当前工作区", p.label()));
+            let r = ui.add(
+                e::TextEdit::singleline(&mut name)
+                    .align(e::Align2::LEFT_CENTER)
+                    .margin(e::Margin::symmetric(8, 5))
+                    .char_limit(12)
+                    .desired_width(145.),
+            );
+            let apply = r.lost_focus() && ui.input(|k| k.key_pressed(e::Key::Enter))
+                || ui.button("确定").clicked();
+            let reset = ui.button("恢复默认名称").clicked();
+            if apply || reset {
+                self.workspace
+                    .current()
+                    .rename(p, if reset { "" } else { &name });
+                ui.data_mut(|d| d.remove::<String>(id));
+                ui.close();
+            } else {
+                ui.data_mut(|d| d.insert_temp(id, name));
+            }
+        });
+        if g.panels.len() > 1 && ui.button("关闭组内其他标签页").clicked() {
+            *op = Some(Move::Only(p));
+            ui.close();
+        }
+        ui.separator();
+        tab_menu(ui, p, op, false);
+    }
     fn draw_tabs(&mut self, ui: &mut Ui, s: DockSide, i: usize, g: &TabGroup) -> Result<()> {
         let Some(mut active) = g.active_panel() else {
             return Ok(());
@@ -633,7 +751,11 @@ impl Studio {
         let mut op = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            let width = (ui.available_width() - if s == Left { 56. } else { 30. }).max(1.);
+            let plus = ui.available_width() > 240.;
+            let width = (ui.available_width()
+                - if s == Left { 56. } else { 30. }
+                - if plus { 28. } else { 0. })
+            .max(1.);
             let strip = ui.allocate_ui_with_layout(
                 vec2(width, 26.),
                 e::Layout::left_to_right(e::Align::Center),
@@ -649,8 +771,11 @@ impl Studio {
                                 let r = ui
                                     .add_enabled(
                                         !self.chat.busy(),
-                                        e::Button::selectable(active == p, p.label())
-                                            .sense(Sense::click_and_drag()),
+                                        e::Button::selectable(
+                                            active == p,
+                                            self.workspace.profile().title(p),
+                                        )
+                                        .sense(Sense::click_and_drag()),
                                     )
                                     .on_hover_text("拖动调整位置 · 右键停靠或浮动");
                                 if r.clicked() {
@@ -680,7 +805,7 @@ impl Studio {
                                         op = Some(Move::Place(p, s, usize::MAX, None));
                                         ui.close();
                                     }
-                                    tab_menu(ui, p, &mut op, false);
+                                    self.tab_options(ui, p, s, i, g, &mut op);
                                 });
                             }
                         });
@@ -689,15 +814,23 @@ impl Studio {
             if let Some(source) = strip.response.dnd_release_payload::<PanelId>() {
                 op = Some(Move::Place(*source, s, i, None));
             }
+            if plus {
+                ui.menu_button("＋", |ui| self.tab_picker(ui, s, i, g, &mut op))
+                    .response
+                    .on_hover_text("添加或移入标签页");
+            }
             ui.menu_button("⋯", |ui| {
                 for &p in &g.panels {
-                    if ui.selectable_label(active == p, p.label()).clicked() {
+                    if ui
+                        .selectable_label(active == p, self.workspace.profile().title(p))
+                        .clicked()
+                    {
                         active = p;
                         ui.close();
                     }
                 }
                 ui.separator();
-                tab_menu(ui, active, &mut op, false);
+                self.tab_options(ui, active, s, i, g, &mut op);
             });
             if s == Left {
                 ui.add_space((ui.available_width() - 24.).max(0.));
@@ -721,6 +854,24 @@ impl Studio {
             .inner
     }
     fn panel_content(&mut self, ui: &mut Ui, p: PanelId) -> Result<()> {
+        if let Some(error) = self.edit.errors.get(&p) {
+            ui.colored_label(C::LIGHT_RED, format!("{} · 操作失败", p.label()));
+            ui.label(error);
+            if ui.button("复制详情").clicked() {
+                ui.ctx().copy_text(error.clone());
+            }
+            if ui.button("重新打开面板").clicked() {
+                self.edit.errors.remove(&p);
+            }
+            return Ok(());
+        }
+        if let Err(e) = self.panel_body(ui, p) {
+            self.edit.errors.insert(p, format!("{e:#}"));
+            ui.ctx().request_repaint();
+        }
+        Ok(())
+    }
+    fn panel_body(&mut self, ui: &mut Ui, p: PanelId) -> Result<()> {
         if p != Agent && self.chat.busy() {
             ui.disable();
         }
@@ -738,7 +889,11 @@ impl Studio {
                         match p {
                             Project => self.project(ui)?,
                             Assets => self.assets(ui)?,
+                            Character => crate::library::model_panel(ui, &mut self.doc),
                             Actors => {
+                                if ui.button("人物模型工作台 ↗").clicked() {
+                                    self.workspace.request(Character);
+                                }
                                 if crate::library::actors(ui, &mut self.doc, &mut self.models)? {
                                     self.setup = true;
                                     self.workspace.request(Properties);
@@ -802,7 +957,7 @@ impl Studio {
             let [x, y, w, h] = f.rect;
             let bounds = ui.ctx().content_rect();
             let mut op = None;
-            let win = e::Window::new(p.label())
+            let win = e::Window::new(self.workspace.profile().title(p).to_owned())
                 .id(e::Id::unique(("floating", self.workspace.generation, p)))
                 .open(&mut open)
                 .collapsible(false)
@@ -935,6 +1090,23 @@ mod tests {
         assert!(p.visible(Agent));
     }
     #[test]
+    fn custom_tab_settings_are_local_and_backward_compatible() {
+        let mut p = Profile::new(WorkspaceKind::Animation);
+        let mut old = serde_json::to_value(&p).unwrap();
+        old.as_object_mut().unwrap().remove("aliases");
+        let old: Profile = serde_json::from_value(old).unwrap();
+        p.apply(Move::Place(Character, Left, 0, Some(Layers)));
+        p.rename(Character, "  模型编辑  ");
+        p.apply(Move::Only(Character));
+        assert_eq!(p.layout.left.groups[0].panels, [Character]);
+        assert_eq!(p.title(Character), "模型编辑");
+        assert_eq!(old.title(Character), Character.label());
+        p.focus(Layers);
+        assert!(p.visible(Layers));
+        p.rename(Character, "");
+        assert_eq!(p.title(Character), Character.label());
+    }
+    #[test]
     fn custom_layout_round_trip_and_future_version_guard() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("layout.json");
@@ -944,6 +1116,7 @@ mod tests {
         };
         let mut copy = ws.profile().clone();
         copy.name = "自定义布局".into();
+        copy.rename(Layers, "部件");
         copy.apply(Move::Float(Layers, pos2(50., 80.)));
         ws.prefs.profiles.push(copy);
         ws.prefs.selected = 5;
@@ -991,6 +1164,49 @@ mod tests {
             }
             assert_eq!(app.time, 600.);
             assert_eq!(app.doc.path, key);
+        }
+        Ok(())
+    }
+    #[test]
+    fn audit_tabs_keep_stage_width_on_repeated_pointer_motion() -> Result<()> {
+        let mut app = Studio {
+            doc: Document::open(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stage.aaproj"),
+            )?,
+            ..Default::default()
+        };
+        app.chat.init();
+        app.restore_layout();
+        let ctx = e::Context::default();
+        appearance::install(&ctx);
+        for p in [
+            Project, Assets, Actors, Layers, Motion, Script, Agent, Properties,
+        ] {
+            app.workspace.request(p);
+            let mut last = None;
+            for frame in 0..18 {
+                let input = e::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 554.))),
+                    events: vec![e::Event::PointerMoved(pos2(
+                        710. + (frame * 15) as f32,
+                        140.,
+                    ))],
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| {
+                    app.workspace_ui(ui).unwrap();
+                    let width = ui.available_width();
+                    assert!(width >= PLAYER_MIN_WIDTH - 2., "{p:?} {width}");
+                    if frame > 10
+                        && let Some(old) = last
+                    {
+                        assert!(width >= old - 1., "{p:?} keeps expanding {old} -> {width}");
+                    }
+                    last = Some(width);
+                })
+                .drop_without_applying_deltas();
+            }
+            assert!(app.edit.errors.is_empty(), "{:?}", app.edit.errors);
         }
         Ok(())
     }

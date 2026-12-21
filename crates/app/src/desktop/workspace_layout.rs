@@ -87,10 +87,11 @@ pub(super) enum PanelId {
     Effects,
     Parameters,
     Motion,
+    Character,
 }
 
 impl PanelId {
-    pub(super) const ALL: [PanelId; 12] = [
+    pub(super) const ALL: [PanelId; 13] = [
         PanelId::Project,
         PanelId::Layers,
         PanelId::Assets,
@@ -103,6 +104,7 @@ impl PanelId {
         PanelId::Effects,
         PanelId::Parameters,
         PanelId::Motion,
+        PanelId::Character,
     ];
 
     pub(super) fn id(self) -> &'static str {
@@ -119,6 +121,7 @@ impl PanelId {
             PanelId::Effects => "effects",
             PanelId::Parameters => "parameters",
             PanelId::Motion => "motion",
+            PanelId::Character => "character",
         }
     }
 
@@ -136,6 +139,7 @@ impl PanelId {
             PanelId::Effects => "特效",
             PanelId::Parameters => "参数",
             PanelId::Motion => "动作",
+            PanelId::Character => "人物模型",
         }
     }
 
@@ -862,7 +866,8 @@ mod tests {
                 "voice",
                 "effects",
                 "parameters",
-                "motion"
+                "motion",
+                "character"
             ]
         );
         for kind in WorkspaceKind::ALL {

@@ -1,120 +1,12 @@
 use super::*;
+
+mod files;
+mod project_ui;
+mod render_chain;
+
 impl Studio {
     pub(super) fn project(&mut self, ui: &mut Ui) -> Result<()> {
-        if ui.button("＋ 新增分集").clicked() {
-            let idx = arr(&self.doc.p, "episodes").len();
-            push(&mut self.doc.p, "episodes", episode(&uid(), idx + 1));
-            self.doc.select(idx, 0);
-            self.doc.add_scene(false);
-            self.stop();
-            self.reset();
-        }
-        let mut choose = None;
-        for (i, ep) in arr(&self.doc.p, "episodes").iter().enumerate() {
-            ui.push_id(i, |ui| {
-                if ui
-                    .selectable_label(self.doc.ep == i, R::new(st(ep, "name")).strong())
-                    .clicked()
-                {
-                    choose = Some((i, 0))
-                }
-                for (j, s) in arr(ep, "scenes").iter().enumerate() {
-                    ui.push_id(j, |ui| {
-                        ui.horizontal(|ui| {
-                            let key = st(s, "id");
-                            let mut flag = self.targets.contains(key);
-                            if ui
-                                .checkbox(&mut flag, "")
-                                .on_hover_text("加入 Agent 批次")
-                                .changed()
-                            {
-                                if flag {
-                                    self.targets.insert(key.into());
-                                } else {
-                                    self.targets.remove(key);
-                                }
-                            }
-                            if ui
-                                .selectable_label(
-                                    self.doc.ep == i && self.doc.sc == j,
-                                    format!("{:02}  {}", j + 1, st(s, "title")),
-                                )
-                                .clicked()
-                            {
-                                choose = Some((i, j))
-                            }
-                        })
-                    });
-                }
-            });
-        }
-        if let Some((i, j)) = choose {
-            self.stop();
-            self.doc.select(i, j);
-            self.reset();
-        }
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("＋ 场景").clicked() {
-                self.stop();
-                self.doc.add_scene(false);
-                self.reset();
-            }
-            if !self.doc.scene().is_null() && ui.button("复制场景").clicked() {
-                self.stop();
-                self.doc.add_scene(true);
-                self.reset();
-            }
-        });
-        let e = self.doc.ep;
-        let i = self.doc.sc;
-        if !self.doc.p["episodes"][e].is_null() {
-            let ep = &mut self.doc.p["episodes"][e];
-            ui.label("分集名称");
-            let mut name = st(ep, "name").to_string();
-            if ui.text_edit_singleline(&mut name).changed() {
-                ep["name"] = json!(name)
-            }
-            if !ep["scenes"][i].is_null() {
-                let s = &mut ep["scenes"][i];
-                let mut name = st(s, "title").to_string();
-                ui.label("场景名称");
-                if ui.text_edit_singleline(&mut name).changed() {
-                    s["title"] = json!(name)
-                }
-                let scenes = ep["scenes"].as_array_mut().unwrap();
-                ui.horizontal(|ui| {
-                    if ui.button("上移").clicked() && i > 0 {
-                        scenes.swap(i, i - 1);
-                        self.doc.sc = i - 1;
-                    }
-                    if ui.button("下移").clicked() && i + 1 < scenes.len() {
-                        scenes.swap(i, i + 1);
-                        self.doc.sc = i + 1;
-                    }
-                    if ui.button("删除").clicked() {
-                        self.confirm = true;
-                    }
-                });
-                if self.confirm {
-                    ui.colored_label(C::LIGHT_RED, "删除当前场景及其剧本？");
-                    ui.horizontal(|ui| {
-                        if ui.button("确认").clicked() {
-                            self.targets.remove(st(&scenes[i], "id"));
-                            scenes.remove(i);
-                            self.doc.sc = i.saturating_sub(1);
-                            self.doc.block = 0;
-                            self.doc.object.clear();
-                            self.confirm = false;
-                        }
-                        if ui.button("取消").clicked() {
-                            self.confirm = false;
-                        }
-                    });
-                }
-            }
-        }
-        Ok(())
+        project_ui::show(self, ui)
     }
     pub(super) fn layers(&mut self, ui: &mut Ui) -> Result<()> {
         use transport::{Icon, icon};
@@ -125,8 +17,14 @@ impl Studio {
             .map(|object| st(object, "id"))
             .collect();
         self.group.retain(|id| ids.contains(id.as_str()));
+        let chain_window = ui.make_persistent_id("scene-render-chain");
+        let layer_scope = ui.make_persistent_id((&self.doc.path, st(self.doc.scene(), "id")));
+        let focus_key = layer_scope.with("locate-layer");
         ui.horizontal(|ui| {
             ui.weak(format!("{} 个图层", self.doc.objs().len()));
+            if ui.small_button("渲染链").clicked() {
+                ui.data_mut(|data| data.insert_temp(chain_window, true));
+            }
             ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
                 ui.menu_button("＋", |ui| {
                     for (kind, name) in [
@@ -163,6 +61,13 @@ impl Studio {
                 }
             });
         });
+        let focus = render_chain::show(self, ui, chain_window)
+            .or_else(|| ui.data_mut(|data| data.remove_temp::<String>(focus_key)))
+            .filter(|id| self.doc.objs().iter().any(|o| o["id"] == id.as_str()));
+        if let Some(id) = &focus {
+            self.layer_filter.clear();
+            self.inspect_layer(id.clone());
+        }
         ui.add(
             e::TextEdit::singleline(&mut self.layer_filter)
                 .hint_text("搜索图层")
@@ -175,61 +80,207 @@ impl Studio {
         let query = self.layer_filter.trim().to_lowercase();
         let rows = layer_rows(self.doc.objs());
         let matches = matching_layers(self.doc.objs(), &rows, &query);
-        e::ScrollArea::vertical().id_salt("scene-layers").show(ui, |ui| {
-            if rows.is_empty() {
-                ui.weak("本场暂无图层");
-            } else if !matches.iter().any(|&matched| matched) {
-                ui.weak("没有匹配的图层");
-            }
-            ui.spacing_mut().item_spacing = vec2(3., 2.);
-            let mut folded = None;
-            for ((index, depth, branch), matched) in rows.into_iter().zip(matches) {
-                if !matched || folded.is_some_and(|parent| depth > parent) { continue; }
-                folded = None;
-                let object = &self.doc.objs()[index];
-                let name = st(object, "name").to_owned();
-                let id = st(object, "id").to_owned();
-                let visible = object["visible"] != false;
-                ui.push_id(&id, |ui| {
-                    let selected = self.doc.object == id;
-                    e::Frame::new().corner_radius(5.).fill(if selected { ui.visuals().selection.bg_fill } else { C::TRANSPARENT }).show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add_space(depth.min(5) as f32 * 8.);
-                            let fold_id = ui.scope_id().with("fold");
-                            let mut closed = ui.data(|data| data.get_temp::<bool>(fold_id).unwrap_or_default());
-                            if branch && query.is_empty() {
-                                if icon(ui, Icon::Chevron(closed), if closed { "展开组" } else { "折叠组" }, false, false).clicked() {
-                                    closed = !closed;
-                                    ui.data_mut(|data| data.insert_temp(fold_id, closed));
-                                }
-                                if closed { folded = Some(depth); }
-                            } else {
-                                ui.add_space(24.);
-                            }
-                            ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                                let (eye, hint) = if visible { (Icon::Eye, "隐藏图层") } else { (Icon::EyeOff, "显示图层") };
-                                if icon(ui, eye, hint, false, false).clicked() {
-                                    self.doc.scene_mut()["setup"]["objects"][index]["visible"] = json!(!visible);
-                                }
-                                let checked = self.group.contains(&id);
-                                if icon(ui, Icon::CheckBox(checked), if checked { "取消勾选" } else { "勾选图层" }, checked, false).clicked() {
-                                    if checked { self.group.remove(&id); } else { self.group.insert(id.clone()); }
-                                }
-                                ui.with_layout(e::Layout::left_to_right(e::Align::Center), |ui| {
-                                    let label = if visible { R::new(&name) } else { R::new(&name).weak() };
-                                    if ui.add(e::Label::new(label).truncate().sense(Sense::click())).on_hover_text(&name).clicked() {
-                                        self.doc.object = id.clone();
-                                        self.workspace.request(PanelId::Properties);
-                                        self.inspector_hidden = false;
-                                    }
-                                });
-                            });
-                        });
-                    });
-                });
-            }
-        });
+        let reveal = focus
+            .as_ref()
+            .map(|id| locate_path(self.doc.objs(), &rows, id))
+            .unwrap_or_default();
+        let mut locate = None;
+        let mut visibility_changed = false;
+        let mask_links = if self.doc.objs().iter().any(|o| o["type"] == "mask") {
+            let frame = evaluate(
+                self.doc.root(),
+                &self.doc.p,
+                self.doc.scene(),
+                self.time,
+                self.setup,
+            );
+            render_chain::layer_masks(&frame.objects)
+                .into_iter()
+                .map(|(id, masks)| {
+                    let links = masks
+                        .into_iter()
+                        .map(|o| {
+                            let id = st(o, "id").to_owned();
+                            let label = st(o, "name");
+                            (
+                                if label.is_empty() {
+                                    id.clone()
+                                } else {
+                                    label.to_owned()
+                                },
+                                id,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    (id.to_owned(), links)
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        } else {
+            Default::default()
+        };
+        e::ScrollArea::vertical()
+            .id_salt("scene-layers")
+            .show(ui, |ui| {
+                if rows.is_empty() {
+                    ui.weak("本场暂无图层");
+                } else if !matches.iter().any(|&matched| matched) {
+                    ui.weak("没有匹配的图层");
+                }
+                ui.spacing_mut().item_spacing = vec2(3., 2.);
+                let mut folded = None;
+                for ((index, depth, branch), matched) in rows.into_iter().zip(matches) {
+                    if !matched || folded.is_some_and(|parent| depth > parent) {
+                        continue;
+                    }
+                    folded = None;
+                    let object = &self.doc.objs()[index];
+                    let name = layer_title(object).to_owned();
+                    let id = st(object, "id").to_owned();
+                    let visible = object["visible"] != false;
+                    let row = ui
+                        .push_id(&id, |ui| {
+                            let selected = self.doc.object == id;
+                            e::Frame::new()
+                                .corner_radius(5.)
+                                .fill(if selected {
+                                    ui.visuals().selection.bg_fill
+                                } else {
+                                    C::TRANSPARENT
+                                })
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(depth.min(5) as f32 * 8.);
+                                        let fold_id = layer_scope.with(("fold", &id));
+                                        let mut closed = ui.data(|data| {
+                                            data.get_temp::<bool>(fold_id).unwrap_or_default()
+                                        });
+                                        if branch && query.is_empty() {
+                                            if reveal.contains(&index) && closed {
+                                                closed = false;
+                                                ui.data_mut(|data| {
+                                                    data.insert_temp(fold_id, false)
+                                                });
+                                            }
+                                            if icon(
+                                                ui,
+                                                Icon::Chevron(closed),
+                                                if closed { "展开组" } else { "折叠组" },
+                                                false,
+                                                false,
+                                            )
+                                            .clicked()
+                                            {
+                                                closed = !closed;
+                                                ui.data_mut(|data| {
+                                                    data.insert_temp(fold_id, closed)
+                                                });
+                                            }
+                                            if closed {
+                                                folded = Some(depth);
+                                            }
+                                        } else {
+                                            ui.add_space(24.);
+                                        }
+                                        ui.with_layout(
+                                            e::Layout::right_to_left(e::Align::Center),
+                                            |ui| {
+                                                let (eye, hint) = if visible {
+                                                    (Icon::Eye, "隐藏图层")
+                                                } else {
+                                                    (Icon::EyeOff, "显示图层")
+                                                };
+                                                if icon(ui, eye, hint, false, false).clicked() {
+                                                    self.doc.scene_mut()["setup"]["objects"]
+                                                        [index]["visible"] = json!(!visible);
+                                                    visibility_changed = true;
+                                                }
+                                                let checked = self.group.contains(&id);
+                                                if icon(
+                                                    ui,
+                                                    Icon::CheckBox(checked),
+                                                    if checked {
+                                                        "取消勾选"
+                                                    } else {
+                                                        "勾选图层"
+                                                    },
+                                                    checked,
+                                                    false,
+                                                )
+                                                .clicked()
+                                                {
+                                                    if checked {
+                                                        self.group.remove(&id);
+                                                    } else {
+                                                        self.group.insert(id.clone());
+                                                    }
+                                                }
+                                                if let Some(masks) = mask_links.get(&id) {
+                                                    ui.menu_button(
+                                                        format!("罩 {}", masks.len()),
+                                                        |ui| {
+                                                            for (name, mask) in masks {
+                                                                if ui
+                                                                    .button(format!("定位：{name}"))
+                                                                    .clicked()
+                                                                {
+                                                                    locate = Some(mask.clone());
+                                                                    ui.close();
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                    .response
+                                                    .on_hover_text(
+                                                        "此层受遮罩裁切；点击查看并定位遮罩",
+                                                    );
+                                                }
+                                                ui.with_layout(
+                                                    e::Layout::left_to_right(e::Align::Center),
+                                                    |ui| {
+                                                        let label = if visible {
+                                                            R::new(&name)
+                                                        } else {
+                                                            R::new(&name).weak()
+                                                        };
+                                                        if ui
+                                                            .add(
+                                                                e::Label::new(label)
+                                                                    .truncate()
+                                                                    .sense(Sense::click()),
+                                                            )
+                                                            .on_hover_text(&name)
+                                                            .clicked()
+                                                        {
+                                                            self.inspect_layer(id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                })
+                                .response
+                        })
+                        .inner;
+                    if focus.as_deref() == Some(id.as_str()) {
+                        row.scroll_to_me(Some(e::Align::Center));
+                    }
+                }
+            });
+        if visibility_changed {
+            self.invalidate_stage();
+        }
+        if let Some(id) = locate {
+            ui.data_mut(|data| data.insert_temp(focus_key, id));
+            ui.ctx().request_repaint();
+        }
         Ok(())
+    }
+
+    fn inspect_layer(&mut self, id: String) {
+        self.doc.object = id;
+        self.workspace.request(PanelId::Properties);
+        self.inspector_hidden = false;
     }
 
     fn layer_selection_tools(&mut self, ui: &mut Ui) -> Result<()> {
@@ -282,6 +333,35 @@ impl Studio {
     }
 }
 
+// Use the displayed tree, including its deterministic orphan/cycle fallback.
+fn locate_path(objects: &[V], rows: &[(usize, usize, bool)], id: &str) -> Vec<usize> {
+    let mut parents = Vec::new();
+    for &(index, depth, _) in rows {
+        parents.truncate(depth);
+        if st(&objects[index], "id") == id {
+            return parents;
+        }
+        parents.push(index);
+    }
+    Vec::new()
+}
+
+pub(super) fn layer_title(o: &V) -> &str {
+    ["name", "alias", "id", "type"]
+        .into_iter()
+        .map(|k| st(o, k).trim())
+        .find(|v| !v.is_empty())
+        .unwrap_or("未命名图层")
+}
+#[test]
+fn unnamed_layers_can_be_found_by_their_displayed_id() {
+    let objects = [json!({"name":"  ","id":"Prop_1"})];
+    assert_eq!(layer_title(&objects[0]), "Prop_1");
+    assert_eq!(
+        matching_layers(&objects, &[(0, 0, false)], "prop_1"),
+        [true]
+    );
+}
 fn matching_layers(objects: &[V], rows: &[(usize, usize, bool)], query: &str) -> Vec<bool> {
     if query.is_empty() {
         return vec![true; rows.len()];
@@ -290,7 +370,7 @@ fn matching_layers(objects: &[V], rows: &[(usize, usize, bool)], query: &str) ->
     let mut ancestors = Vec::new();
     for (row, &(index, depth, _)) in rows.iter().enumerate() {
         ancestors.truncate(depth);
-        if st(&objects[index], "name").to_lowercase().contains(query) {
+        if layer_title(&objects[index]).to_lowercase().contains(query) {
             matching[row] = true;
             for &ancestor in &ancestors {
                 matching[ancestor] = true;
@@ -349,4 +429,13 @@ fn layer_order_with_orphans_and_cycles() {
             (4, 0, true)
         ]
     );
+}
+
+#[test]
+fn mask_locator_reveals_only_its_ancestor_path() {
+    let list = json!([{"id":"g"},{"id":"nested","parentId":"g"},{"id":"mask","parentId":"nested"},{"id":"other"}]);
+    let objects = list.as_array().unwrap();
+    let rows = layer_rows(objects);
+    assert_eq!(locate_path(objects, &rows, "mask"), [0, 1]);
+    assert!(locate_path(objects, &rows, "other").is_empty());
 }

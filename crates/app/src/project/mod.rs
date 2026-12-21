@@ -1,3 +1,4 @@
+pub(crate) mod asset_links;
 pub(crate) mod cast;
 pub(crate) mod document;
 pub(crate) mod editor;

@@ -1,5 +1,7 @@
 use super::*;
-use media::{Fit, Settings};
+use media::{
+    ExportCancelled, ExportControl, ExportProgress, ExportReport, ExportStage, Fit, Settings,
+};
 use std::fs;
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 struct Saved {
@@ -64,18 +66,26 @@ pub(super) struct Tools {
     source: Option<image::RgbaImage>,
     thumb: Option<(u32, u32, Fit, e::TextureHandle)>,
     pub(super) jobs: Vec<Job>,
-    pub(super) events: Option<mpsc::Receiver<String>>,
 }
 impl Tools {
-    pub(super) fn open(&mut self, gpu: Option<&Renderer>, (w, h): (u32, u32)) {
+    pub(super) fn open(&mut self, stage: Option<&Stage>) {
         self.jobs.clear();
         self.message.clear();
         self.thumb = None;
         self.locked = false;
-        self.source = gpu
-            .and_then(|g| g.pixels().ok())
-            .and_then(|v| image::RgbaImage::from_raw(w, h, v))
+        // The preview target is capped independently of project and output resolution.
+        self.source = stage
+            .filter(|s| s.visible())
+            .and_then(|stage| {
+                let tex = stage.texture();
+                image::RgbaImage::from_raw(
+                    tex.width(),
+                    tex.height(),
+                    stage.renderer().pixels().ok()?,
+                )
+            })
             .map(|img| {
+                let (w, h) = img.dimensions();
                 let ratio = 540. / w.max(h) as f32;
                 image::imageops::thumbnail(
                     &img,
@@ -269,48 +279,437 @@ impl Tools {
             .clicked()
     }
 }
-pub(super) fn run(
-    jobs: Vec<Job>,
-    dir: &Path,
-    root: &Path,
-    p: &V,
-    progress: Arc<AtomicU32>,
-    tx: mpsc::Sender<String>,
-    current: Arc<AtomicU32>,
-) -> String {
-    let total = jobs.len();
-    let mut errors = vec![];
-    for (i, job) in jobs.into_iter().enumerate() {
-        let name = format!(
-            "{:03}-第{:02}集-{}.{}",
-            i + 1,
-            job.ep + 1,
-            job.cfg.preset.map_or("project", |p| p.id),
-            job.cfg.extension()
-        );
-        let dest = dir.join(&name);
-        progress.store(0, Ordering::Relaxed);
-        current.store(i as u32, Ordering::Release);
-        let _ = tx.send(format!("队列 {}/{} · {name}", i + 1, total));
-        if let Err(err) = media::export(
-            root,
-            p,
-            &p["episodes"][job.ep],
-            &dest,
-            progress.clone(),
-            job.cfg,
-        ) {
-            errors.push(format!("{name}: {err:#}"));
+#[derive(Clone)]
+struct Output {
+    episode: usize,
+    dest: PathBuf,
+    settings: Settings,
+}
+
+#[derive(Clone)]
+pub(super) struct Request {
+    outputs: Vec<Output>,
+    project: Arc<V>,
+    root: PathBuf,
+    batch: bool,
+}
+impl Request {
+    pub fn single(episode: usize, dest: PathBuf, settings: Settings, p: &V, root: &Path) -> Self {
+        Self {
+            outputs: vec![Output {
+                episode,
+                dest,
+                settings,
+            }],
+            project: Arc::new(p.clone()),
+            root: root.to_owned(),
+            batch: false,
         }
     }
-    format!(
-        "批量导出 · 成功 {} / {} · {} {}",
-        total - errors.len(),
-        total,
-        dir.display(),
-        errors.join("；")
-    )
+    pub fn batch(jobs: Vec<Job>, dir: &Path, p: &V, root: &Path) -> Self {
+        let outputs = jobs
+            .into_iter()
+            .enumerate()
+            .map(|(i, job)| {
+                let name = format!(
+                    "{:03}-第{:02}集-{}.{}",
+                    i + 1,
+                    job.ep + 1,
+                    job.cfg.preset.map_or("project", |p| p.id),
+                    job.cfg.extension()
+                );
+                Output {
+                    episode: job.ep,
+                    dest: dir.join(name),
+                    settings: job.cfg,
+                }
+            })
+            .collect();
+        Self {
+            outputs,
+            project: Arc::new(p.clone()),
+            root: root.to_owned(),
+            batch: true,
+        }
+    }
+
+    fn run(&self, control: &Arc<ExportControl>, current: &AtomicU32) -> Report {
+        self.run_with(control, current, |output| {
+            media::export_controlled(
+                &self.root,
+                &self.project,
+                &self.project["episodes"][output.episode],
+                &output.dest,
+                control.clone(),
+                output.settings,
+            )
+        })
+    }
+
+    fn run_with(
+        &self,
+        control: &ExportControl,
+        current: &AtomicU32,
+        mut export: impl FnMut(&Output) -> Result<ExportReport>,
+    ) -> Report {
+        let started = Instant::now();
+        let mut outcomes = Vec::with_capacity(self.outputs.len());
+        for (i, output) in self.outputs.iter().enumerate() {
+            if control.is_cancelled() {
+                outcomes.push(Outcome::Skipped);
+                continue;
+            }
+            current.store(i as u32, Ordering::Release);
+            let start = Instant::now();
+            outcomes.push(match export(output) {
+                Ok(stats) => Outcome::Success(stats),
+                Err(err) if err.is::<ExportCancelled>() || control.is_cancelled() => {
+                    Outcome::Cancelled
+                }
+                Err(err) => Outcome::Failed(format!("{err:#}"), start.elapsed()),
+            });
+        }
+        Report {
+            outcomes,
+            elapsed: started.elapsed(),
+        }
+    }
+
+    fn retry(&self, report: &Report) -> Option<Self> {
+        let outputs: Vec<_> = self
+            .outputs
+            .iter()
+            .zip(&report.outcomes)
+            .filter_map(|(job, outcome)| {
+                (!matches!(outcome, Outcome::Success(_))).then(|| job.clone())
+            })
+            .collect();
+        (!outputs.is_empty()).then(|| Self {
+            outputs,
+            ..self.clone()
+        })
+    }
+
+    fn choose_retry_destination(&mut self) -> bool {
+        if self.batch {
+            let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+                return false;
+            };
+            for output in &mut self.outputs {
+                output.dest = dir.join(output.dest.file_name().unwrap());
+            }
+        } else {
+            let output = &mut self.outputs[0];
+            let ext = output.settings.extension();
+            let mut picker = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext]);
+            if let Some(dir) = output.dest.parent() {
+                picker = picker.set_directory(dir);
+            }
+            if let Some(name) = output.dest.file_name() {
+                picker = picker.set_file_name(name.to_string_lossy());
+            }
+            let Some(dest) = picker.save_file() else {
+                return false;
+            };
+            output.dest = dest;
+        }
+        true
+    }
 }
+
+#[derive(Debug)]
+enum Outcome {
+    Success(ExportReport),
+    Cancelled,
+    Skipped,
+    Failed(String, Duration),
+}
+#[derive(Debug)]
+struct Report {
+    outcomes: Vec<Outcome>,
+    elapsed: Duration,
+}
+impl Report {
+    fn summary(&self) -> String {
+        let success = self
+            .outcomes
+            .iter()
+            .filter(|x| matches!(x, Outcome::Success(_)))
+            .count();
+        let failed = self
+            .outcomes
+            .iter()
+            .filter(|x| matches!(x, Outcome::Failed(..)))
+            .count();
+        let cancelled = self.outcomes.len() - success - failed;
+        format!(
+            "导出 · 成功 {success}/{} · 失败 {failed} · 取消或未执行 {cancelled}",
+            self.outcomes.len()
+        )
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Monitor {
+    active: Option<Running>,
+    result: Option<(Request, Report)>,
+}
+struct Running {
+    request: Request,
+    control: Arc<ExportControl>,
+    current: Arc<AtomicU32>,
+    reports: mpsc::Receiver<Report>,
+    started: Instant,
+}
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+impl Monitor {
+    fn start(
+        &mut self,
+        request: Request,
+        percent: Arc<AtomicU32>,
+    ) -> (
+        Arc<AtomicU32>,
+        impl FnOnce() -> Result<Finished> + Send + 'static + use<>,
+    ) {
+        let control = Arc::new(ExportControl::new(percent));
+        let current = Arc::new(AtomicU32::new(0));
+        let (tx, reports) = mpsc::channel();
+        self.result = None;
+        self.active = Some(Running {
+            request: request.clone(),
+            control: control.clone(),
+            current: current.clone(),
+            reports,
+            started: Instant::now(),
+        });
+        (current.clone(), move || {
+            let report = request.run(&control, &current);
+            let result = match report.outcomes.as_slice() {
+                [Outcome::Success(stats)] if !request.batch => {
+                    Finished::Video(request.outputs[0].dest.clone(), stats.codec)
+                }
+                _ => Finished::Batch(report.summary()),
+            };
+            let _ = tx.send(report);
+            Ok(result)
+        })
+    }
+
+    pub fn poll(&mut self) {
+        let Some(active) = &self.active else { return };
+        let report = match active.reports.try_recv() {
+            Ok(report) => report,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Report {
+                outcomes: active
+                    .request
+                    .outputs
+                    .iter()
+                    .map(|_| {
+                        Outcome::Failed(
+                            "导出任务异常结束，未能确认结果；已有文件不会被覆盖。".into(),
+                            active.started.elapsed(),
+                        )
+                    })
+                    .collect(),
+                elapsed: active.started.elapsed(),
+            },
+        };
+        let active = self.active.take().unwrap();
+        self.result = Some((active.request.clone(), report));
+    }
+
+    pub fn dialog(&mut self, ui: &Ui, busy: bool) -> (bool, Option<Request>) {
+        if let Some(run) = &self.active {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            e::Modal::new(e::Id::unique("export-progress-audit")).show(ui.ctx(), |ui| {
+                ui.set_min_width(390.);
+                ui.heading("正在导出视频");
+                let i = run.current.load(Ordering::Acquire) as usize;
+                if let Some(output) = run.request.outputs.get(i) {
+                    if run.request.batch {
+                        ui.label(format!(
+                            "队列 {}/{} · 第 {} 集",
+                            i + 1,
+                            run.request.outputs.len(),
+                            output.episode + 1
+                        ));
+                    }
+                    ui.add(e::Label::new(output.dest.display().to_string()).wrap());
+                }
+                export_progress(ui, &run.control.snapshot());
+                if run.control.is_cancelled() {
+                    ui.label("正在取消并清理临时文件…");
+                } else if ui
+                    .button(if run.request.batch {
+                        "取消队列"
+                    } else {
+                        "取消导出"
+                    })
+                    .clicked()
+                {
+                    run.control.cancel();
+                }
+            });
+            return (true, None);
+        }
+        let Some((request, report)) = &self.result else {
+            return (false, None);
+        };
+        let mut close = false;
+        let mut retry = false;
+        let next = request.retry(report);
+        let modal = e::Modal::new(e::Id::unique("export-result-audit")).show(ui.ctx(), |ui| {
+            ui.set_width(455.);
+            ui.heading("导出结果");
+            ui.label(report.summary());
+            ui.weak(format!("总耗时 {}", elapsed(report.elapsed)));
+            e::ScrollArea::vertical()
+                .max_height((ui.ctx().content_rect().height() - 200.).clamp(90., 345.))
+                .show(ui, |ui| {
+                    for (output, outcome) in request.outputs.iter().zip(&report.outcomes) {
+                        ui.separator();
+                        ui.strong(format!("第 {} 集", output.episode + 1));
+                        ui.add(e::Label::new(output.dest.display().to_string()).wrap());
+                        match outcome {
+                            Outcome::Success(stats) => {
+                                let seconds = stats.elapsed.as_secs_f64();
+                                ui.label(format!(
+                                    "{} · {} · {} 帧 · 用时 {}",
+                                    stats.codec.label(),
+                                    file_size(stats.bytes),
+                                    stats.frames,
+                                    elapsed(stats.elapsed)
+                                ));
+                                if seconds > 0. {
+                                    ui.weak(format!(
+                                        "平均 {:.1} 帧/秒 · {:.2}× 实时",
+                                        stats.frames as f64 / seconds,
+                                        stats.video_seconds / seconds
+                                    ));
+                                }
+                            }
+                            Outcome::Cancelled => {
+                                ui.weak("已取消，未发布文件");
+                            }
+                            Outcome::Skipped => {
+                                ui.weak("未执行");
+                            }
+                            Outcome::Failed(error, spent) => {
+                                ui.add(
+                                    e::Label::new(
+                                        R::new(format!("失败（{}）：{error}", elapsed(*spent)))
+                                            .color(C::LIGHT_RED),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        }
+                    }
+                });
+            ui.horizontal(|ui| {
+                if next.is_some() {
+                    retry = ui
+                        .add_enabled(
+                            !busy,
+                            e::Button::new(if request.batch {
+                                "重试未完成项…"
+                            } else {
+                                "重试…"
+                            }),
+                        )
+                        .clicked();
+                }
+                close = ui.button("关闭").clicked();
+            });
+        });
+        if retry
+            && let Some(mut next) = next
+            && next.choose_retry_destination()
+        {
+            return (true, Some(next));
+        }
+        if close || modal.should_close() {
+            self.result = None;
+        }
+        (true, None)
+    }
+}
+
+impl Studio {
+    pub(super) fn start_export_request(&mut self, request: Request) {
+        if self.worker.is_some() {
+            return;
+        }
+        let count = request.outputs.len() as u32;
+        let (current, run) = self
+            .export_options
+            .monitor
+            .start(request, self.progress.clone());
+        self.batch_progress = (count > 1).then_some((current, count));
+        self.job_as(TaskKind::Export, run);
+    }
+}
+
+fn export_progress(ui: &mut Ui, p: &ExportProgress) {
+    ui.label(match p.stage {
+        ExportStage::Prepare => "准备渲染器与素材",
+        ExportStage::Audio => "准备音频与混音",
+        ExportStage::Encoder => "准备编码器",
+        ExportStage::Frames => "渲染帧并编码",
+        ExportStage::Finalize => "等待编码器封装完成",
+        ExportStage::Publish => "保存最终文件",
+    });
+    if let Some(codec) = p.codec {
+        ui.weak(if p.fallback {
+            format!("硬件编码失败，改用 {}", codec.label())
+        } else {
+            codec.label().to_owned()
+        });
+    }
+    if let Some(scene) = p.scene {
+        ui.label(format!("场景 {}/{}", scene + 1, p.scenes));
+    }
+    ui.add(e::ProgressBar::new(p.percent() as f32 / 100.).text(format!(
+        "{}% · {} / {} 帧",
+        p.percent(),
+        p.done,
+        p.frames
+    )));
+    ui.weak(format!(
+        "已用 {} · {}",
+        elapsed(p.elapsed),
+        p.eta.map_or_else(
+            || "预计剩余 —".to_owned(),
+            |eta| format!("预计帧处理剩余 {}（不含封装）", elapsed(eta))
+        )
+    ));
+}
+
+fn elapsed(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        return format!("{:.1} 秒", d.as_secs_f64());
+    }
+    if s < 3600 {
+        return format!("{} 分 {:02} 秒", s / 60, s % 60);
+    }
+    format!("{} 小时 {:02} 分 {:02} 秒", s / 3600, s / 60 % 60, s % 60)
+}
+
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1048576 => format!("{:.2} KiB", bytes as f64 / 1024.),
+        1048576..1073741824 => format!("{:.2} MiB", bytes as f64 / 1048576.),
+        _ => format!("{:.2} GiB", bytes as f64 / 1073741824.),
+    }
+}
+
 #[test]
 fn custom_roundtrip() -> Result<()> {
     let file = std::env::temp_dir().join(format!("export-{}.json", crate::editor::uid()));
@@ -334,33 +733,66 @@ fn custom_roundtrip() -> Result<()> {
 }
 #[test]
 fn queue_continues_after_existing_file() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("batch-{}", crate::editor::uid()));
-    fs::create_dir(&dir)?;
-    let existing = dir.join("001-第01集-project.mp4");
+    let dir = tempfile::tempdir()?;
+    let existing = dir.path().join("001-第01集-project.mp4");
     fs::write(&existing, b"keep")?;
-    let (tx, rx) = mpsc::channel();
     let jobs = (0..2)
         .map(|ep| Job {
             ep,
             cfg: Settings::default(),
         })
         .collect();
-    let report = run(
-        jobs,
-        &dir,
-        &dir,
-        &json!({"episodes":[{},{}]}),
-        Default::default(),
-        tx,
-        Default::default(),
+    let request = Request::batch(jobs, dir.path(), &json!({"episodes":[{},{}]}), dir.path());
+    let report = request.run(
+        &Arc::new(ExportControl::new(Default::default())),
+        &AtomicU32::new(0),
     );
-    assert_eq!(rx.try_iter().count(), 2);
-    assert!(report.contains("没有场景"));
+    assert!(matches!(&report.outcomes[0], Outcome::Failed(error, _) if error.contains("尚不存在")));
+    assert!(matches!(&report.outcomes[1], Outcome::Failed(error, _) if error.contains("没有场景")));
     assert_eq!(fs::read(&existing)?, b"keep");
-    fs::remove_file(existing)?;
-    fs::remove_dir(dir)?;
     Ok(())
 }
+
+#[test]
+fn cancelled_queue_retries_only_unfinished_outputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let jobs = (0..3)
+        .map(|ep| Job {
+            ep,
+            cfg: Settings::default(),
+        })
+        .collect();
+    let request = Request::batch(jobs, dir.path(), &V::Null, dir.path());
+    let control = ExportControl::new(Default::default());
+    let index = AtomicU32::new(0);
+    let report = request.run_with(&control, &index, |output| match output.episode {
+        0 => Ok(ExportReport {
+            codec: Encoder::Cpu,
+            bytes: 1024,
+            frames: 10,
+            elapsed: Duration::from_secs(1),
+            video_seconds: 0.4,
+        }),
+        1 => {
+            control.cancel();
+            Err(ExportCancelled.into())
+        }
+        _ => panic!("cancelled queue started another export"),
+    });
+    assert_eq!(index.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        &report.outcomes[..],
+        [Outcome::Success(_), Outcome::Cancelled, Outcome::Skipped]
+    ));
+    let next = request.retry(&report).unwrap();
+    assert_eq!(
+        next.outputs.iter().map(|o| o.episode).collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(next.outputs[0].dest, request.outputs[1].dest);
+    Ok(())
+}
+
 #[test]
 fn mixed_container_queue() -> Result<()> {
     let Some(path) = std::env::var_os("AA_TEST_EXPORT_PROJECT") else {
@@ -371,7 +803,6 @@ fn mixed_container_queue() -> Result<()> {
         .join("../../target")
         .join(format!("mixed-{}", crate::editor::uid()));
     fs::create_dir(&dir)?;
-    let (tx, _rx) = mpsc::channel();
     let mut jobs = vec![];
     for (id, fit) in [
         ("prores422hq", Fit::Pad),
@@ -383,16 +814,19 @@ fn mixed_container_queue() -> Result<()> {
         cfg.fit = fit;
         jobs.push(Job { ep: 0, cfg });
     }
-    let report = run(
-        jobs,
-        &dir,
-        doc.root(),
-        &doc.p,
-        Default::default(),
-        tx,
-        Default::default(),
+    let request = Request::batch(jobs, &dir, &doc.p, doc.root());
+    let report = request.run(
+        &Arc::new(ExportControl::new(Default::default())),
+        &AtomicU32::new(0),
     );
-    println!("{report}");
-    assert!(report.contains("成功 4 / 4"));
+    for (output, outcome) in request.outputs.iter().zip(&report.outcomes) {
+        println!("{}: {outcome:?}", output.dest.display());
+        let Outcome::Success(stats) = outcome else {
+            panic!("export failed: {outcome:?}")
+        };
+        assert_eq!(fs::metadata(&output.dest)?.len(), stats.bytes);
+        assert!(stats.bytes > 0 && stats.frames > 0 && stats.video_seconds > 0.);
+    }
+    assert!(request.retry(&report).is_none());
     Ok(())
 }

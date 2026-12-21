@@ -1,4 +1,6 @@
 use super::*;
+#[path = "playback/preview_audio.rs"]
+mod preview_audio;
 #[path = "export_tools.rs"]
 mod tools;
 use media::{Detection, Encoder, Quality, Speed};
@@ -6,6 +8,7 @@ use media::{Detection, Encoder, Quality, Speed};
 pub(super) struct ExportOptions {
     open: bool,
     tools: tools::Tools,
+    monitor: tools::Monitor,
     settings: media::Settings,
     detection: Option<Detection>,
     pending: Option<mpsc::Receiver<Detection>>,
@@ -24,6 +27,12 @@ pub(super) struct Scrub {
     active: Option<Arc<AtomicU32>>,
     last: Option<Instant>,
     worker: Option<std::thread::JoinHandle<Result<()>>>,
+    preparing: Option<preview_audio::Pending>,
+}
+impl Scrub {
+    pub(super) fn cancel_preparation(&mut self) {
+        self.preparing = None;
+    }
 }
 impl Drop for Scrub {
     fn drop(&mut self) {
@@ -34,6 +43,9 @@ impl Drop for Scrub {
 }
 impl Studio {
     pub(super) fn scrub_to(&mut self, ms: f32) {
+        if self.scrub.preparing.is_some() {
+            return;
+        }
         if self
             .scrub
             .last
@@ -102,11 +114,9 @@ impl Studio {
     pub(super) fn export(&mut self) -> Result<()> {
         self.doc.save()?;
         self.export_options.open = true;
-        let res = &self.doc.p["meta"]["resolution"];
-        let size = (n(res, "w", 1920.) as u32, n(res, "h", 1080.) as u32);
         self.export_options
             .tools
-            .open(self.view.as_ref().map(|v| v.stage.renderer()), size);
+            .open(self.view.as_ref().map(|v| &v.stage));
         self.detect_encoders();
         Ok(())
     }
@@ -132,6 +142,16 @@ impl Studio {
         });
     }
     pub(super) fn export_dialog(&mut self, ui: &mut Ui) -> Result<bool> {
+        let (active, retry) = self
+            .export_options
+            .monitor
+            .dialog(ui, self.worker.is_some());
+        if let Some(request) = retry {
+            self.start_export_request(request);
+        }
+        if active || self.preview_audio_dialog(ui) {
+            return Ok(true);
+        }
         if !self.export_options.open {
             return Ok(false);
         }
@@ -418,18 +438,8 @@ impl Studio {
         if batch && let Some(dir) = rfd::FileDialog::new().pick_folder() {
             opts.open = false;
             let jobs = std::mem::take(&mut opts.tools.jobs);
-            let p = self.doc.p.clone();
-            let root = self.doc.root().to_owned();
-            let progress = self.progress.clone();
-            let (tx, rx) = mpsc::channel();
-            opts.tools.events = Some(rx);
-            let index = Arc::new(AtomicU32::new(0));
-            self.batch_progress = Some((index.clone(), jobs.len() as u32));
-            self.job_as(TaskKind::Export, move || {
-                Ok(Finished::Batch(tools::run(
-                    jobs, &dir, &root, &p, progress, tx, index,
-                )))
-            });
+            let request = tools::Request::batch(jobs, &dir, &self.doc.p, self.doc.root());
+            self.start_export_request(request);
             return Ok(true);
         }
         if !start {
@@ -445,22 +455,25 @@ impl Studio {
             .save_file()
         {
             self.export_options.open = false;
-            let p = self.doc.p.clone();
-            let i = self.doc.ep;
-            let root = self.doc.root().to_owned();
-            let progress = self.progress.clone();
-            self.job_as(TaskKind::Export, move || {
-                let used = media::export(&root, &p, &p["episodes"][i], &dest, progress, settings)?;
-                Ok(Finished::Video(dest, used))
-            });
+            let request =
+                tools::Request::single(self.doc.ep, dest, settings, &self.doc.p, self.doc.root());
+            self.start_export_request(request);
         }
         Ok(true)
     }
     pub(super) fn playback(&mut self) -> Result<()> {
-        if self.playing.is_some() {
+        if self.playing.is_some() || self.scrub.preparing.is_some() {
+            let preparing = self.scrub.preparing.is_some();
             self.stop();
+            self.scrub.cancel_preparation();
+            if preparing {
+                self.status = "已取消预览准备".into();
+            }
             return Ok(());
         }
+        self.begin_playback(true)
+    }
+    fn begin_playback(&mut self, prompt: bool) -> Result<()> {
         self.setup = false;
         self.sync_range();
         let region = self.region();
@@ -471,34 +484,14 @@ impl Studio {
         } else if self.time >= length(self.doc.scene()) - 0.1 {
             self.time = 0.;
         }
-        let ep = &self.doc.p["episodes"][self.doc.ep];
-        let base = arr(ep, "scenes")
-            .iter()
-            .take(self.doc.sc)
-            .map(length)
-            .sum::<f32>();
-        let offset = base + self.time;
-        let bounds = region.map(|(a, b)| (base + a, base + b));
-        match Mix::episode(self.doc.root(), &self.doc.p, ep).and_then(|m| {
-            m.play(
-                offset,
-                self.player.speed,
-                self.player.audio_gain.clone(),
-                bounds,
-            )
-        }) {
-            Ok(stream) => self.audio = stream,
-            Err(e) => self.status = format!("静音预览 · {e}"),
+        if let Some(pos) = self.scrub.active.take() {
+            pos.store(u32::MAX, Ordering::Relaxed);
         }
-        self.playing = Some((Instant::now(), offset));
-        Ok(())
+        self.prepare_audio(region, prompt)
     }
     pub(super) fn tick(&mut self, ui: &Ui) -> Result<()> {
-        if let Some(rx) = &self.export_options.tools.events {
-            for message in rx.try_iter() {
-                self.status = message;
-            }
-        }
+        self.export_options.monitor.poll();
+        self.tick_preview_audio(ui);
         if self.scrub.worker.as_ref().is_some_and(|w| w.is_finished()) {
             if let Ok(Err(err)) = self.scrub.worker.take().unwrap().join() {
                 self.status = format!("试听不可用 · {err}");
@@ -519,6 +512,7 @@ impl Studio {
                 && focused
                 && !down
                 && self.playing.is_none()
+                && self.scrub.preparing.is_none()
                 && self.time < length(self.doc.scene())
             {
                 self.playback()?;
@@ -546,7 +540,7 @@ impl Studio {
                 if self.player.looping {
                     self.doc.select(self.doc.ep, 0);
                     self.time = 0.;
-                    self.playback()?;
+                    self.begin_playback(false)?;
                 }
             }
             ui.ctx().request_repaint();
@@ -569,10 +563,7 @@ impl Studio {
                         }
                         Finished::Shared(p) => self.status = format!("已打包 {}", p.display()),
                         Finished::Preview(plan, delta) => self.confirm_share(plan, delta),
-                        Finished::Batch(report) => {
-                            self.export_options.tools.events = None;
-                            self.status = report;
-                        }
+                        Finished::Batch(report) => self.status = report,
                         Finished::Video(p, codec) => {
                             self.status = format!("已导出 · {} · {}", codec.label(), p.display())
                         }

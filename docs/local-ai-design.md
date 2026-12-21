@@ -6,9 +6,11 @@
 
 ## 后端与部署
 
+后续套件拆分、离线安装与 CI 发布以[独立推理运行时设计稿](ai-runtimes.md)为准。云端 JSON 分发方式尚未确定。
+
 - Rust 侧选 `ort`，先 CPU，后按需装 DirectML / OpenVINO / CUDA 独立运行包。固定 crate 与 ORT API / DLL 版本，禁用隐式下载，按绝对路径加载。Intel Arc 140T 先比 DirectML 和 CPU，再决定是否值得分发 OpenVINO。不要把 QSV 可用当作 AI 加速证据。每模型做真实输入探测、首帧/稳态计时、CPU 回落与输出比对。共享内存不能按 16 GB 独显推荐。DirectML 采用顺序执行、关闭 memory pattern。
 - `candle-core` 适合有明确 Rust 网络实现的模型；Safetensors 只有参数，没有完整的前处理和生成逻辑。当前索引的主要 GPU feature 是 CUDA、Metal，不适合把本机 Intel 作为首发 GPU 目标。`sherpa-onnx` 可拿来对照 VITS 中文前端和语音识别，注意 native 依赖与 ORT 重复；GGUF 不等于 llama.cpp 已支持该音频架构。
-- 独立隐藏的 aa_infer.exe 按需启动，共用现有后台任务界面。用管道发带版本的任务、进度、取消与错误，音视频通过受限临时目录交换。首版一次一个任务，批量配音复用 session，空闲两分钟退出；超时强制终止子进程，保持编辑器可用。大视频模型另设可选 ComfyUI 工作流，不随主安装包分发 Python 或 CUDA。
+- 独立隐藏的 infer.exe 按需启动，共用现有后台任务界面。用管道发带版本的任务、进度、取消与错误，音视频通过受限临时目录交换。首版一次一个任务，批量配音复用 session，空闲两分钟退出；超时强制终止子进程，保持编辑器可用。大视频模型另设可选 ComfyUI 工作流，不随主安装包分发 Python 或 CUDA。
 - 官方索引核查入口：https://index.crates.io/3/o/ort 、https://index.crates.io/ca/nd/candle-core 、https://index.crates.io/hf/-h/hf-hub 、https://index.crates.io/sh/er/sherpa-onnx 。本次读取的末条版本分别为 2.0.0-rc.15、0.11.1、1.0.0、2.0.4，非已编译依赖。执行提供程序见 https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html 。
 
 ## 下载、状态和权限
@@ -21,7 +23,7 @@
 
 窗口 → AI 模型中心 → 右侧搜索 MODNet。可在线下载 `Xenova/modnet` 的 `onnx/model.onnx`，或选择直接包含 `model.onnx` 的文件夹。版本、大小和 SHA-256 固定在 `crates/app/data/models.json`；安装包不带权重。点击「选择图片抠图」并指定新的 PNG 路径，不覆盖原图。通过原有素材导入流程放入场景。
 
-`aa_infer` 独立 CPU 推理，接受 PNG/JPEG/WebP。保持比例缩放到 32 的倍数，短边目标 512，长边上限 1024；蒙版恢复到原图尺寸并与原透明度相乘。属于人像前景提取，不是逐对象选择器，手持物、运动器材等可能一并保留。输入限制单边 12000、总计 3200 万像素。
+`infer.exe` 独立 CPU 推理，接受 PNG/JPEG/WebP。保持比例缩放到 32 的倍数，短边目标 512，长边上限 1024；蒙版恢复到原图尺寸并与原透明度相乘。属于人像前景提取，不是逐对象选择器，手持物、运动器材等可能一并保留。输入限制单边 12000、总计 3200 万像素。
 
 录音与逐字对齐的当前实现见 [转写与逐字时间戳](ai-api.md#逐字时间戳)。已对齐结果随片段 `ttsConfig` 保存，不额外依赖外部 JSON。下面的 Qwen3-ForcedAligner 仍是后续方案。
 
@@ -47,7 +49,7 @@ python -X utf8 research/local-ai/probe.py
 Python ORT 1.28 CPU，4 线程，加载 1.396 s，首条 2.764 s，后 5 次中位 2.766 s，音频 5.952–6.912 s。固定句子但时长采样有随机性，需按最终 WAV 对齐。模型元数据 174 个说话人、8 kHz。仅做逐字词表输入、波形非静音与有限值检查；未做听评、多音字、数字规范化、GPU 或 Rust 性能验证。并行尝试普通 HTTP 35 秒超时，HF CLI 成功，下载需允许重试。验收应再测断网续传、损坏恢复、进程释放、批量错序、无模型重开项目和打包后离线运行。
 
 ## 首期交付约束
-主程序持有 JSON 推荐目录（1–5 星）、固定版本与逐文件 SHA256。支持从文件夹补齐离线文件，错误文件不得覆盖可用版本。安装包只含代码、目录和 CPU 运行库，不含模型。独立 aa_infer.exe 仅本地 CPU 推理，不联网。首期按请求退出释放资源，后续再优化连续生成。候选与已适配必须分别标注。
+主程序持有 JSON 推荐目录（1–5 星）、固定版本与逐文件 SHA256。支持从文件夹补齐离线文件，错误文件不得覆盖可用版本。安装包只含代码、目录和 CPU 运行库，不含模型。独立 infer.exe 仅本地 CPU 推理，不联网。首期按请求退出释放资源，后续再优化连续生成。候选与已适配必须分别标注。
 
 ## 服务提供方与扩展边界
 统一任务入口按 provider 分为 LocalCpu、已有远程配音服务和预留的 ThirdPartyApi。第三方适配器未来按服务商声明能力、计价单位、鉴权引用与超时；密钥不进入模型目录、项目、日志或子进程。发起付费请求前展示服务商、外发内容和费用估计并确认；离线失败绝不自动转云。模型目录推荐星级为产品适用度，不是速度实测，候选模型不得伪装成可运行。

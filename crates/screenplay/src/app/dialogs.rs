@@ -238,28 +238,58 @@ impl ScreenplayApp {
     }
 
     fn show_about_dialog(&mut self, ctx: &e::Context) {
-        let mut open = self.about_open;
-        if !open {
+        if !self.about_open {
             return;
         }
-        e::Window::new("关于 AnimationAgent 剧本工作台")
-            .open(&mut open)
-            .anchor(Align2::CENTER_CENTER, e::Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(430.)
+        let response = e::Modal::new(e::Id::unique("screenplay-about"))
+            .frame(e::Frame::window(&ctx.global_style()))
             .show(ctx, |ui| {
-                ui.label(R::new("AnimationAgent 剧本工作台").strong().size(16.));
-                ui.label(format!("版本 {}", env!("CARGO_PKG_VERSION")));
+                ui.set_width(654.);
+                ui.horizontal(|ui| {
+                    ui.strong("关于剧本工作台");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("关闭").clicked() { ui.close(); }
+                    });
+                });
+                ui.separator();
+                ui.add_space(10.);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(238.);
+                        let key = e::Id::unique("screenplay-about-logo");
+                        let logo = ctx.data(|d| d.get_temp::<e::TextureHandle>(key)).or_else(|| {
+                            let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/logo.png")).ok()?;
+                            let image = e::ColorImage::from_rgba_unmultiplied([icon.width as usize,icon.height as usize], &icon.rgba);
+                            let texture = ctx.load_texture("screenplay-logo", image, e::TextureOptions::LINEAR);
+                            ctx.data_mut(|d|d.insert_temp(key,texture.clone()));
+                            Some(texture)
+                        });
+                        if let Some(logo)=logo {ui.image((logo.id(),e::Vec2::splat(64.)));}
+                        ui.add_space(8.);
+                        ui.heading(R::new("AnimationAgent").size(24.));
+                        ui.label(R::new("剧本工作台").size(18.));
+                        ui.colored_label(C::from_rgb(132,194,255),concat!("版本 ",env!("CARGO_PKG_VERSION")));
+                        ui.add_space(22.);
+                        ui.weak(concat!("许可证：",env!("CARGO_PKG_LICENSE")));
+                        ui.hyperlink_to("项目主页", "https://github.com/IAFEnvoy/AnimationAgent");
+                    });
+                    ui.allocate_ui(e::vec2(16.,275.),|ui|{ui.add(e::Separator::default().vertical());});
+                    ui.vertical(|ui| {
+                        ui.set_width(370.);
+                        for (title,detail) in [
+                            ("剧本创作", "从灵感、故事描述或小说章节开始，整理人物关系、分集和场次。剧本可离线编辑，独立保存为 .aascript 文件。"),
+                            ("剧本 Agent", "生成提纲与分场草稿，审校剧情连续性。对比修订前后的内容，再决定是否采纳。"),
+                            ("与动画编辑器协作", "将已保存的剧本发送到动画编辑器，在导入前确认人物和场景的对应关系。")
+                        ] {ui.strong(title);ui.weak(detail);ui.add_space(8.);}
+                        ui.separator();ui.strong("主要开源依赖");
+                        for (name,license,repo) in [("egui / eframe","MIT 或 Apache-2.0","emilk/egui"),("egui-elegance","MIT 或 Apache-2.0","matrix-research-inc/egui-elegance"),("rusqlite","MIT","rusqlite/rusqlite")] {
+                            ui.horizontal(|ui| {ui.hyperlink_to(name,format!("https://github.com/{repo}"));ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.weak(license);});});
+                        }
+                    });
+                });
                 ui.add_space(6.);
-                ui.label("SP01：独立程序、剧本文档、.aascript ZIP/XML 读写与离线编辑。");
-                ui.label("SP02：共享 aa_agent.dll 的单阶段问答与文本建议，双栏聊天；不自动改稿。");
-                ui.label("SP03：可暂停/停止的受控自动工作流与受影响审校。");
-                ui.label("SP04：通过文件把已保存的剧本设计发送到动画编辑器；导入映射和确认在编辑器完成，工作台不写工程。");
-                ui.add_space(6.);
-                ui.weak("文档以 UTF-8 类型化 XML 存入 ZIP 容器；未知扩展字段会保留。");
             });
-        self.about_open = open;
+        self.about_open = !response.should_close();
     }
 
     fn show_shortcuts_dialog(&mut self, ctx: &e::Context) {

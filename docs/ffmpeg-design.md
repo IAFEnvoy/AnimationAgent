@@ -1,6 +1,8 @@
 # AnimationAgent 视频编码与 FFmpeg 定制设计稿
 
-**正式内置 FFmpeg 8.1 pro（Windows x64 静态版，GPLv3+）**。`packaging/windows/ffmpeg/ffmpeg.exe` 为 12,653,568 字节，`build.ps1` 固定校验 SHA-256 `3cfe3189eb64a59404e2e658303e55076f359e92aa6d3ef46fd4d3119d7b7068`。
+**正式内置 FFmpeg 8.1 media（Windows x64 静态版，GPLv3+）**。`packaging/windows/ffmpeg/ffmpeg.exe` 为 15,757,312 字节，`build.ps1` 固定校验 SHA-256 `8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb`。
+
+实际验证命令、PE 依赖和还未关闭的对应源码发布门槛见 [PK01 验收记录](qa03-fx01-pk01.md#pk01无编码器恢复与发行边界)。
 
 ## 现有流程与证据
 
@@ -15,9 +17,9 @@ animation-agent.exe export 项目.aaproj 交付.mp4 1 auto h265_10bit
 ```
 
 `prores422hq` → prores_ks，HQ，yuv422p10le，MOV；`h265_10bit` → libx265，Main 10，yuv420p10le，hvc1，默认 12 Mbps，MP4。无内置版本需自行提供相应编码器与封装支持。
-3. FFmpeg 读取 `rawvideo`/RGBA 与 `f32le` 两路输入，使用 `libx264`、`h264_nvenc`、`h264_qsv` 或 `h264_amf` 编码 H.264，音频用原生 AAC，封装为启用 faststart 的 MP4。自动模式先探测可用硬件编码器，失败后回退 `libx264`；导出目标必须是 `.mp4`。当前不调用 ffprobe 和 ffplay。pro 新增的 `libx265`、`prores_ks` 与 MOV 封装尚无对应的 Rust 选择项。
+3. FFmpeg 读取 `rawvideo`/RGBA 与 `f32le` 两路输入，使用 `libx264`、`h264_nvenc`、`h264_qsv` 或 `h264_amf` 编码 H.264，音频用原生 AAC，封装为启用 faststart 的 MP4。自动模式先探测可用硬件编码器，失败后回退 `libx264`；导出目标必须是 `.mp4`。当前不调用 ffprobe 和 ffplay。pro 新增的 `libx265`、`prores_ks` 与 MOV 封装已有高级预设可选。
 
-改定制前使用的系统独立 FFmpeg 为 N-112170-gb61733f61f-20230924，119,527,424 字节（约 114 MiB），构建含 OpenCL 和 Vulkan。该文件只作为体积基线，当前内置版本为 12,653,568 字节。
+改定制前使用的系统独立 FFmpeg 为 N-112170-gb61733f61f-20230924，119,527,424 字节（约 114 MiB），构建含 OpenCL 和 Vulkan。该文件只作为体积基线，当前内置版本为 15,757,312 字节。
 
 ## 当前自编 profile
 
@@ -27,7 +29,8 @@ animation-agent.exe export 项目.aaproj 交付.mp4 1 auto h265_10bit
 | --- | --- | --- | --- | --- |
 | minimal | 仅 libx264 | 3,843,072 字节（3.67 MiB） | master @ `86e4646`，run 50594384781 | 可构建、可用，未随包发布 |
 | gpu | h264_nvenc、h264_qsv、h264_amf、d3d11va | 5,307,904 字节（5.06 MiB） | master @ `319c449`，run 50595245576 | 旧版基准 |
-| pro | gpu + libx265（Main10）、prores_ks、mov | 12,653,568 字节（12.07 MiB） | `codex/measure-pro-export` @ `bf16679`，run 50607074255 | 正式内置 |
+| pro | gpu + libx265（Main10）、prores_ks、mov | 12,653,568 字节（12.07 MiB） | `codex/measure-pro-export` @ `bf16679`，run 50607074255 | 旧版 |
+| media | pro + MOV/Matroska 解封装、H.264/HEVC/ProRes/MPEG4/MJPEG/VP8/VP9、RGBA 回读 | 15,757,312 字节（15.03 MiB） | `codex/media-decode` @ `35bdb71`，run 50831504803 | 正式内置 |
 
 CI 对 minimal/gpu/pro 都运行完整 FFmpeg 的 H.264/AAC MP4 冒烟；gpu 与 pro 还核对三个硬件 H.264 编码器已注册。本地 `target/ffmpeg-gpu-50595245576/qsv.mp4` 的编码器标记为 `h264_qsv`，确认 QSV 路径在本机可用。
 
@@ -54,9 +57,9 @@ CI 对 minimal/gpu/pro 都运行完整 FFmpeg 的 H.264/AAC MP4 冒烟；gpu 与
 
 ## 许可证与构建分支
 
-构建配方在 fork `IAFEnvoy/FFmpeg-Builds` 的 [workflow](https://github.com/IAFEnvoy/FFmpeg-Builds/blob/bf16679e149f9876c023b9f438eee34c5943aaf6/.github/workflows/build.yml) 中，可在 minimal/gpu/pro/full 与 8.1/9.0/master 之间选择。
+旧版构建配方在 fork `IAFEnvoy/FFmpeg-Builds` 的 [workflow](https://github.com/IAFEnvoy/FFmpeg-Builds/blob/bf16679e149f9876c023b9f438eee34c5943aaf6/.github/workflows/build.yml) 中，可在 minimal/gpu/pro/full 与 8.1/9.0/master 之间选择。
 
-- 当前 pro 的完整依赖版本见 [versions.txt](../packaging/windows/ffmpeg/versions.txt)。
+- 当前 media 的完整依赖版本见 [versions.txt](../packaging/windows/ffmpeg/versions.txt)。
 - minimal/gpu 由 `master` 分支构建：minimal 使用 `86e4646`（run 50594384781），gpu 使用 `319c449`（run 50595245576）；两者从 FFmpeg `release/8.1` 取源码。
 - pro 由 `codex/measure-pro-export` 分支的 `bf16679` 构建（run 50607074255），增加 x265 `217c4f9b88a06513afb7ea44d55b832d6618f80c`；该分支尚未合入 master。
 - 三个 profile 的 configure 均含 `--enable-gpl --enable-version3`，二进制自报 `FFMPEG_LICENSE "GPL version 3 or later"`，随附 `COPYING.GPLv3`。libx264 与 libx265 同为 GPL；对外分发时需同时提供对应源码和构建配方（含补丁与依赖版本）。当前完整包随附 `licenses/ffmpeg-build.txt`、`licenses/ffmpeg-license.txt` 和 `licenses/COPYING.GPLv3`。
@@ -65,7 +68,7 @@ CI 对 minimal/gpu/pro 都运行完整 FFmpeg 的 H.264/AAC MP4 冒烟；gpu 与
 
 当前统一保留 ffmpeg CLI、file/pipe 协议、rawvideo/pcm_f32le 解码、libx264/AAC、MP4 及基础滤镜；gpu 追加硬件 H.264 编码，pro 追加 libx265、prores_ks 与 MOV 复用。网络协议、采集设备、播放器、ffprobe/ffplay、OpenCL/Vulkan 滤镜和未使用的外部库均不在这些精简构建中。
 
-若新增视频素材导入，需要补解封装、解码、旋转及色彩处理。当前精简版不是通用媒体解码器。
+media 构建已支持[视频导入](ext05-video-assets.md)，不含 AV1、PNG 视频或常规音轨解码，输入输出协议均仅限 file、pipe。[手动构建与许可](ffmpeg-media.md)。
 
 ## 发布与回归要求
 

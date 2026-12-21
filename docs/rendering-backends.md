@@ -5,8 +5,8 @@
 | 程序 | 后端 | 理由与配置入口 |
 | --- | --- | --- |
 | 动画编辑器 `animation-agent.exe` | `Renderer::Wgpu` | 保留舞台、纹理与特效管线。Windows 显式设置 `wgpu_options.surface.present_mode = wgpu::PresentMode::Fifo`，让密集鼠标输入时的画面提交与刷新同步。见 [desktop/mod.rs](../crates/app/src/desktop/mod.rs)。 |
-| 剧本工作台 `aa_screenplay.exe` | `Renderer::Glow`（OpenGL） | 以文本、表单为主，无需启动动画管线。见 [Cargo.toml](../crates/screenplay/Cargo.toml) 和 [启动配置](../crates/screenplay/src/main.rs)。不套用 wgpu 的 FIFO 设置。 |
-| 推理进程 `aa_infer.exe` | 无 GUI | 推理设备与窗口渲染无关。 |
+| 剧本工作台 `screenplay.exe` | `Renderer::Glow`（OpenGL） | 以文本、表单为主，无需启动动画管线。见 [Cargo.toml](../crates/screenplay/Cargo.toml) 和 [启动配置](../crates/screenplay/src/main.rs)。不套用 wgpu 的 FIFO 设置。 |
+| 推理进程 `infer.exe` | 无 GUI | 推理设备与窗口渲染无关。 |
 
 规划中的素材编辑器 `aa_animate.exe` 优先评估 wgpu；纯设置或轻量管理窗口优先评估 Glow。决定前应测真实负载，而非仅比较空窗口。
 

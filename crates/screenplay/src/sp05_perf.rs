@@ -1,5 +1,5 @@
 //! Feature-gated release performance fixture for SP05. Run explicitly:
-//!   cargo test --release --features smoke-index --bin aa_screenplay \
+//!   cargo test --release --features smoke-index --bin screenplay \
 //!     -- --ignored sp05_million_char_performance --nocapture
 
 use crate::index_store::{IndexStore, LocalBuildRequest};

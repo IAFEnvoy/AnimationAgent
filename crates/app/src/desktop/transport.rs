@@ -734,10 +734,12 @@ impl Studio {
     }
     fn set_preview_speed(&mut self, next: f32) -> Result<()> {
         let resume = self.playing.is_some();
+        let once = self.edit.once.clone();
         self.stop();
         self.player.speed = next;
         if resume {
             self.playback()?;
+            self.edit.once = once;
         }
         Ok(())
     }
@@ -1031,6 +1033,23 @@ impl Studio {
         }
         use super::menu::{check_item, mark};
         super::commands::Command::Play.menu(self, ui)?;
+        if ui.button((mark(false), "只播放本场")).clicked() {
+            self.play_once(false)?;
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !self.doc.scene()["script"][self.doc.block].is_null(),
+                e::Button::new((mark(false), "只播放选中片段")),
+            )
+            .clicked()
+        {
+            self.play_once(true)?;
+            ui.close();
+        }
+        ui.menu_button((mark(self.edit.record.is_some()), "动作录制"), |ui| {
+            self.record_menu(ui)
+        });
         if ui.button((mark(false), "从头播放")).clicked() {
             self.player_first_frame();
             self.playback()?;

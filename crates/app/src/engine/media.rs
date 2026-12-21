@@ -17,6 +17,9 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
 };
+#[cfg(test)]
+#[path = "media/audit_tests.rs"]
+mod audit_tests;
 #[path = "decoder.rs"]
 mod decoder;
 pub(crate) use decoder::{decode, stream_decode};
@@ -122,13 +125,54 @@ fn pause_thresholds() {
     assert_eq!(data["animationSpeechSegments"][0]["endMs"], 300);
     assert_eq!(data["speechSegments"][0]["endMs"], 100);
 }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AudioProgress {
+    pub scene: Option<usize>,
+    pub done: usize,
+    pub total: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct VoiceIssue {
+    pub scene: usize,
+    pub block: usize,
+    pub reason: String,
+}
+
+pub(crate) struct PreparedAudio {
+    pub mix: Mix,
+    pub issues: Vec<VoiceIssue>,
+}
+
+fn audio_events(block: &V) -> Vec<(f32, &V)> {
+    let actions = arr(block, "actions");
+    let mut events = execution_order(actions)
+        .into_iter()
+        .map(|i| &actions[i])
+        .filter(|a| a["type"] == "set_audio")
+        .map(|a| (action_times(block, a).0, a))
+        .collect::<Vec<_>>();
+    // Character timing can override a slot's timestamp. Sort chronologically,
+    // preserving the visual evaluator's compatibility/explicit order for ties.
+    events.sort_by(|a, b| a.0.total_cmp(&b.0));
+    events
+}
+
 #[derive(Default)]
 pub struct Mix(
     Vec<Clip>,
     std::collections::HashMap<PathBuf, (Arc<[f32]>, f64)>,
 );
 impl Mix {
-    fn add(&mut self, root: &Path, url: &str, start: f32, end: f32, o: &V) -> Result<()> {
+    fn add(
+        &mut self,
+        root: &Path,
+        url: &str,
+        start: f32,
+        end: f32,
+        o: &V,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
         if url.is_empty() || end <= start {
             return Ok(());
         }
@@ -136,8 +180,23 @@ impl Mix {
         let (samples, rate) = if let Some(decoded) = self.1.get(&file) {
             decoded.clone()
         } else {
-            let (pcm, rate) = decode(&file)?;
-            let pair = (Arc::<[f32]>::from(pcm), rate);
+            let mut pcm = Vec::new();
+            let mut rate = 0;
+            let mut interrupted = Ok(());
+            let decoded = stream_decode(&file, &mut |samples, hz| {
+                if let Err(err) = check() {
+                    interrupted = Err(err);
+                    bail!("音频准备已停止");
+                }
+                pcm.try_reserve(samples.len())?;
+                pcm.extend_from_slice(samples);
+                rate = hz;
+                Ok(())
+            });
+            interrupted?;
+            decoded?;
+            ensure!(rate > 0 && !pcm.is_empty(), "解码器未返回音频数据");
+            let pair = (Arc::<[f32]>::from(pcm), f64::from(rate));
             self.1.insert(file, pair.clone());
             pair
         };
@@ -180,23 +239,28 @@ impl Mix {
         }
         out.map(|x| x.clamp(-1., 1.))
     }
-    fn scene(&mut self, root: &Path, p: &V, s: &V, offset: f32) -> Result<()> {
-        let mut t = offset;
-        for b in arr(s, "script") {
-            let end = t + duration(b);
-            self.add(
-                root,
-                st(&b["ttsConfig"], "audioPath"),
-                t,
-                end,
-                &b["ttsConfig"],
-            )?;
-            t = end;
+    fn effects(
+        &mut self,
+        root: &Path,
+        p: &V,
+        s: &V,
+        offset: f32,
+        end: f32,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let blocks = arr(s, "script");
+        let mut at = offset;
+        let mut events = vec![];
+        for b in blocks {
+            check()?;
+            events.extend(audio_events(b).into_iter().map(|(time, a)| (at + time, a)));
+            at += duration(b);
         }
         for o in arr(&s["setup"], "objects")
             .iter()
             .filter(|o| o["type"] == "audio")
         {
+            check()?;
             let url = st(asset(p, o), "url");
             let mut config = o.clone();
             let mut start = if o["playbackState"] == "play" {
@@ -204,71 +268,127 @@ impl Mix {
             } else {
                 None
             };
-            let mut at = offset;
             let mut cursor = 0f32;
             let mut paused = false;
-            for b in arr(s, "script") {
-                let mut events = arr(b, "actions")
-                    .iter()
-                    .filter(|a| a["target"] == o["id"] && a["type"] == "set_audio")
-                    .collect::<Vec<_>>();
-                events.sort_by_key(|a| n(a, "slotIndex", 0.) as usize);
-                for a in events {
-                    let when = at + action_times(b, a).0;
-                    let action = st(&a["params"], "action");
-                    if (action == "resume" && !paused) || (action == "pause" && start.is_none()) {
-                        continue;
-                    }
-                    if let Some(prev) = start.take() {
-                        config["_offsetMs"] = json!(cursor);
-                        self.add(root, url, prev, when, &config)?;
-                        cursor += when - prev;
-                    }
-                    for k in ["loop", "volume", "fadeIn", "fadeOut"] {
-                        if let Some(v) = a["params"].get(k) {
-                            config[k] = v.clone()
-                        }
-                    }
-                    match action {
-                        "play" => {
-                            cursor = 0.;
-                            paused = false;
-                            start = Some(when);
-                        }
-                        "resume" => {
-                            paused = false;
-                            start = Some(when);
-                        }
-                        "pause" => paused = true,
-                        "stop" => {
-                            paused = false;
-                            cursor = 0.;
-                        }
-                        _ => {}
+            for &(when, a) in &events {
+                if a["target"] != o["id"] {
+                    continue;
+                }
+                let action = st(&a["params"], "action");
+                if (action == "resume" && !paused) || (action == "pause" && start.is_none()) {
+                    continue;
+                }
+                if let Some(prev) = start.take() {
+                    config["_offsetMs"] = json!(cursor);
+                    self.add(root, url, prev, when, &config, &mut check)?;
+                    cursor += when - prev;
+                }
+                for k in ["loop", "volume", "fadeIn", "fadeOut"] {
+                    if let Some(v) = a["params"].get(k) {
+                        config[k] = v.clone()
                     }
                 }
-                at += duration(b);
+                match action {
+                    "play" => {
+                        cursor = 0.;
+                        paused = false;
+                        start = Some(when);
+                    }
+                    "resume" => {
+                        paused = false;
+                        start = Some(when);
+                    }
+                    "pause" => paused = true,
+                    "stop" => {
+                        paused = false;
+                        cursor = 0.;
+                    }
+                    _ => {}
+                }
             }
             if let Some(prev) = start {
                 config["_offsetMs"] = json!(cursor);
-                self.add(root, url, prev, t, &config)?
+                self.add(root, url, prev, end, &config, &mut check)?
             }
         }
         Ok(())
     }
     pub fn episode(root: &Path, p: &V, e: &V) -> Result<Self> {
+        Ok(Self::build(root, p, e, false, |_| Ok(()))?.mix)
+    }
+
+    pub(crate) fn prepare_preview(
+        root: &Path,
+        p: &V,
+        e: &V,
+        update: impl FnMut(AudioProgress) -> Result<()>,
+    ) -> Result<PreparedAudio> {
+        Self::build(root, p, e, true, update)
+    }
+    fn build(
+        root: &Path,
+        p: &V,
+        e: &V,
+        preview: bool,
+        mut update: impl FnMut(AudioProgress) -> Result<()>,
+    ) -> Result<PreparedAudio> {
         let mut mix = Self::default();
+        let mut issues = vec![];
+        let scenes = arr(e, "scenes");
+        let mut progress = AudioProgress {
+            total: scenes
+                .iter()
+                .map(|s| 1 + arr(s, "script").len())
+                .sum::<usize>()
+                + arr(e, "bgmTracks").len(),
+            ..Default::default()
+        };
         let mut t = 0.;
-        for s in arr(e, "scenes") {
-            mix.scene(root, p, s, t)?;
-            t += length(s)
+        for (scene, s) in scenes.iter().enumerate() {
+            let mut at = t;
+            progress.scene = Some(scene);
+            for (block, b) in arr(s, "script").iter().enumerate() {
+                update(progress)?;
+                let cfg = &b["ttsConfig"];
+                let url = st(cfg, "audioPath");
+                let end = at + duration(b);
+                let audio = mix.add(root, url, at, end, cfg, || update(progress));
+                update(progress)?;
+                let expects_voice = matches!(st(b, "type"), "dialogue" | "narration")
+                    && !st(b, "text").trim().is_empty();
+                if preview && (expects_voice || !url.is_empty()) {
+                    let reason = if url.is_empty() {
+                        Some("尚未配音".to_owned())
+                    } else {
+                        audio.err().map(|err| format!("配音不可用：{err:#}"))
+                    };
+                    if let Some(reason) = reason {
+                        issues.push(VoiceIssue {
+                            scene,
+                            block,
+                            reason,
+                        });
+                    }
+                } else {
+                    audio?;
+                }
+                at = end;
+                progress.done += 1;
+            }
+            update(progress)?;
+            mix.effects(root, p, s, t, at, || update(progress))?;
+            progress.done += 1;
+            t += length(s);
         }
+        progress.scene = None;
         for track in arr(e, "bgmTracks") {
+            update(progress)?;
             let Some(a) = arr(&p["assets"], "sounds")
                 .iter()
                 .chain(arr(&p["assets"], "musics"))
                 .find(|a| a["id"] == track["assetId"])
             else {
+                progress.done += 1;
                 continue;
             };
             let boundary = |mark: &V, end: bool| {
@@ -300,9 +420,12 @@ impl Mix {
                 boundary(&track["start"], false),
                 boundary(&track["end"], true),
                 &options,
+                || update(progress),
             )?;
+            progress.done += 1;
         }
-        Ok(mix)
+        update(progress)?;
+        Ok(PreparedAudio { mix, issues })
     }
     pub fn play(
         self,
@@ -320,8 +443,7 @@ impl Mix {
         gain: Arc<std::sync::atomic::AtomicU32>,
         cursor: Arc<std::sync::atomic::AtomicU32>,
     ) -> Result<Option<cpal::Stream>> {
-        let mut mix = Self::default();
-        mix.scene(root, p, scene, 0.)?;
+        let mix = Self::episode(root, p, &json!({"scenes":[scene]}))?;
         if cursor.load(std::sync::atomic::Ordering::Relaxed) == u32::MAX {
             return Ok(None);
         }
@@ -421,9 +543,18 @@ impl Drop for Scratch {
         let _ = fs::remove_file(&self.0);
     }
 }
+use super::video_overlay;
 #[path = "encoder.rs"]
 mod encoder;
+pub(crate) mod video;
 pub use encoder::{Detection, Encoder, Fit, Preset, Quality, Settings, Speed};
+#[path = "media/export_control.rs"]
+mod export_control;
+use export_control::EncoderProcess;
+pub(crate) use export_control::{
+    ExportCancelled, ExportControl, ExportProgress, ExportReport, ExportStage,
+};
+
 pub fn export(
     root: &Path,
     p: &V,
@@ -432,13 +563,35 @@ pub fn export(
     progress: Arc<AtomicU32>,
     settings: Settings,
 ) -> Result<Encoder> {
+    Ok(export_controlled(
+        root,
+        p,
+        ep,
+        dest,
+        Arc::new(ExportControl::new(progress)),
+        settings,
+    )?
+    .codec)
+}
+
+pub(crate) fn export_controlled(
+    root: &Path,
+    p: &V,
+    ep: &V,
+    dest: &Path,
+    control: Arc<ExportControl>,
+    settings: Settings,
+) -> Result<ExportReport> {
+    use std::time::Instant;
+    let started = Instant::now();
+    control.begin();
+    control.check()?;
     let choice = settings.encoder();
-    let detected = settings.detected;
     let ext = settings.extension();
     ensure!(
         dest.extension()
             .is_some_and(|s| s.eq_ignore_ascii_case(ext))
-            && !dest.exists(),
+            && !dest.try_exists()?,
         "请指定尚不存在的 .{ext} 文件"
     );
     let res = &p["meta"]["resolution"];
@@ -457,37 +610,75 @@ pub fn export(
     let (w, h, fps) = settings.preset.map_or((w, h, fps), |p| p.format);
     let scenes = arr(ep, "scenes");
     ensure!(!scenes.is_empty(), "没有场景");
-    let mut r = Renderer::headless(source.0, source.1)?;
-    r.sequential_export();
-    r.check_plugins(ep)?;
-    let total = scenes.iter().map(length).sum::<f32>();
+    let lengths = scenes.iter().map(length).collect::<Vec<_>>();
+    let total = lengths.iter().sum::<f32>();
+    ensure!(total.is_finite(), "视频时长无效");
     let frames = (total * fps / 1000.).ceil() as u64;
-    let mix = Mix::episode(root, p, ep)?;
-    let audio = Scratch(std::env::temp_dir().join(format!("{}.pcm", uid())));
-    let mut file = std::io::BufWriter::new(File::create_new(&audio.0)?);
+    control.totals(scenes.len(), frames);
+    let ffmpeg = encoder::executable()?;
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let staging = tempfile::Builder::new()
+        .prefix(".aa-export-")
+        .tempdir_in(parent)?;
+    let renderer = || -> Result<Renderer> {
+        control.check()?;
+        let mut r = Renderer::headless(source.0, source.1)?;
+        r.sequential_export();
+        r.check_plugins(ep)?;
+        Ok(r)
+    };
+    let mut r = renderer()?;
+    control.check()?;
+    let art = video_overlay::Art::prepare(root, p, Some((r.device.clone(), r.queue.clone())))?;
+    control.stage(ExportStage::Audio);
+    let mix = Mix::build(root, p, ep, false, |progress| {
+        control.check()?;
+        control.scene(progress.scene);
+        Ok(())
+    })?
+    .mix;
+    control.scene(None);
+    let audio = staging.path().join("audio.pcm");
+    let mut file = std::io::BufWriter::new(File::create_new(&audio)?);
     for i in 0..(total * 48.) as u64 {
-        file.write_all(bytemuck::bytes_of(&mix.sample(i as f64 / 48000.)))?
+        if i % 4096 == 0 {
+            control.check()?;
+        }
+        file.write_all(bytemuck::bytes_of(&mix.sample(i as f64 / 48000.)))?;
     }
     file.flush()?;
     drop(file);
     drop(mix);
-    let selected = if choice == Encoder::Auto {
-        detected.unwrap_or_else(|| Detection::detect(w, h, fps).best())
+    control.stage(ExportStage::Encoder);
+    control.check()?;
+    let mut codec = if choice == Encoder::Auto {
+        settings
+            .detected
+            .unwrap_or_else(|| Detection::detect(w, h, fps).best())
     } else {
         choice
     };
-    let mut codec = selected;
+    let mut fallback = false;
     let out = loop {
-        let out = Scratch(dest.with_file_name(format!("{}.{ext}", uid())));
+        control.encode(codec, fallback);
+        if fallback {
+            r = renderer()?;
+        }
+        let out = staging
+            .path()
+            .join(format!("attempt-{}.{ext}", u8::from(fallback)));
         let same_ratio = source.0 * h == source.1 * w;
         let pipe = if same_ratio { source } else { (w, h) };
         if !same_ratio {
             r.deferred_subtitle = Some((String::new(), V::Null));
         }
         let mut overlay = SubtitleOverlay::default();
-        let mut cmd = encoder::command(pipe.0, pipe.1, fps)?;
+        let mut cmd = encoder::command_at(&ffmpeg, pipe.0, pipe.1, fps);
         cmd.args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-i"])
-            .arg(&audio.0);
+            .arg(&audio);
         if pipe != (w, h) {
             cmd.args(["-s:v", &format!("{w}x{h}")]);
         }
@@ -497,86 +688,96 @@ pub fn export(
             settings.speed,
             settings.quality,
         );
-        let mut child = cmd
-            .args([
-                "-c:a",
-                "aac",
-                "-b:a",
-                &format!("{}k", settings.audio),
-                "-movflags",
-                "+faststart",
-            ])
-            .arg(&out.0)
-            .stdin(Stdio::piped())
-            .spawn()
+        cmd.args([
+            "-c:a",
+            "aac",
+            "-b:a",
+            &format!("{}k", settings.audio),
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&out);
+        let mut process = EncoderProcess::spawn(&mut cmd, control.clone())
             .context("未能启动 FFmpeg，请检查 tools 目录或 PATH")?;
-        let mut input = child.stdin.take().unwrap();
+        control.stage(ExportStage::Frames);
+        let mut input = process.input.take().context("编码器输入管道不可用")?;
         let result = (|| -> Result<()> {
             let mut index = 0;
             let mut start = 0.;
             for i in 0..frames {
+                control.check()?;
                 let ms = i as f32 * 1000. / fps;
-                while index + 1 < scenes.len() && ms - start >= length(&scenes[index]) {
-                    start += length(&scenes[index]);
+                while index + 1 < scenes.len() && ms - start >= lengths[index] {
+                    start += lengths[index];
                     index += 1;
                 }
+                control.scene(Some(index));
                 r.draw_scene(root, p, &scenes[index], ms - start, false);
                 ensure!(r.warning.is_empty(), "{}", r.warning);
                 let pixels = fit_frame(r.pixels()?, source, pipe, settings.fit)?;
-                if let Some((text, style)) =
-                    r.deferred_subtitle.as_ref().filter(|s| !s.0.is_empty())
-                {
-                    let mut frame =
-                        image::RgbaImage::from_raw(w, h, pixels).context("字幕画幅尺寸异常")?;
-                    overlay.paint(&mut frame, style, text);
-                    input.write_all(frame.as_raw())?;
-                } else {
+                let caption = r.deferred_subtitle.as_ref().filter(|s| !s.0.is_empty());
+                let clock = video_overlay::Clock::sample(ms, frames, fps);
+                let layers = video_overlay::layout(p, &art, (pipe.0 as f32, pipe.1 as f32), &clock);
+                if caption.is_none() && layers.is_empty() {
                     input.write_all(&pixels)?;
+                } else {
+                    let mut frame = image::RgbaImage::from_raw(pipe.0, pipe.1, pixels)
+                        .context("叠加层画幅尺寸异常")?;
+                    if let Some((text, style)) = caption {
+                        overlay.paint(&mut frame, style, text);
+                    }
+                    video_overlay::composite(&mut frame, &art, &layers);
+                    input.write_all(frame.as_raw())?;
                 }
-                progress.store(((i + 1) * 100 / frames) as u32, Ordering::Relaxed);
+                control.frame(index, i + 1);
             }
             Ok(())
         })();
         drop(input);
-        let status = child.wait()?;
-        if !status.success()
-            && choice == Encoder::Auto
-            && codec != Encoder::Cpu
-            && (result.is_ok()
-                || result.as_ref().is_err_and(|e| {
-                    e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::BrokenPipe)
-                }))
-        {
-            progress.store(0, Ordering::Relaxed);
+        control.check()?;
+        let broken = result.as_ref().is_err_and(|e| {
+            e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                )
+            })
+        });
+        // Drop kills FFmpeg and reaps it before scratch cleanup on render failures.
+        let result = match result {
+            Err(err) if !broken => return Err(err),
+            result => result,
+        };
+        control.stage(ExportStage::Finalize);
+        let status = process.finish()?;
+        control.check()?;
+        if !status.success() && choice == Encoder::Auto && codec != Encoder::Cpu {
             codec = Encoder::Cpu;
-            r = Renderer::headless(source.0, source.1)?;
-            r.sequential_export();
-            r.check_plugins(ep)?;
+            fallback = true;
             continue;
         }
-        if !status.success()
-            && matches!(codec, Encoder::ProRes | Encoder::Hevc)
-            && r.warning.is_empty()
-        {
+        if !status.success() && matches!(codec, Encoder::ProRes | Encoder::Hevc) {
             bail!(
                 "{} 编码失败，请检查 FFmpeg 是否支持该编码器和容器",
                 codec.label()
             );
         }
-        if !status.success() && codec != Encoder::Cpu && r.warning.is_empty() {
+        if !status.success() && codec != Encoder::Cpu {
             bail!("{} 编码失败，请检查显卡驱动或改用 CPU", codec.label());
         }
         result?;
-        ensure!(status.success(), "FFmpeg 编码失败");
+        ensure!(status.success(), "FFmpeg 编码失败（{status}）");
         break out;
     };
-    fs::hard_link(&out.0, dest).or_else(|_| -> std::io::Result<()> {
-        let mut dest = File::create_new(dest)?;
-        std::io::copy(&mut File::open(&out.0)?, &mut dest)?;
-        Ok(())
-    })?;
-    Ok(codec)
+    control.stage(ExportStage::Publish);
+    let bytes = control.publish(&out, dest)?;
+    Ok(ExportReport {
+        codec,
+        bytes,
+        frames,
+        elapsed: started.elapsed(),
+        video_seconds: frames as f64 / f64::from(fps),
+    })
 }
 use crate::ai::Provider;
 pub(crate) struct SpeechGroup {
@@ -743,10 +944,9 @@ fn resumed_audio_uses_original_position() -> Result<()> {
         {"type":"action","duration":100,"actions":[{"target":"sound","type":"set_audio","params":{"action":"pause"}}]},
         {"type":"action","duration":100,"actions":[{"target":"sound","type":"set_audio","params":{"action":"resume"}}]}
     ]});
-    let mut mix = Mix::default();
-    let result = mix.scene(&root, &p, &s, 0.);
+    let result = Mix::episode(&root, &p, &json!({"scenes":[s]}));
     fs::remove_file(root.join(file))?;
-    result?;
+    let mix = result?;
     assert_eq!(mix.sample(0.15), [0., 0.]);
     assert!((mix.sample(0.25)[0] - 12000. / 32768.).abs() < 0.002);
     assert_eq!(mix.1.len(), 1);
@@ -829,6 +1029,7 @@ impl SubtitleOverlay {
     fn paint(&mut self, frame: &mut image::RgbaImage, raw: &V, text: &str) {
         let (w, h) = frame.dimensions();
         let (style, dw, dh, y) = subtitles::layout(raw, text, w, h);
+        let x = n(&style, "_center", 0.);
         if self.key != style {
             let img = crate::render::text_image(&style, text);
             self.bitmap = image::imageops::resize(
@@ -842,7 +1043,7 @@ impl SubtitleOverlay {
         image::imageops::overlay(
             frame,
             &self.bitmap,
-            ((w - self.bitmap.width()) / 2) as i64,
+            ((0.5 + x) * w as f32 - self.bitmap.width() as f32 / 2.).round() as i64,
             ((0.5 + y) * h as f32 - self.bitmap.height() as f32 / 2.).round() as i64,
         );
     }

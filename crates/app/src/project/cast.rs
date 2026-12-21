@@ -346,3 +346,164 @@ mod tests {
         Ok(())
     }
 }
+
+/// Copy usable tracks; animation names are the keys used by initial playback and actions.
+pub(crate) fn copy_layer_animations(
+    source: &V,
+    target: &mut V,
+    ids: &HashMap<String, String>,
+    skipped: &mut Vec<String>,
+) -> (usize, usize) {
+    let Some(animations) = source["animations"].as_object() else {
+        return (0, 0);
+    };
+    let mut names = std::collections::HashSet::new();
+    let mut aliases = HashMap::new();
+    let mut replaced_initial = std::collections::HashSet::new();
+    let mut replaced = 0;
+    for (key, animation) in animations {
+        let name = animation["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key);
+        let label = format!("{} / {name}", st(source, "name"));
+        if !matches!(st(animation, "type"), "" | "track") || names.contains(name) {
+            skipped.push(format!("{label}：不支持的类型或动画重名"));
+            continue;
+        }
+        let mut tracks = Vec::new();
+        for (i, t) in arr(animation, "tracks").iter().enumerate() {
+            let id = st(t, "targetObjectId");
+            if !t.is_object() || (!id.is_empty() && id != "_self" && !ids.contains_key(id)) {
+                skipped.push(format!("{label}：跳过轨道 {}（目标 {id} 无法映射）", i + 1));
+            } else {
+                let mut track = t.clone();
+                if id != "_self"
+                    && let Some(mapped) = ids.get(id)
+                {
+                    track["targetObjectId"] = json!(mapped);
+                }
+                tracks.push(track);
+            }
+        }
+        if tracks.is_empty() {
+            skipped.push(format!("{label}：无可用轨道，跳过动画"));
+            continue;
+        }
+        names.insert(name);
+        if !target["animations"].is_object() {
+            target["animations"] = json!({});
+        }
+        let old = target["animations"].as_object_mut().unwrap();
+        let count = old.len();
+        old.retain(|key, a| {
+            let same = a["name"] == name || key == name || a["id"] == name;
+            if same {
+                replaced_initial.insert(key.clone());
+                if let Some(id) = a["id"].as_str() {
+                    replaced_initial.insert(id.to_owned());
+                }
+            }
+            !same
+        });
+        replaced += count - old.len();
+        aliases.insert(key.as_str(), name);
+        if let Some(id) = animation["id"].as_str().filter(|id| !id.is_empty()) {
+            aliases.insert(id, name);
+        }
+        let mut anim = animation.clone();
+        let fresh = uid();
+        anim["id"] = json!(fresh);
+        anim["name"] = json!(name);
+        anim["tracks"] = json!(tracks);
+        old.insert(fresh, anim);
+    }
+    if !names.is_empty() {
+        let mut start = arr(target, "initialAnimations")
+            .iter()
+            .filter(|a| !names.contains(st(a, "name")) && !replaced_initial.contains(st(a, "name")))
+            .cloned()
+            .collect::<Vec<_>>();
+        start.extend(arr(source, "initialAnimations").iter().filter_map(|a| {
+            let key = st(a, "name");
+            let name = if names.contains(key) {
+                key
+            } else {
+                aliases.get(key).copied()?
+            };
+            let mut saved = a.clone();
+            saved["name"] = json!(name);
+            Some(saved)
+        }));
+        target["initialAnimations"] = json!(start);
+    }
+    (names.len(), replaced)
+}
+
+#[derive(Default)]
+pub(crate) struct ActorUse {
+    pub lines: usize,
+    pub stages: usize,
+    pub scenes: Vec<(String, usize)>,
+}
+
+pub(crate) fn actor_use(project: &V, actor: &str) -> ActorUse {
+    let mut used = ActorUse::default();
+    if actor.is_empty() {
+        return used;
+    }
+    for (e, episode) in arr(project, "episodes").iter().enumerate() {
+        for (s, scene) in arr(episode, "scenes").iter().enumerate() {
+            used.stages += arr(&scene["setup"], "objects")
+                .iter()
+                .filter(|o| o["extraInfo"]["actorId"] == actor)
+                .count();
+            let lines = arr(scene, "script")
+                .iter()
+                .filter(|b| b["type"] == "dialogue" && speaker_actor(scene, b) == actor)
+                .count();
+            if lines > 0 {
+                used.lines += lines;
+                used.scenes.push((
+                    format!("第 {} 集 / 第 {} 场 {}", e + 1, s + 1, st(scene, "title")),
+                    lines,
+                ));
+            }
+        }
+    }
+    used
+}
+
+pub(crate) fn remove_actor(project: &mut V, actor: &str) -> Result<()> {
+    let used = actor_use(project, actor);
+    ensure!(!actor.is_empty(), "找不到人物");
+    ensure!(
+        used.lines == 0 && used.stages == 0,
+        "人物仍被 {} 段台词、{} 个场景图层引用，请先解除引用",
+        used.lines,
+        used.stages
+    );
+    let actors = project["actors"].as_array_mut().context("找不到人物")?;
+    let i = actors
+        .iter()
+        .position(|a| a["id"] == actor)
+        .context("找不到人物")?;
+    actors.remove(i);
+    Ok(())
+}
+
+#[test]
+fn actor_delete_checks_all_scenes_and_legacy_cast() -> Result<()> {
+    let mut p = json!({"actors":[{"id":"a"},{"id":"b"}],"episodes":[{"scenes":[{}, {
+        "setup":{"objects":[{"id":"i","extraInfo":{"actorId":"a"}}]},
+        "script":[{"type":"dialogue","actorId":"a"},{"type":"dialogue","instanceId":"i"}]
+    }]}]});
+    let used = actor_use(&p, "a");
+    assert_eq!((used.lines, used.stages, used.scenes.len()), (2, 1, 1));
+    let before = p.clone();
+    assert!(remove_actor(&mut p, "a").is_err());
+    assert_eq!(p, before);
+    remove_actor(&mut p, "b")?;
+    assert_eq!(p["actors"], json!([{"id":"a"}]));
+    Ok(())
+}

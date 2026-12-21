@@ -363,7 +363,7 @@ impl Document {
         self.base = self.p.clone();
         Ok(())
     }
-    pub(super) fn install_merge(&mut self, next: V) {
+    pub(crate) fn install_merge(&mut self, next: V) {
         let selected = self.scene()["id"].clone();
         if self.undo.len() >= 40 {
             self.undo.remove(0);

@@ -188,12 +188,18 @@ fn group_bounds(base: Aff, items: &[Item], draws: &[usize]) -> Option<(Aff, f32,
 }
 impl Renderer {
     pub(super) fn draw_layers(&mut self, root: &Path, p: &V, f: &Frame, capture: bool) {
+        self.scratch_used.fill(false);
         if !capture {
             self.inspected = None;
         }
         let mut next_history = HashMap::new();
+        if root != self.root {
+            self.videos = Default::default();
+        }
+        self.videos.begin_draw();
         if root != self.root || self.cache.len() > 192 {
             self.cache.clear();
+            self.hit_maps.clear();
             self.fills = Default::default();
             self.root = root.to_path_buf();
         }
@@ -205,6 +211,7 @@ impl Renderer {
             > 12
         {
             self.cache.retain(|k, _| !k.starts_with("vector:"));
+            self.hit_maps.retain(|k, _| !k.starts_with("vector:"));
         }
         self.warning.clear();
         self.hits.clear();
@@ -249,8 +256,8 @@ impl Renderer {
                 self.target.height(),
             );
             subtitle = style;
-            subtitle["x"] = json!(n(&f.camera, "x", 0.));
-            subtitle["y"] = json!(n(&f.camera, "y", 0.) + y / cam.4);
+            subtitle["x"] = json!(n(&f.camera, "x", 3360.) + n(&subtitle, "_center", 0.) / cam.0);
+            subtitle["y"] = json!(n(&f.camera, "y", 1400.) + y / cam.4);
             subtitle["scaleX"] = json!(1. / (cam.0 * dw));
             subtitle["scaleY"] = json!(1. / (cam.4 * dh));
             list.push(&subtitle);
@@ -345,6 +352,7 @@ impl Renderer {
         let mut masks = vec![[[0f32; 4]; 2]];
         let mut clip_pixels = Vec::new();
         let mut clip_offsets = HashMap::new();
+        let mut hit_masks = HashMap::new();
         for o in list {
             let kind = st(o, "type");
             if o["visible"] == false
@@ -413,20 +421,49 @@ impl Renderer {
             let mut extent = [0.; 2];
             let mut mask = [0.; 4];
             let mut mask_y = [0.; 4];
+            let video = if composite.is_none()
+                && kind != "screen_effect"
+                && let Some((url, time, repeat)) = video::source(p, o, f)
+            {
+                match self.video_frame(url, time, repeat) {
+                    Ok(frame) => Some(frame),
+                    Err(e) => {
+                        self.warning = format!("{e:#}");
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let key = if composite.is_some() {
                 mask[1] = 1.;
                 String::new()
             } else if kind == "screen_effect" {
                 let params = &o["params"];
                 m = Aff(1., 0., 0.5, 0., 1., 0.5);
-                tint = rgb(st(params, "baseColor"));
+                let glow = matches!(st(params, "lightMode"), "additive" | "soft");
+                tint = if glow {
+                    rgb(st(params, "lightColor"))
+                } else {
+                    rgb(st(params, "baseColor"))
+                };
                 fx = [
-                    if params["holeShape"] == "rectangle" {
+                    if glow {
+                        12.
+                    } else if params["holeShape"] == "rectangle" {
                         3.
                     } else {
                         2.
                     },
-                    n(params, "feather", 0.) / 100.,
+                    if glow {
+                        match st(params, "lightFalloff") {
+                            "linear" => 0.,
+                            "quadratic" => 1.,
+                            _ => 2.,
+                        }
+                    } else {
+                        n(params, "feather", 0.).max(0.)
+                    },
                     0.5 + n(params, "holeCenterX", 0.) * cam.0,
                     0.5 + n(params, "holeCenterY", 0.) * cam.4,
                 ];
@@ -448,10 +485,12 @@ impl Renderer {
                         },
                 ];
                 String::new()
+            } else if video.is_some() {
+                String::new()
             } else {
                 self.sprite(p, o, f)
             };
-            if composite.is_none() && key.is_empty() && kind != "screen_effect" {
+            if composite.is_none() && video.is_none() && key.is_empty() && kind != "screen_effect" {
                 tint = rgb(st(o, "color"));
                 if o["shape"] == "ellipse" {
                     mask[0] = 1.;
@@ -479,7 +518,9 @@ impl Renderer {
                 let id = if group.is_empty() { st(a, "id") } else { group };
                 groups.entry(id).or_default().push(a);
             }
+            let mut hit_clips = Vec::new();
             for group in groups.values() {
+                let mut parts = Vec::new();
                 let header = masks.len();
                 masks.push([[0.; 4]; 2]);
                 for &a in group {
@@ -503,6 +544,7 @@ impl Renderer {
                                 self.warning = "矢量遮罩超出单帧缓存上限".into();
                                 continue;
                             }
+                            hit_masks.insert(id, transform::AlphaMap::from_image(&img));
                             let offset = clip_pixels.len();
                             clip_pixels
                                 .push([[img.width() as f32, img.height() as f32, 0., 0.], [0.; 4]]);
@@ -524,7 +566,15 @@ impl Renderer {
                     } else {
                         1.
                     };
+                    parts.push((
+                        inv,
+                        kind == 2.,
+                        hit_masks.get(st(a, "id")).cloned().flatten(),
+                    ));
                     masks.push([[inv.0, inv.1, inv.2, kind], [inv.3, inv.4, inv.5, 0.]]);
+                }
+                if !parts.is_empty() {
+                    hit_clips.push(parts);
                 }
                 let count = masks.len() - header - 1;
                 if count == 0 && !group[0]["aaMaskGroup"].is_string() {
@@ -577,11 +627,21 @@ impl Renderer {
                 items.push(bg);
                 textures.push(self.cache[""].clone());
             }
-            if o["blendMode"] == "multiply" || material(p, o)["blendMode"] == "multiply" {
+            if kind == "screen_effect" && fx[0] == 12. {
+                item[6][3] = if o["params"]["lightMode"] == "additive" {
+                    2.
+                } else {
+                    3.
+                };
+            } else if o["blendMode"] == "multiply" || material(p, o)["blendMode"] == "multiply" {
                 item[6][3] = 1.;
             }
             // Premultiplied intermediate layers. Apply masks, lighting and blend once at composition.
-            let mut input = composite.unwrap_or_else(|| self.cache[&key].clone());
+            let mut input = composite.unwrap_or_else(|| {
+                video
+                    .as_ref()
+                    .map_or_else(|| self.cache[&key].clone(), |frame| frame.group.clone())
+            });
             let mut stack = arr(o, "_passes").iter().collect::<Vec<_>>();
             let mut ancestor = st(o, "parentId");
             for _ in 0..f.objects.len() {
@@ -785,6 +845,7 @@ impl Renderer {
             items.push(item);
             textures.push(input);
             if kind != "composite"
+                && tint[3] > 0.
                 && !o["_ghost"].is_string()
                 && o["id"] != "_subtitle"
                 && kind != "screen_effect"
@@ -793,11 +854,21 @@ impl Renderer {
                     id: st(o, "id").into(),
                     transform: m,
                     parent,
+                    alpha: video
+                        .map_or_else(|| self.hit_maps.get(&key).cloned(), |frame| frame.alpha),
+                    clips: hit_clips,
                 })
             }
         }
-        self.scratch
-            .truncate(if passes.is_empty() { 0 } else { retained });
+        // A slot number is not evidence it was used: reserved branch slots can hold
+        // large textures from the previous scene even when only an entity pass remains.
+        self.scratch.truncate(retained);
+        self.scratch_used.truncate(retained);
+        for (texture, used) in self.scratch.iter_mut().zip(&self.scratch_used) {
+            if !used {
+                *texture = None;
+            }
+        }
         masks[0][0][0] = masks.len() as f32;
         masks.extend(clip_pixels);
         let mask_data = self
@@ -841,7 +912,7 @@ impl Renderer {
             filter: false,
         });
         for (j, batch) in passes.iter().enumerate() {
-            let clear = if !capture && j + 1 == passes.len() {
+            let clear = if !capture && !self.transparent_output && j + 1 == passes.len() {
                 g::Color {
                     r: 0.115,
                     g: 0.13,
@@ -874,6 +945,10 @@ impl Renderer {
             for &i in &batch.draws {
                 pass.set_pipeline(if batch.filter {
                     &self.filter
+                } else if items[i][6][3] == 3. {
+                    &self.screen
+                } else if items[i][6][3] == 2. {
+                    &self.additive
                 } else if items[i][6][3] > 0. {
                     &self.multiply
                 } else {

@@ -10,6 +10,13 @@ use egui::Ui;
 use serde_json::{Value as V, json};
 use std::{fs, path::Path};
 
+mod character;
+mod config;
+mod expression;
+mod job;
+mod sync;
+mod voice;
+
 #[path = "lip_ui.rs"]
 mod lip_ui;
 pub(crate) use lip_ui::{layer_mouth, lip_track};
@@ -42,6 +49,16 @@ fn frames(ui: &mut Ui, project: &Path, v: &mut V, expression: bool) -> Result<()
         "frames"
     };
     if expression {
+        if ui.button("更换默认静止帧").clicked()
+            && let Some(file) = rfd::FileDialog::new()
+                .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp"])
+                .pick_file()
+        {
+            v["defaultFrame"] = json!({"id":uid(),"url": character::copy_image(project,&file)?});
+            v["stillFrameSource"] = json!("custom");
+            v["stillFrameCustomUrl"] = v["defaultFrame"]["url"].clone();
+            v.as_object_mut().unwrap().remove("stillFrameIndex");
+        }
         ui.horizontal_wrapped(|ui| {
             let mut anchor = v["anchor"].clone();
             num(ui, &mut anchor, "x", "锚点 X", 0.5, 0., 1., 0.01);
@@ -76,6 +93,9 @@ fn frames(ui: &mut Ui, project: &Path, v: &mut V, expression: bool) -> Result<()
         }
     }
     if arr(v, key).is_empty() {
+        if expression {
+            expression::editor(ui, project.parent().unwrap_or(project), v);
+        }
         return Ok(());
     }
     num(
@@ -149,6 +169,9 @@ fn frames(ui: &mut Ui, project: &Path, v: &mut V, expression: bool) -> Result<()
             v["url"] = f["url"].clone();
         }
         v["stillFrameSource"] = json!("frame");
+        if expression {
+            v.as_object_mut().unwrap().remove("stillFrameCustomUrl");
+        }
         v["stillFrameIndex"] = json!(index);
     }
     if (swap.is_some() || cut.is_some()) && v["stillFrameSource"] == "frame" {
@@ -165,6 +188,9 @@ fn frames(ui: &mut Ui, project: &Path, v: &mut V, expression: bool) -> Result<()
     }
     if !expression && arr(v, key).is_empty() {
         v["type"] = json!("static");
+    }
+    if expression {
+        expression::editor(ui, project.parent().unwrap_or(project), v);
     }
     Ok(())
 }
@@ -242,10 +268,13 @@ pub fn remove(p: &mut V, field: &str, key: &str) -> Result<()> {
         !referenced(p, key),
         "素材仍被引用，请先解除图层、配乐或模板引用"
     );
+    if field == "actors" {
+        return crate::project::cast::remove_actor(p, key);
+    }
     if field == "expressions" {
         p[field].as_object_mut().context("无表情")?.remove(key);
     } else {
-        let root = if matches!(field, "compositeCharacters" | "sceneTemplates" | "actors") {
+        let root = if matches!(field, "compositeCharacters" | "sceneTemplates") {
             p
         } else {
             &mut p["assets"]
@@ -264,9 +293,16 @@ fn voice(ui: &mut Ui, v: &mut V, center: &mut super::models::Center) {
     }
     num(ui, v, "speed", "默认语速", 1., 0.5, 2., 0.05);
     num(ui, v, "volume", "音量", 0., -10., 10., 1.);
+    voice::controls(ui, v, center);
+}
+pub fn model_panel(ui: &mut Ui, d: &mut Document) {
+    character::panel(ui, d);
 }
 pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center) -> Result<bool> {
-    use crate::project::cast::{models, on_stage, speaker_actor};
+    use crate::project::cast::{actor_use, models, on_stage, speaker_actor};
+
+    expression::project_panel(ui, d);
+    ui.separator();
 
     if ui.button("＋ 新建人物").clicked() {
         let count = arr(&d.p, "actors").len() + 1;
@@ -283,6 +319,7 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
     }
     let mut placement = None;
     let mut visibility = None;
+    let mut deletion = None;
     for (i, person) in actors.iter().enumerate() {
         let actor_id = st(person, "id");
         let stage = on_stage(d.scene(), actor_id);
@@ -294,16 +331,41 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
             .filter(|b| b["type"] == "dialogue" && speaker_actor(d.scene(), b) == actor_id)
             .count();
         let variants = models(person);
+        let uses = actor_use(&d.p, actor_id);
         let state = if visible { "已上场" } else { "未上场" };
         egui::CollapsingHeader::new(format!("{} · {state}", st(person, "name")))
             .id_salt(actor_id)
             .default_open(actors.len() == 1)
             .show(ui, |ui| {
+                ui.collapsing("人物字幕样式", |ui| {
+                    crate::inspector::captions::actor(ui, d, i)
+                });
                 let mut updated = variants.clone();
                 let actor = &mut d.p["actors"][i];
                 text(ui, actor, "name", "人物名称", false);
                 if lines > 0 {
                     ui.weak(format!("本场 {lines} 段对白"));
+                }
+                ui.weak(format!(
+                    "全工程：{} 段对白、{} 个上场图层",
+                    uses.lines, uses.stages
+                ));
+                if uses.lines != 0 || uses.stages != 0 {
+                    ui.collapsing("删除前先解除引用", |ui| {
+                        for (scene, n) in &uses.scenes {
+                            ui.label(format!("{scene}：{n} 段对白"));
+                        }
+                        if uses.stages != 0 {
+                            ui.weak("隐藏不等于解除引用，请移除相应场景中的演员图层。");
+                        }
+                    });
+                } else {
+                    ui.menu_button("删除演员…", |ui| {
+                        if ui.button("确认删除（模型模板保留）").clicked() {
+                            deletion = Some(actor_id.to_owned());
+                            ui.close();
+                        }
+                    });
                 }
                 if visible
                     && let Some(id) = &stage_id
@@ -339,6 +401,10 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
                         if let Some(template) =
                             templates.iter().find(|t| t["id"] == model["characterId"])
                         {
+                            let cover = st(template, "thumbnailPath");
+                            if !cover.is_empty() {
+                                expression::thumb(ui, d.root(), cover, 60.);
+                            }
                             lip_ui::model_mouth(ui, model, template, &d.p, d.root());
                         }
                     });
@@ -371,6 +437,9 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
     ui.collapsing("旁白配音", |ui| {
         voice(ui, &mut d.p["narrator"]["voice"], center)
     });
+    if let Some(id) = deletion {
+        remove(&mut d.p, "actors", &id)?;
+    }
     if let Some(id) = visibility
         && let Some(layer) = d.scene_mut()["setup"]["objects"]
             .as_array_mut()
@@ -425,4 +494,43 @@ pub fn character_template(scene: &V, selected: &str) -> Result<V> {
     Ok(
         json!({"name":selected["name"],"id":uid(),"objects":layers,"tags":[],"gender":"other","createdAt":now(),"rootCompositeId":key,"renderChain":[key]}),
     )
+}
+
+#[test]
+fn character_selection_roundtrip_remaps_child_order_and_animation_targets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("character.aaproj");
+    crate::editor::create(&path)?;
+    let mut d = Document::open(&path)?;
+    let mut root = crate::document::object("composite", "人物", 0., 0.);
+    let mut child = crate::document::object("symbol", "手", 12., 8.);
+    let root_id = st(&root, "id").to_owned();
+    let child_id = st(&child, "id").to_owned();
+    child["parentId"] = json!(root_id);
+    root["childIds"] = json!([child_id]);
+    root["renderChain"] = json!([child_id]);
+    root["animations"] = json!({"wave":{"name":"挥手","tracks":[{"trackType":"transform","targetObjectId":child_id}]}});
+    push(&mut d.scene_mut()["setup"], "objects", root);
+    push(&mut d.scene_mut()["setup"], "objects", child);
+    let t = character_template(d.scene(), &root_id)?;
+    d.instantiate(&t);
+    let new = d
+        .objs()
+        .iter()
+        .find(|o| o["id"] == d.object)
+        .context("未找到新人物")?;
+    let child = new["childIds"][0].as_str().context("新人物缺少子图层")?;
+    assert_ne!(d.object, root_id);
+    assert_ne!(child, child_id);
+    assert_eq!(new["renderChain"], json!([child]));
+    assert_eq!(
+        new["animations"]["wave"]["tracks"][0]["targetObjectId"],
+        child
+    );
+    assert!(
+        d.objs()
+            .iter()
+            .any(|o| o["id"] == child && o["parentId"] == d.object)
+    );
+    Ok(())
 }

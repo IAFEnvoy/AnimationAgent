@@ -140,7 +140,36 @@ impl Typography {
                     }
                 },
             );
+            if index == 0 && o["dropShadow"] == true {
+                let radius = n(o, "dropShadowBlur", n(o, "shadowBlur", 0.)).clamp(0., 32.);
+                if radius > 0. {
+                    // Blur coverage, not straight RGB, to avoid black fringes on tinted shadows.
+                    let alpha =
+                        image::GrayImage::from_fn(w, h, |x, y| image::Luma([out[(x, y)][3]]));
+                    let soft = image::imageops::blur(&alpha, radius.max(0.25));
+                    for (p, a) in out.pixels_mut().zip(soft.pixels()) {
+                        *p = Rgba([(r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8, a[0]]);
+                    }
+                }
+            }
         }
         out
     }
+}
+#[test]
+fn audit_multilingual_text_shadow_and_wrap() {
+    let mut t = Typography {
+        system: FontSystem::new(),
+        cache: SwashCache::new(),
+    };
+    let mut o = json!({"width":320,"height":180,"color":"#ffffff","fontSize":28,"dropShadow":true,"dropShadowDistance":14,"dropShadowColor":"#ff0000","stroke":"#000000","strokeThickness":2});
+    let hard = t.draw(&o, "动画 A123");
+    o["dropShadowBlur"] = json!(4);
+    let soft = t.draw(&o, "动画 A123");
+    assert_ne!(hard, soft);
+    let coverage = |img: &RgbaImage| img.pixels().filter(|p| p[3] > 0).count();
+    assert!(coverage(&soft) > coverage(&hard));
+    let wrapped = t.draw(&o, &"混排 English 123 ".repeat(150));
+    assert_eq!(wrapped.dimensions(), (320, 180));
+    assert!(coverage(&wrapped) > 0);
 }

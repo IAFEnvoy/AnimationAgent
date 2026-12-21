@@ -76,7 +76,7 @@ pub(super) fn recognize(p: Profile, url: String, file: Option<PathBuf>) -> Resul
     Ok(src)
 }
 fn spoken(c: char) -> bool {
-    !c.is_whitespace() && !"，,。.!！?？、；;：:…—“”‘’（）()《》\"".contains(c)
+    !crate::timeline::subtitles::separator(c) && !c.is_whitespace() && !"，,。.!！?？、；;：:…—“”‘’（）()《》\"".contains(c)
 }
 fn estimate(src: &Source, chars: &[char]) -> Result<Vec<Mark>> {
     let spans = if src.pcm.is_empty() {
@@ -181,6 +181,10 @@ fn split(src: &Source, text: &str) -> Result<(Vec<Line>, bool)> {
     let mut it = marks.into_iter();
     let mut stop = false;
     for c in text.trim().chars() {
+        if crate::timeline::subtitles::separator(c) {
+            stop = true;
+            continue;
+        }
         if spoken(c) {
             let mark = it.next().unwrap();
             if !line.marks.is_empty()

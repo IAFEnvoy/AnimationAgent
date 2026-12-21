@@ -442,6 +442,7 @@ pub(super) fn spawn_local_index(
     source_title: &str,
     path: PathBuf,
     inline_raw: Option<Vec<u8>>,
+    binding: Option<screenplay_core::serial::Binding>,
     old: Option<PortableIndex>,
     model: &str,
 ) -> Result<()> {
@@ -498,7 +499,7 @@ pub(super) fn spawn_local_index(
                 let job_doc = doc_id.clone();
                 let progress_cancel = cancel.clone();
                 let mut last_progress = Instant::now() - std::time::Duration::from_secs(1);
-                let result = store.build_local(&request, &|| cancel.load(Ordering::SeqCst), &mut |done, total| {
+                let result = store.build_scoped(&request, binding.as_ref(), &|| cancel.load(Ordering::SeqCst), &mut |done, total| {
                     if last_progress.elapsed() >= std::time::Duration::from_millis(80) {
                         let _ = progress_sender.send(IndexJobEvent::Progress {
                             job_id,

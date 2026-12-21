@@ -8,6 +8,10 @@ struct Catalog {
     notices: Vec<String>,
     items: Vec<Asset>,
     stages: Vec<Scene>,
+    #[serde(default)]
+    finite_plays: BTreeMap<usize, NonZeroU32>,
+    #[serde(default)]
+    zip_directories: Vec<ZipDirectory>,
     bytes: usize,
     pixels: usize,
     count: usize,
@@ -51,6 +55,11 @@ impl Batch {
                         "png" => 1,
                         "jpg" => 2,
                         "webp" => 3,
+                        "svg" => 5,
+                        "mp4" | "m4v" | "mov" | "webm" | "mkv" => {
+                            sink(6, &serde_json::to_vec(&(f.image.ext, f.image.size))?)?;
+                            7
+                        }
                         _ => bail!("图片类型异常"),
                     };
                     sink(tag, &f.image.bytes)?;
@@ -87,6 +96,8 @@ impl Batch {
             notices: self.notices,
             items,
             stages,
+            finite_plays: self.finite_plays,
+            zip_directories: self.zip_directories,
             bytes: self.bytes,
             pixels: self.pixels,
             count: self.count,
@@ -100,6 +111,7 @@ impl Batch {
     pub fn load(paths: Vec<PathBuf>, sequence: bool) -> Result<Self> {
         let mut pics = vec![];
         let mut thumbs = vec![];
+        let mut video = None;
         let mut catalog: Option<Catalog> = None;
         invoke("import", 0, &(paths, sequence), |tag, bytes| {
             match tag {
@@ -113,6 +125,32 @@ impl Batch {
                     }));
                 }
                 4 => thumbs.push(bytes.to_vec()),
+                5 => pics.push(Arc::new(Picture {
+                    size: svg::dimensions(bytes)?,
+                    bytes: bytes.to_vec(),
+                    ext: "svg",
+                })),
+                6 => {
+                    let (ext, dims): (String, [u32; 2]) = serde_json::from_slice(bytes)?;
+                    size(dims[0], dims[1])?;
+                    let ext = match ext.as_str() {
+                        "mp4" => "mp4",
+                        "mov" => "mov",
+                        "m4v" => "m4v",
+                        "webm" => "webm",
+                        "mkv" => "mkv",
+                        _ => bail!("未知视频类型"),
+                    };
+                    video = Some((ext, dims));
+                }
+                7 => {
+                    let (ext, size) = video.take().context("视频缺少描述")?;
+                    pics.push(Arc::new(Picture {
+                        size,
+                        bytes: bytes.to_vec(),
+                        ext,
+                    }));
+                }
                 _ => bail!("无法识别导入器返回的数据"),
             }
             Ok(())
@@ -160,11 +198,29 @@ impl Catalog {
                 assets: s.assets.restore(pics, thumbs)?,
             });
         }
+        ensure!(
+            self.finite_plays.keys().all(|&i| i < items.len()),
+            "循环次数的素材索引无效"
+        );
+        let mut members = vec![false; items.len()];
+        for root in &self.zip_directories {
+            let mut valid = true;
+            root.visit(&mut |dir| {
+                for image in &dir.images {
+                    valid &= members
+                        .get_mut(image.item)
+                        .is_some_and(|member| !std::mem::replace(member, true));
+                }
+            });
+            ensure!(valid, "ZIP 树的素材索引无效或重复");
+        }
         Ok(Batch {
             items,
             stages,
             title: self.title,
             notices: self.notices,
+            finite_plays: self.finite_plays,
+            zip_directories: self.zip_directories,
             bytes: self.bytes,
             pixels: self.pixels,
             count: self.count,

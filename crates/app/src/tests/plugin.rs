@@ -662,3 +662,50 @@ fn linked_passes_gpu_and_cross_project() -> anyhow::Result<()> {
     assert_eq!(frame, gpu.pixels()?);
     Ok(())
 }
+
+#[test]
+fn plugin_nested_graph_scratch_stabilizes_and_releases() -> anyhow::Result<()> {
+    let mut renderer = Renderer::headless(1280, 720)?;
+    let mut s = scene(Vec::new());
+    s["setup"]["camera"]["width"] = json!(1280);
+    s["setup"]["camera"]["height"] = json!(720);
+    let objects = s["setup"]["objects"].as_array_mut().unwrap();
+    objects.truncate(1);
+    let mut parent = String::new();
+    for i in 0..8 {
+        let id = format!("nested{i}");
+        objects.push(
+            json!({"id":id,"parentId":parent,"type":"composite","compositeMode":"entity",
+            "initialAnimations":[{"name":"a"}],
+            "animations":{"a":{"tracks":[track(packaged("cross_blur"))]}}}),
+        );
+        parent = id;
+    }
+    objects.push(json!({"id":"leaf","parentId":parent,"type":"prop","width":1280,"height":720,"color":"#ff0000"}));
+    let root = Path::new(".");
+    let mut steady = None;
+    for tick in 0..8 {
+        let frame = evaluate(root, &V::Null, &s, tick as f32 * 40., false);
+        renderer.draw(root, &V::Null, &frame);
+        assert!(renderer.warning.is_empty(), "{}", renderer.warning);
+        let (surfaces, bytes) = renderer.test_scratch_usage();
+        assert!(
+            surfaces >= 16 && bytes <= 128 * 1024 * 1024,
+            "{surfaces} surfaces; {bytes} bytes"
+        );
+        if let Some(prior) = steady {
+            assert_eq!((surfaces, bytes), prior);
+        } else {
+            steady = Some((surfaces, bytes));
+            println!("8 nested groups, {surfaces} scratch surfaces, {bytes} RGBA8 bytes");
+        }
+    }
+    let pixels = renderer.pixels()?;
+    let center = (360 * 1280 + 640) * 4;
+    assert_eq!(&pixels[center..center + 4], &[255, 0, 0, 255]);
+    let empty = evaluate(root, &V::Null, &scene(Vec::new()), 0., false);
+    renderer.draw(root, &V::Null, &empty);
+    // A still-active unfiltered entity can retain its own small intermediate.
+    assert!(renderer.test_scratch_usage().1 < 1024 * 1024);
+    Ok(())
+}

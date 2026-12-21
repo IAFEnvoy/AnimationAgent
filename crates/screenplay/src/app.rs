@@ -33,6 +33,7 @@ mod story;
 mod source_jobs;
 mod source_library;
 mod source_library_view;
+mod serial_view;
 mod source_summary_jobs;
 mod source_verify;
 #[cfg(feature = "smoke-index")]
@@ -178,6 +179,7 @@ pub struct ScreenplayApp {
     workflow: WorkflowStore,
     workflow_notice: Option<String>,
     workflow_confirm: Option<WorkflowConfirm>,
+    serial_ui: serial_view::Panel,
     library: source_jobs::SourceLibraryState,
     create_settings_open: bool,
     selected_text: Option<String>,
@@ -283,6 +285,7 @@ impl ScreenplayApp {
             workflow: WorkflowStore::new(context),
             workflow_notice: None,
             workflow_confirm: None,
+            serial_ui: Default::default(),
             library: source_jobs::SourceLibraryState::new(),
             create_settings_open: false,
             selected_text: None,

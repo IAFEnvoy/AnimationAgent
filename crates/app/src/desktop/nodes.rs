@@ -463,7 +463,7 @@ pub(super) fn display(ui: &Ui, view: Option<&mut View>) {
         ui.data_mut(|m| m.remove::<(e::TextureId, [usize; 2])>(e::Id::unique("node-pass")));
     }
 
-    let info = view.map(|v| {
+    let info = view.filter(|v| v.stage.visible()).map(|v| {
         if let Some(node) = v.stage.take_node()
         {
             if let Some(image) = node {

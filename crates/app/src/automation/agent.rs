@@ -16,6 +16,7 @@ pub struct Job {
     pub task: String,
 }
 pub(crate) mod config;
+pub(crate) mod questions;
 mod session;
 pub(crate) mod single;
 pub(crate) mod stream;
@@ -24,9 +25,10 @@ pub use session::{Event, Input, Reply};
 pub(crate) async fn chat(
     inputs: Vec<Input>,
     cfg: Config,
+    interactive: bool,
     sink: &mut crate::bridge::Sink<'_>,
 ) -> Result<Vec<Reply>> {
-    session::batch(inputs, cfg, false, sink).await
+    session::batch(inputs, cfg, false, interactive, sink).await
 }
 fn prompt(extra: &str, edit: bool) -> Result<V> {
     let instruction = if edit {
@@ -59,11 +61,12 @@ pub(crate) async fn execute(path: &Path, jobs: Vec<Job>) -> Result<Vec<(V, V)>> 
             Ok(Input {
                 before: scene(&project, &j.scene)?.clone(),
                 history: vec![],
+                image: None,
                 task: j.task,
             })
         })
         .collect::<Result<_>>()?;
-    let mut changes = session::batch(inputs, Config::load()?, true, &mut |_, _| Ok(()))
+    let mut changes = session::batch(inputs, Config::load()?, true, false, &mut |_, _| Ok(()))
         .await?
         .into_iter()
         .filter_map(|r| r.change)

@@ -66,6 +66,14 @@ pub(super) fn toggle(ui: &mut Ui, label: &str, value: &mut bool) {
     }
 }
 
+fn aligned_action(ui: &mut Ui, label: &str) -> bool {
+    let clicked = ui.button((mark(false), label)).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
 fn action(ui: &mut Ui, enabled: bool, label: &str, shortcut: &str) -> bool {
     let mut item = e::Button::new(label);
     if !shortcut.is_empty() {
@@ -208,7 +216,7 @@ impl Studio {
             self.status = format!("{error:#}");
         }
         if !workbench && self.can_run_commands() {
-            ui.weak("未找到 aa_screenplay.exe；剧本设计导入仍可使用");
+            ui.weak("未找到 screenplay.exe；剧本设计导入仍可使用");
         }
         ui.separator();
         if action(
@@ -245,6 +253,9 @@ impl Studio {
         submenu(ui, "导入", has_scene, |ui| self.import_controls(ui, true))?;
         submenu(ui, "导出", has_scene, |ui| {
             Command::Export.menu(self, ui)?;
+            if action(ui, has_scene, "视频叠加层…", "") {
+                self.video_overlay_draft = Some(self.doc.p["meta"]["aaVideo"].clone());
+            }
             if action(ui, has_scene, "保存当前帧 (.png)…", "") {
                 self.save_frame()?;
             }
@@ -348,6 +359,7 @@ impl Studio {
             }
             toggle(ui, "手形平移工具", &mut self.workspace.hand);
             ui.separator();
+            toggle(ui, "舞台独占视图", &mut self.edit.focus);
             toggle(ui, "构图网格", &mut self.workspace.grid);
             self.safe_area_menu(ui);
             let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -361,10 +373,27 @@ impl Studio {
         dropdown(ui, smoke, "插入", |ui| {
             self.items(ui, &[NewEpisode, NewScene, CloneScene])?;
             ui.separator();
+            submenu(ui, "灯光预设", has_scene, |ui| {
+                for label in inspector::action_controls::LIGHT_NAMES {
+                    if ui.button(label).clicked() {
+                        let mut o = self.doc.make("light", label);
+                        inspector::action_controls::apply_preset(&mut o, label);
+                        self.stop();
+                        self.doc.insert(o);
+                        self.setup = true;
+                        self.workspace.request(PanelId::Properties);
+                        ui.close();
+                    }
+                }
+                Ok(())
+            })?;
             self.tool_items(ui, &[I::Text, I::Rectangle, I::Ellipse, I::Mask])
         })?;
         dropdown(ui, smoke, "修改", |ui| {
             let selected = self.doc.selected().is_some();
+            submenu(ui, "选择与穿透", has_scene, |ui| {
+                self.selection_menu(ui)
+            })?;
             submenu(ui, "变换", selected, |ui| {
                 self.items(
                     ui,
@@ -416,7 +445,7 @@ impl Studio {
             Ok(())
         })?;
         dropdown(ui, smoke, "命令", |ui| {
-            self.palette_button(ui);
+            self.palette_button(ui, false);
             ui.separator();
             Command::Agent.menu(self, ui)?;
             submenu(ui, "制作工具", opened, |ui| {
@@ -438,7 +467,7 @@ impl Studio {
         })?;
         dropdown(ui, smoke, "控制", |ui| self.control_menu(ui))?;
         dropdown(ui, smoke, "窗口", |ui| {
-            if action(ui, true, "AI 模型中心…", "") {
+            if aligned_action(ui, "AI 模型中心…") {
                 self.models.open = true;
             }
             ui.separator();
@@ -446,10 +475,12 @@ impl Studio {
             Ok(())
         })?;
         dropdown(ui, smoke, "帮助", |ui| {
-            self.palette_button(ui);
-            ui.menu_button("快速入门",|ui|{ui.set_width(282.);ui.label("从“文件 → 打开示例工程”开始。布景模式可编辑对象，按空格播放演出。");ui.label("复制、剪切、变换和排列作用于当前对象。复制可跨场景粘贴，关闭工程后清空。勾选多个对象用于编组和对齐。");ui.label("从“文件 → 导出”保存视频或当前帧。编辑 FLA / XFL 时另存 AniCraft 副本，不覆盖原素材。");});
-            ui.menu_button("键盘快捷键", |ui| Command::shortcut_list(ui));
-            ui.menu_button("工作区与面板", |ui| {
+            self.palette_button(ui, true);
+            ui.menu_button((mark(false), "快速入门"),|ui|{ui.set_width(282.);ui.label("从“文件 → 打开示例工程”开始。布景模式可编辑对象，按空格播放演出。");ui.label("复制、剪切、变换和排列作用于当前对象。复制可跨场景粘贴，关闭工程后清空。勾选多个对象用于编组和对齐。");ui.label("从“文件 → 导出”保存视频或当前帧。编辑 FLA / XFL 时另存 AniCraft 副本，不覆盖原素材。");});
+            ui.menu_button((mark(false), "键盘快捷键"), |ui| {
+                Command::shortcut_list(ui)
+            });
+            ui.menu_button((mark(false), "工作区与面板"), |ui| {
                 ui.set_width(265.);
                 ui.label(
                     "拖动面板标签到边缘停靠，拖到舞台中央浮动。关闭的面板可从“窗口”菜单重新打开。",
@@ -457,18 +488,18 @@ impl Studio {
                 ui.label("通过“窗口 → 工作区”切换、保存或重置布局。");
             });
             ui.separator();
-            if action(ui, true, "复制系统诊断信息", "") {
+            if aligned_action(ui, "复制系统诊断信息") {
                 ui.ctx().copy_text(self.tools.diagnostics.clone());
                 self.status = "已复制系统诊断信息（不含工程路径和凭据）".into();
             }
-            if action(ui, true, "通知记录…", "") {
+            if aligned_action(ui, "通知记录…") {
                 self.notices.history = true;
             }
             if check_item(ui, "报错时显示趣味图标", self.notices.mascot) {
                 self.notices.toggle(ui.ctx());
             }
             ui.separator();
-            if action(ui, true, "关于 AnimationAgent…", "") {
+            if aligned_action(ui, "关于 AnimationAgent…") {
                 self.about_open = true;
             }
             Ok(())
@@ -609,7 +640,7 @@ impl Studio {
                 "素材包与动画",
                 &[
                     "zip", "fla", "xfl", "xml", "swf", "psd", "png", "apng", "gif", "webp", "jpg",
-                    "jpeg",
+                    "jpeg", "svg", "json", "mp4", "mov", "webm", "mkv", "m4v",
                 ],
             )
             .pick_files()

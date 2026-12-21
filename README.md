@@ -6,7 +6,7 @@ Windows 原生桌面动画编辑器。参考 [FunnyAnimationAssitant](https://gi
 
 ## 启动
 
-标准构建使用 Rust 1.95 与 Windows x64 MSVC。桌面端基于 egui、wgpu 和 WGSL；主题、欢迎页卡片和侧栏标签由 `egui-elegance` 提供。发布构建使用 `cargo build --workspace --release --locked`，生成 [Release 编辑器](target/release/animation-agent.exe) 和六个同目录 DLL。手工部署请参阅[模块清单](docs/modules.md)。视频导出优先使用程序同目录下的 `tools/ffmpeg.exe`，再查找 PATH。
+标准构建使用 Rust 1.95 与 Windows x64 MSVC。桌面端基于 egui、wgpu 和 WGSL；主题、欢迎页卡片和侧栏标签由 `egui-elegance` 提供。发布构建使用 `cargo build --workspace --release --locked`，生成 [Release 编辑器](target/release/animation-agent.exe)、[剧本工作台](target/release/screenplay.exe)、CPU 推理程序 `infer.exe` 和五个应用 DLL。手工部署请参阅[模块清单](docs/modules.md)。视频导出优先使用程序同目录下的 `tools/ffmpeg.exe`，再查找 PATH。
 
 - [特效插件使用与开发](docs/effects/README.md) · 支持单节点预览、分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、后台预热与磁盘检查点、跨帧反馈、独立分辨率、场景对象输入、多纹理渲染图、有界循环、多遍滤镜、网格形变和时间轴变换。17 个随程序提供的插件覆盖原有 11 种效果，另附「旧照片」与「匀速旋转」安装示例。
 - [NSIS 安装包与验证](packaging/windows/README.md) · 运行 `pwsh -NoProfile -File packaging/windows/build.ps1` 一次生成完整包和无内置 FFmpeg 包，产物位于 `target/dist`。

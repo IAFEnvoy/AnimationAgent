@@ -70,8 +70,9 @@ impl ScreenplayApp {
                     .wrap(),
                 );
                 ui.separator();
+                let single = doc.header().extra.contains_key(serial::CHILD);
                 let mut kind = doc.header().input.kind;
-                ui.add_enabled_ui(!read_only, |ui| {
+                ui.add_enabled_ui(!read_only && !single, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for candidate in [InputKind::Idea, InputKind::Description, InputKind::Novel]
                         {
@@ -172,7 +173,7 @@ impl ScreenplayApp {
                             let mut episodes = target.episodes.unwrap_or(0);
                             if ui
                                 .add_enabled(
-                                    !read_only,
+                                    !read_only && !single,
                                     e::DragValue::new(&mut episodes).range(0..=9999),
                                 )
                                 .changed()

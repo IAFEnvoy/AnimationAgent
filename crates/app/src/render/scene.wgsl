@@ -95,10 +95,17 @@ fn fragment(v:Raster)->@location(0) vec4f{
     }
     let shapeAlpha=select(1.,1.-smoothstep(.49,.5,length(uv-.5)),v.local.x>.5);
     color.a*=shapeAlpha;
-    if kind==2 || kind==3 {
+    if kind==2 || kind==3 || kind==12 {
         let q=(uv-v.fx.zw)/max(v.mask.zw,vec2f(0.0001));
         let d=select(length(q),max(abs(q.x),abs(q.y)),kind==3);
-        color.a*=smoothstep(0.5-v.fx.y,0.501,d);
+        let edge=max(length(vec2f(dpdx(d),dpdy(d))),0.000001);
+        if kind==12 {
+            let t=clamp(1.-2.*d,0.,1.);
+            color.a*=select(select(t,t*t,v.fx.y==1.),smoothstep(0.,1.,t),v.fx.y==2.);
+            if any(v.mask.zw<=vec2f(0.)){color.a=0.;}
+        } else if all(v.mask.zw>vec2f(0.)) {
+            color.a*=smoothstep(0.5-min(0.5,v.fx.y*edge),0.5+edge,d);
+        }
     }
     if kind==11 {
         let radius=clamp(v.fx.y,0.,min(v.fx.z,v.fx.w)*0.5);

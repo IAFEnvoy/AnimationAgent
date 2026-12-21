@@ -121,8 +121,7 @@ pub fn input_fingerprint(document: &Aascript) -> String {
                 })
         })
         .collect::<Vec<_>>();
-    hash_value(
-        &json!({
+    let mut basis = json!({
             "kind": input.kind,
             "ingest": input.ingest,
             "brief": input.brief,
@@ -133,7 +132,12 @@ pub fn input_fingerprint(document: &Aascript) -> String {
             "language": document.header().language,
             "style": document.bible.style,
             "worldRules": document.bible.world_rules,
-        }),
+        });
+    if let Some(binding) = document.header().extra.get(crate::serial::CHILD) {
+        basis["serialEpisode"] = binding.clone();
+    }
+    hash_value(
+        &basis,
         b"AnimationAgentWorkflowInputV1\0",
     )
 }
@@ -1083,6 +1087,9 @@ fn validate_outline(
     kind: InputKind,
     sources: &WorkflowSources,
 ) -> Result<(), WorkflowError> {
+    if document.header().extra.contains_key(crate::serial::CHILD) && draft.episodes.len() != 1 {
+        return Err(WorkflowError::Output("连载分集只允许生成一集".into()));
+    }
     if draft.version != DTO_VERSION {
         return Err(WorkflowError::Output(format!("不支持的提纲版本 {}", draft.version)));
     }
@@ -1353,6 +1360,9 @@ fn validate_plan(
     kind: InputKind,
     sources: &WorkflowSources,
 ) -> Result<(), WorkflowError> {
+    if document.header().extra.contains_key(crate::serial::CHILD) && draft.episodes.len() != 1 {
+        return Err(WorkflowError::Output("连载分集只允许生成一集".into()));
+    }
     if draft.version != DTO_VERSION {
         return Err(WorkflowError::Output(format!("不支持的规划版本 {}", draft.version)));
     }
@@ -1365,6 +1375,18 @@ fn validate_plan(
         .all(|episode| episode.scenes.is_empty())
     {
         return Err(WorkflowError::Output("分场规划没有任何场次".into()));
+    }
+    if crate::serial::binding(document).map_err(|e| WorkflowError::Invalid(e.to_string()))?.is_some_and(|b| b.ordered) {
+        let mut last = 0;
+        for scene in draft.episodes.iter().flat_map(|ep| &ep.scenes) {
+            let direct = scene.evidence.iter().chain(scene.beats.iter().flat_map(|b| &b.evidence)).map(|e| e.start);
+            let linked = document.plot.events.iter().filter(|e| scene.event_ids.contains(&e.id)).flat_map(|e| &e.evidence).map(|e| e.start);
+            let Some(start) = direct.min().or_else(|| linked.min()) else {
+                return Err(WorkflowError::Output(format!("顺序改编需要可定位的场次证据：{}",scene.key)));
+            };
+            if start < last {return Err(WorkflowError::Output(format!("场次 {} 的原文证据早于前场，请按原文顺序排列",scene.key)));}
+            last = start;
+        }
     }
     let episode_ids = document
         .header()
@@ -2122,6 +2144,9 @@ fn start_in_place(
     run_id: &str,
     sources: &WorkflowSources,
 ) -> Result<(), WorkflowError> {
+    if document.header().extra.contains_key(crate::serial::CHILD) && (sources.index.is_none() || document.header().input.kind != InputKind::Novel || document.header().input.target.episodes != Some(1)) {
+        return Err(WorkflowError::Source("连载分集须使用小说模式、单集目标与本集索引".into()));
+    }
     if run_id.trim().is_empty() {
         return Err(WorkflowError::Invalid("工作流运行 ID 为空".into()));
     }
@@ -2873,9 +2898,10 @@ fn apply_plan(
     let old_relations = document.header().workflow.outline_relations.clone();
     document.relations.relations.clear();
     document.scenes.clear();
+    let fixed_title = crate::serial::binding(document).map_err(|e| WorkflowError::Invalid(e.to_string()))?.and_then(|b| b.title);
     for plan_episode in &draft.episodes {
         if let Some(episode) = document.episode_mut(&plan_episode.episode_id) {
-            episode.title = plan_episode.title.clone();
+            episode.title = fixed_title.clone().unwrap_or_else(|| plan_episode.title.clone());
             episode.purpose = plan_episode.purpose.clone();
         }
     }

@@ -2,6 +2,9 @@ nv ced4f8eba3ba5dd431932cba17928f0dffdaeb2b
 amf 57ee0cfb0e1a08d9041f77435653794c1b012be0
 vpl 412c5cffe3022d5ebb8a955c3b30afe7bd2e3929
 x265 217c4f9b88a06513afb7ea44d55b832d6618f80c
+vpx 7e000a41a7727d5b9477dbbe5727431560d6a16c
 FFmpeg fc652537fd46691a7f29c9dcd2de4aaca45cec6f
 x264 0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
-Build recipe https://github.com/IAFEnvoy/FFmpeg-Builds/tree/bf16679 (8.1 pro, run 50607074255)
+Build recipe https://github.com/IAFEnvoy/FFmpeg-Builds/tree/35bdb71 (8.1 media, run 50831504803)
+FFmpeg EXE sha256 8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb
+media-sources artifact sha256 558e0a9083be1d92d5c67785752140a73bf4a05c123603d6e258db8b5a7c9d35

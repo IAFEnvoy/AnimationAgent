@@ -237,7 +237,7 @@ async fn execute(
         folder
     };
     let mut cmd = tokio::process::Command::new(
-        folder.join(format!("aa_infer{}", std::env::consts::EXE_SUFFIX)),
+        folder.join(format!("infer{}", std::env::consts::EXE_SUFFIX)),
     );
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
@@ -247,7 +247,7 @@ async fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("无法启动 aa_infer")?;
+        .context("无法启动 infer")?;
     let mut err = child.stderr.take().unwrap();
     let errors = tokio::spawn(async move {
         let mut s = String::new();
@@ -328,7 +328,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    #[ignore = "requires built aa_infer and external VITS directory"]
+    #[ignore = "requires built infer and external VITS directory"]
     async fn real_cpu_batch() -> Result<()> {
         let m = catalog()?.remove(0);
         let dir = tempfile::tempdir()?;

@@ -28,7 +28,7 @@ try {
         $pinned = !$FFmpeg
         if ($pinned) {
             $FFmpeg = "$PSScriptRoot\ffmpeg\ffmpeg.exe"
-            if ((Get-FileHash -LiteralPath $FFmpeg).Hash -ne '3cfe3189eb64a59404e2e658303e55076f359e92aa6d3ef46fd4d3119d7b7068') { throw '内置 FFmpeg 校验失败' }
+            if ((Get-FileHash -LiteralPath $FFmpeg).Hash -ne '8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb') { throw '内置 FFmpeg 校验失败' }
         }
         $FFmpeg = (Resolve-Path -LiteralPath $FFmpeg).Path
         $encoders = & $FFmpeg -hide_banner -encoders
@@ -62,7 +62,7 @@ try {
     Copy-Item -LiteralPath $ort,'crates/app/data/models.json' -Destination $stage
     Copy-Item -LiteralPath "$OrtRoot/LICENSE" -Destination "$stage/licenses/onnxruntime.txt"
     Copy-Item -LiteralPath "$OrtRoot/ThirdPartyNotices.txt" -Destination "$stage/licenses/onnxruntime-third-party.txt"
-    foreach ($binary in (@('animation-agent.exe','aa_screenplay.exe','aa_infer.exe') + $modules)) {
+    foreach ($binary in (@('animation-agent.exe','screenplay.exe','infer.exe') + $modules)) {
         Copy-Item -LiteralPath "$($metadata.target_directory)\release\$binary" -Destination $stage
     }
     Copy-Item -LiteralPath 'LICENSE','NOTICE','README.md','mcp.example.json' -Destination $stage
@@ -94,7 +94,12 @@ try {
             Copy-Item -LiteralPath "$PSScriptRoot\COPYING.GPLv3" -Destination "$stage\licenses"
             Copy-Item -LiteralPath $FFmpeg -Destination "$stage\tools\ffmpeg.exe"
             & $FFmpeg -version | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
-            if ($pinned) { Get-Content -LiteralPath "$PSScriptRoot\ffmpeg\versions.txt" | Add-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt" }
+            if ($pinned) {
+                foreach ($notice in 'libvpx-LICENSE.txt','libvpx-PATENTS.txt','hardware-notices.txt') {
+                    Copy-Item -LiteralPath "$PSScriptRoot\ffmpeg\$notice" -Destination "$stage\licenses"
+                }
+                Get-Content -LiteralPath "$PSScriptRoot\ffmpeg\versions.txt" | Add-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
+            }
             & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-license.txt"
         }
         $remove = Join-Path $build 'remove.nsh'

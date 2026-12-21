@@ -341,14 +341,48 @@ impl Studio {
         let Some(server) = self.mcp_status.server.take() else {
             return;
         };
-        server.drain(|name, args| {
+        use crate::mcp::http::{DesktopReply, RenderPermit};
+        server.drain_editor(|name, args| {
             ensure!(!self.doc.p.is_null(), "工程已关闭");
             if name == "list_scenes" {
-                return Ok(summary(&self.doc.p));
+                return Ok(DesktopReply::Immediate(summary(&self.doc.p)));
+            }
+            if let Some(value) = crate::mcp::project_read(&self.doc.p, self.doc.root(), name, args)?
+            {
+                return Ok(DesktopReply::Immediate(value));
+            }
+            if crate::mcp::is_project_write(name) {
+                ensure!(
+                    !self.doc.dirty()
+                        && !self.doc.import_only
+                        && !self.chat.busy()
+                        && self.worker.is_none()
+                        && self.importing.is_none()
+                        && !ui.input(|i| i.pointer.any_down()),
+                    "请先保存工程并结束编辑"
+                );
+                let (value, next) =
+                    crate::mcp::commit_project(&self.doc.path, Some(&self.doc.p), name, args)?;
+                self.stop();
+                self.doc.install_merge(next);
+                if let Some(view) = &mut self.view {
+                    view.stage.clear();
+                }
+                self.status = "MCP 已更新工程，可撤销".into();
+                ui.ctx().request_repaint();
+                return Ok(DesktopReply::Immediate(value));
             }
             let before = scene(&self.doc.p, args["scene"].as_str().context("需要场景 ID")?)?;
+            if crate::mcp::is_render(name) {
+                let permit = RenderPermit::acquire()?;
+                return Ok(DesktopReply::Render(
+                    self.doc.p.clone(),
+                    self.doc.root().to_owned(),
+                    permit,
+                ));
+            }
             match crate::mcp::scoped(before, name, args)? {
-                crate::mcp::Outcome::Read(data) => Ok(data),
+                crate::mcp::Outcome::Read(data) => Ok(DesktopReply::Immediate(data)),
                 crate::mcp::Outcome::Write(after) => {
                     ensure!(
                         !self.doc.dirty()
@@ -369,7 +403,7 @@ impl Studio {
                     }
                     self.status = "MCP 已更新场景，可撤销".into();
                     ui.ctx().request_repaint();
-                    Ok(crate::mcp::snapshot(&after))
+                    Ok(DesktopReply::Immediate(crate::mcp::snapshot(&after)))
                 }
             }
         });

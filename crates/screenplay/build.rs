@@ -2,5 +2,5 @@
 mod windows_icon;
 
 fn main() {
-    windows_icon::embed("aa_screenplay");
+    windows_icon::embed("screenplay");
 }

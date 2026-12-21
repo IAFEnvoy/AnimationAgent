@@ -20,6 +20,7 @@ enum LibraryAction {
 
 impl ScreenplayApp {
     pub(super) fn source_library_panel(&mut self, ui: &mut Ui) {
+        self.serial_panel(ui.ctx());
         let Some(session) = self.session.as_ref() else {
             heading(ui, "小说取材");
             ui.label("先新建或打开一个剧本，再选择 UTF-8 TXT / Markdown 小说。");
@@ -65,12 +66,21 @@ impl ScreenplayApp {
         let mut range_changed = false;
 
         heading(ui, "小说取材与本地索引");
+        let single = doc.header().extra.contains_key(serial::CHILD);
+        if kind == InputKind::Novel {
+            if ui.button(if single { "连载分集 · 返回总稿 / 查看进度" } else { "章节编排 / 连载…" }).clicked() {
+                self.serial_ui.show(doc);
+            }
+            if let Ok(Some(b)) = serial::binding(doc) {
+                ui.label(format!("第 {} 集 · 原文 [{}–{}) · 仅索引本集 · 继承摘要 {} 字", b.number,b.start,b.end,b.recap.chars().count()));
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if kind != InputKind::Idea {
-                if ui.add_enabled(!read_only && !running, e::Button::new("选择来源文件…").small()).clicked() {
+                if ui.add_enabled(!single && !read_only && !running, e::Button::new("选择来源文件…").small()).clicked() {
                     action = Some(LibraryAction::PickNew);
                 }
-                if ui.add_enabled(!read_only && !running, e::Button::new("重新绑定来源…").small()).clicked() {
+                if ui.add_enabled(!single && !read_only && !running, e::Button::new("重新绑定来源…").small()).clicked() {
                     action = Some(LibraryAction::Rebind);
                 }
                 if ui
@@ -188,7 +198,7 @@ impl ScreenplayApp {
         if kind != InputKind::Idea && !portable.generation.is_empty() && workload_eligible(&portable) && !usable_chapters.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(R::new("改编范围").strong().size(12.));
-                let enabled = !running && !read_only && !workflow_active;
+                let enabled = !single && !running && !read_only && !workflow_active;
                 let mut start_index = usable_chapters.iter().position(|chapter| chapter.ordinal == start_ordinal).unwrap_or(0);
                 let mut end_index = usable_chapters.iter().position(|chapter| chapter.ordinal == end_ordinal).unwrap_or(usable_chapters.len().saturating_sub(1));
                 let mut start_value = start_index + 1;

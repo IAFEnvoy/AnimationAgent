@@ -572,6 +572,10 @@ impl ScreenplayApp {
     }
 
     fn bind_source_path(&mut self, path: PathBuf, rebind: bool) {
+        if self.session.as_ref().is_some_and(|s| s.document().header().extra.contains_key(serial::CHILD)) {
+            self.library.error = Some("连载原文已锁定，请在总稿中重新绑定".into());
+            return;
+        }
         let Some(session) = self.session.as_mut() else {
             self.new_dialog = Some(NewScript::default());
             return;
@@ -739,6 +743,7 @@ impl ScreenplayApp {
                 "故事描述",
                 PathBuf::new(),
                 Some(brief.into_bytes()),
+                None,
                 old,
                 &model,
             );
@@ -804,7 +809,11 @@ impl ScreenplayApp {
         let doc_id = doc.header().id.clone();
         let title = material.title.clone();
         let source_id = material.id.clone();
-        match spawn_local_index(&mut self.library, &doc_id, &source_id, &title, path, None, old, &model) {
+        let binding = match serial::binding(doc) {
+            Ok(value) => value,
+            Err(error) => { self.library.error = Some(error.to_string()); return; }
+        };
+        match spawn_local_index(&mut self.library, &doc_id, &source_id, &title, path, None, binding, old, &model) {
             Ok(()) => {
                 self.library.notice = Some("正在后台读取、规范化、切章并建立本地索引；此阶段不产生任何 API 请求".into());
                 self.library.error = None;

@@ -1,5 +1,6 @@
 use super::*;
-use crate::project::imports::Batch;
+use crate::project::imports::{Batch, Item, ZipDirectory};
+use std::num::NonZeroU32;
 
 pub(super) fn advanced(path: &Path) -> bool {
     match path
@@ -9,7 +10,8 @@ pub(super) fn advanced(path: &Path) -> bool {
         .to_lowercase()
         .as_str()
     {
-        "zip" | "swf" | "psd" | "fla" | "xfl" | "apng" | "gif" => true,
+        "zip" | "swf" | "psd" | "fla" | "xfl" | "apng" | "gif" | "json" | "svg" | "mp4" | "mov"
+        | "webm" | "mkv" | "m4v" => true,
         "xml" => path
             .file_name()
             .is_some_and(|f| f.eq_ignore_ascii_case("DOMDocument.xml")),
@@ -81,6 +83,164 @@ impl Dialog {
         }
     }
 }
+fn matches_item(item: &Item, query: &str) -> bool {
+    item.name.to_lowercase().contains(query) || item.origin.to_lowercase().contains(query)
+}
+
+fn preview_item(
+    ui: &mut Ui,
+    index: usize,
+    item: &mut Item,
+    thumb: &mut Option<e::TextureHandle>,
+    label: &str,
+    fps: f32,
+    total_plays: Option<NonZeroU32>,
+) {
+    ui.push_id(index, |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut item.checked, "");
+            let size = vec2(50., 50.);
+            if ui.is_rect_visible(e::Rect::from_min_size(ui.next_widget_position(), size)) {
+                let t = thumb.get_or_insert_with(|| {
+                    let im = &item.thumb;
+                    ui.ctx().load_texture(
+                        format!("import{index}"),
+                        e::ColorImage::from_rgba_unmultiplied(
+                            [im.width() as usize, im.height() as usize],
+                            im.as_raw(),
+                        ),
+                        Default::default(),
+                    )
+                });
+                ui.add(
+                    e::Image::new(&*t)
+                        .fit_to_exact_size(size)
+                        .maintain_aspect_ratio(true),
+                );
+            } else {
+                ui.allocate_space(size);
+            }
+            ui.vertical(|ui| {
+                ui.add(e::Label::new(label).truncate());
+                let [w, h] = item.first().size;
+                let mut details = format!("{} · {w}×{h}", item.origin);
+                if matches!(item.origin.as_str(), "视频" | "透明视频") {
+                    details.push_str(&format!(" · {:.2} 秒", item.duration() / 1000.));
+                }
+                if item.len() > 1 {
+                    let duration = if item.origin == "PNG 序列" {
+                        item.len() as f32 * 1000. / fps
+                    } else {
+                        item.duration()
+                    };
+                    details.push_str(&format!(" · {} 帧 · 每轮 {duration:.0} ms", item.len()));
+                    if let Some(plays) = total_plays {
+                        details.push_str(&format!(" · 共播放 {plays} 次"));
+                    } else if matches!(item.origin.as_str(), "GIF" | "APNG" | "WebP") {
+                        details.push_str(" · 无限循环");
+                    }
+                }
+                ui.weak(details);
+            });
+        });
+    });
+}
+
+struct ZipPreview<'a> {
+    items: &'a mut [Item],
+    plays: &'a std::collections::BTreeMap<usize, NonZeroU32>,
+    thumbs: &'a mut [Option<e::TextureHandle>],
+    matches: &'a [bool],
+    fps: f32,
+}
+impl ZipPreview<'_> {
+    fn filter_directory(
+        dir: &ZipDirectory,
+        query: &str,
+        parent_match: bool,
+        matches: &mut [bool],
+        in_zip: &mut [bool],
+    ) {
+        let matched = parent_match || dir.name.to_lowercase().contains(query);
+        for image in &dir.images {
+            in_zip[image.item] = true;
+            matches[image.item] |= matched || image.name.to_lowercase().contains(query);
+        }
+        for child in &dir.directories {
+            Self::filter_directory(child, query, matched, matches, in_zip);
+        }
+    }
+
+    fn directory(&mut self, ui: &mut Ui, dir: &mut ZipDirectory, id: usize, searching: bool) {
+        if searching {
+            let mut matched = false;
+            dir.visit(&mut |d| matched |= d.images.iter().any(|i| self.matches[i.item]));
+            if !matched {
+                return;
+            }
+        }
+        e::CollapsingHeader::new(format!("📁 {}", dir.name))
+            .id_salt(("zip_dir", id))
+            .default_open(true)
+            .show(ui, |ui| {
+                if !dir.images.is_empty() {
+                    let candidates = dir.sequence_candidates(self.items).count();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("选本目录").clicked() {
+                            for image in &dir.images {
+                                if self.matches[image.item] {
+                                    self.items[image.item].checked = true;
+                                }
+                            }
+                        }
+                        if ui.small_button("取消本目录").clicked() {
+                            for image in &dir.images {
+                                if self.matches[image.item] {
+                                    self.items[image.item].checked = false;
+                                }
+                            }
+                        }
+                        if candidates >= 2 {
+                            ui.selectable_value(&mut dir.as_sequence, false, "单图");
+                            ui.selectable_value(&mut dir.as_sequence, true, "目录序列");
+                        }
+                    });
+                    if dir.as_sequence {
+                        let frames = dir
+                            .sequence_candidates(self.items)
+                            .filter(|&i| self.items[i].checked)
+                            .count();
+                        ui.weak(if frames >= 2 {
+                            format!(
+                                "{frames} 帧 · {:.0} ms · 只合并本目录选中的静态图",
+                                frames as f32 * 1000. / self.fps
+                            )
+                        } else {
+                            "至少选择 2 张静态图；动态图始终单独导入".into()
+                        });
+                    }
+                    for image in &dir.images {
+                        let index = image.item;
+                        if self.matches[index] {
+                            preview_item(
+                                ui,
+                                index,
+                                &mut self.items[index],
+                                &mut self.thumbs[index],
+                                &image.name,
+                                self.fps,
+                                self.plays.get(&index).copied(),
+                            );
+                        }
+                    }
+                }
+                for (index, child) in dir.directories.iter_mut().enumerate() {
+                    self.directory(ui, child, index, searching);
+                }
+            });
+    }
+}
+
 impl Studio {
     pub(super) fn begin_import(&mut self, paths: Vec<PathBuf>, sequence: bool) {
         self.stop();
@@ -177,7 +337,9 @@ impl Studio {
                         ui.selectable_value(&mut d.source, i, *title);
                     }
                     ui.checkbox(&mut d.place, "同时放入当前场景");
-                    if d.batch.items.iter().any(|i| i.origin == "PNG 序列") {
+                    if !d.batch.zip_directories.is_empty()
+                        || d.batch.items.iter().any(|i| i.origin == "PNG 序列")
+                    {
                         ui.add(
                             e::DragValue::new(&mut d.fps)
                                 .range(1.0..=120.)
@@ -189,85 +351,64 @@ impl Studio {
                     ui.weak("表情默认显示首帧，说话时播放。要持续播放请选择道具。");
                 }
                 ui.horizontal(|ui| {
-                    ui.add(e::TextEdit::singleline(&mut d.query).hint_text("筛选名称或格式"));
+                    ui.add(e::TextEdit::singleline(&mut d.query).hint_text("筛选名称、目录或格式"));
                     if ui.button("全不选").clicked() {
                         for i in &mut d.batch.items {
                             i.checked = false;
                         }
                     }
                 });
-                let q = d.query.to_lowercase();
-                let mut filtered = d
+                let q = d.query.trim().to_lowercase();
+                let mut matches = d
                     .batch
                     .items
-                    .iter_mut()
-                    .enumerate()
-                    .filter(|(_, i)| {
-                        i.name.to_lowercase().contains(&q) || i.origin.to_lowercase().contains(&q)
-                    })
+                    .iter()
+                    .map(|i| matches_item(i, &q))
                     .collect::<Vec<_>>();
-                if ui
-                    .button(format!("仅选筛选结果（{}）", filtered.len()))
-                    .clicked()
-                {
-                    drop(filtered);
-                    for i in &mut d.batch.items {
-                        i.checked = i.name.to_lowercase().contains(&q)
-                            || i.origin.to_lowercase().contains(&q);
-                    }
-                    return;
+                let mut in_zip = vec![false; matches.len()];
+                for root in &d.batch.zip_directories {
+                    ZipPreview::filter_directory(root, &q, false, &mut matches, &mut in_zip);
                 }
-                e::ScrollArea::vertical().max_height(340.).show_rows(
-                    ui,
-                    54.,
-                    filtered.len(),
-                    |ui, range| {
-                        for row in range {
-                            let (idx, item) = &mut filtered[row];
-                            ui.push_id(*idx, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(&mut item.checked, "");
-                                    let t = d.thumbs[*idx].get_or_insert_with(|| {
-                                        let im = &item.thumb;
-                                        ui.ctx().load_texture(
-                                            format!("import{idx}"),
-                                            e::ColorImage::from_rgba_unmultiplied(
-                                                [im.width() as usize, im.height() as usize],
-                                                im.as_raw(),
-                                            ),
-                                            Default::default(),
-                                        )
-                                    });
-                                    ui.add(
-                                        e::Image::new(&*t)
-                                            .fit_to_exact_size(vec2(50., 50.))
-                                            .maintain_aspect_ratio(true),
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.add(e::Label::new(&item.name).truncate());
-                                        let [w, h] = item.first().size;
-                                        let timing = if item.len() > 1 {
-                                            format!(
-                                                " · {} 帧 · {:.0} ms",
-                                                item.len(),
-                                                if item.origin == "PNG 序列" {
-                                                    item.len() as f32 * 1000. / d.fps
-                                                } else {
-                                                    item.duration()
-                                                }
-                                            )
-                                        } else {
-                                            String::new()
-                                        };
-                                        ui.weak(format!("{} · {w}×{h}{timing}", item.origin));
-                                    });
-                                })
-                            });
+                let found = matches.iter().filter(|&&m| m).count();
+                if ui.button(format!("仅选筛选结果（{found}）")).clicked() {
+                    for (item, &matched) in d.batch.items.iter_mut().zip(&matches) {
+                        item.checked = matched;
+                    }
+                }
+                let flat = (0..matches.len())
+                    .filter(|&i| matches[i] && !in_zip[i])
+                    .collect::<Vec<_>>();
+                e::ScrollArea::vertical()
+                    .id_salt("import_items")
+                    .max_height(340.)
+                    .show(ui, |ui| {
+                        for index in flat {
+                            let plays = d.batch.total_plays(index);
+                            let item = &mut d.batch.items[index];
+                            let label = item.name.clone();
+                            preview_item(
+                                ui,
+                                index,
+                                item,
+                                &mut d.thumbs[index],
+                                &label,
+                                d.fps,
+                                plays,
+                            );
                         }
-                    },
-                );
+                        let mut preview = ZipPreview {
+                            items: &mut d.batch.items,
+                            plays: &d.batch.finite_plays,
+                            thumbs: &mut d.thumbs,
+                            matches: &matches,
+                            fps: d.fps,
+                        };
+                        for (index, root) in d.batch.zip_directories.iter_mut().enumerate() {
+                            preview.directory(ui, root, index, !q.is_empty());
+                        }
+                    });
                 ui.horizontal(|ui| {
-                    let count = d.batch.items.iter().filter(|i| i.checked).count();
+                    let count = d.batch.selected_count();
                     apply = ui
                         .add_enabled(count > 0, e::Button::new(format!("导入所选 {count} 项")))
                         .clicked();
@@ -346,4 +487,19 @@ fn import_picker_cancel_preserves_project() -> Result<()> {
     assert_eq!(app.doc.p, before);
     assert!(!dir.path().join("assets").exists());
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn new_media_extensions_use_import_preview() {
+    for name in [
+        "sheet.JSON",
+        "shape.svg",
+        "sample.mp4",
+        "sample.MOV",
+        "sample.webm",
+        "sample.mkv",
+    ] {
+        assert!(advanced(Path::new(name)), "{name}");
+    }
 }

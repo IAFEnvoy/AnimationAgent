@@ -37,34 +37,6 @@ fn parse(bytes: &[u8]) -> Result<roxmltree::Document<'_>> {
     )?)
 }
 impl Batch {
-    pub(super) fn archive(&mut self, data: Vec<u8>) -> Result<()> {
-        let mut archive = ZipArchive::new(Cursor::new(data))?;
-        ensure!(archive.len() <= 8192, "ZIP 条目过多");
-        let mut budget = 256 * MB;
-        let mut swfs = 0;
-        for i in 0..archive.len() {
-            let file = archive.by_index(i)?;
-            let raw = file.name_raw();
-            let decoded = std::str::from_utf8(raw)
-                .map(std::borrow::Cow::Borrowed)
-                .unwrap_or_else(|_| encoding_rs::GBK.decode(raw).0);
-            let p = Path::new(decoded.as_ref());
-            let name = stem(p);
-            match ext(p).as_str() {
-                "fla" => self.fla(&take(file, &mut budget)?)?,
-                "swf" => {
-                    let v = take(file, &mut budget)?;
-                    self.swf(name.clone(), &v).with_context(|| name)?;
-                    swfs += 1;
-                }
-                _ => {}
-            }
-        }
-        self.notices.push(format!(
-            "ZIP 只读取 FLA 和 SWF（{swfs} 段），跳过散图及其他文件。"
-        ));
-        Ok(())
-    }
     pub(super) fn xfl(&mut self, p: &Path) -> Result<()> {
         let dir = if p.is_dir() {
             p

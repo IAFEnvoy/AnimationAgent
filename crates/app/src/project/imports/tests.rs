@@ -31,14 +31,21 @@ fn real_pack() -> Result<()> {
             .iter()
             .all(|i| i.len() == 2 && (i.duration() - 200.).abs() < 0.01)
     );
-    assert_eq!(items.len(), 193);
+    // The legacy fixture assertions concern the FLA/SWF contents, not loose ZIP images.
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i.origin.starts_with("FLA/XFL") || i.origin == "SWF")
+            .count(),
+        193
+    );
     assert_eq!(
         items.iter().filter(|i| i.name.contains("元件 ")).count(),
         18
     );
     println!("{} items, {} SWFs", items.len(), animated.len());
     for i in &mut batch.items {
-        i.checked = i.origin != "SWF";
+        i.checked = i.origin.starts_with("FLA/XFL");
     }
     assert_eq!(batch.commit(&mut doc, "expression", false, 10.)?, 178);
     for i in &mut batch.items {
@@ -103,6 +110,7 @@ fn gif_timing_and_sequence_order() -> Result<()> {
     let gif = dir.path().join("两帧.gif");
     {
         let mut encoder = image::codecs::gif::GifEncoder::new(fs::File::create(&gif)?);
+        encoder.set_repeat(image::codecs::gif::Repeat::Infinite)?;
         for (r, delay) in [(10, 40), (100, 160)] {
             encoder.encode_frame(image::Frame::from_parts(
                 color(r),
@@ -249,7 +257,7 @@ fn webp_and_apng() -> Result<()> {
         let mut enc = png::Encoder::new(&mut apng, 3, 2);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_animated(2, 0)?;
+        enc.set_animated(2, 2)?;
         let mut w = enc.write_header()?;
         for (red, ms) in [(60, 60), (140, 140)] {
             w.set_frame_delay(ms, 1000)?;
@@ -267,7 +275,7 @@ fn webp_and_apng() -> Result<()> {
     }
     let mut riff = b"WEBP".to_vec();
     chunk(&mut riff, b"VP8X", &[2, 0, 0, 0, 2, 0, 0, 1, 0, 0]);
-    chunk(&mut riff, b"ANIM", &[0; 6]);
+    chunk(&mut riff, b"ANIM", &[0, 0, 0, 0, 2, 0]);
     for red in [60, 140] {
         let mut buf = Cursor::new(vec![]);
         color(red).write_to(&mut buf, image::ImageFormat::WebP)?;
@@ -285,6 +293,7 @@ fn webp_and_apng() -> Result<()> {
         assert_eq!(i.len(), 2);
         assert_eq!(i.duration(), 200.);
         assert_eq!(i.frames[0].ms, 60.);
+        assert_eq!(batch.total_plays(0).map(NonZeroU32::get), Some(2));
         for frame in &i.frames {
             assert_eq!(
                 image::load_from_memory(&frame.image.bytes)?.into_rgba8()[(0, 0)][0],

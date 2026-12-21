@@ -46,7 +46,7 @@ fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command> {
             }
             "--version" | "-V" => {
                 return Ok(Command::Print(format!(
-                    "aa_screenplay {}",
+                    "screenplay {}",
                     env!("CARGO_PKG_VERSION")
                 )));
             }
@@ -83,9 +83,9 @@ fn help() -> String {
         "AnimationAgent 剧本工作台",
         "",
         "用法：",
-        "  aa_screenplay.exe",
-        "  aa_screenplay.exe --open \"D:\\作品\\测试剧本.aascript\"",
-        "  aa_screenplay.exe --open \"D:\\作品\\测试剧本.aascript\" --project \"D:\\作品\\测试工程.aaproj\"",
+        "  screenplay.exe",
+        "  screenplay.exe --open \"D:\\作品\\测试剧本.aascript\"",
+        "  screenplay.exe --open \"D:\\作品\\测试剧本.aascript\" --project \"D:\\作品\\测试工程.aaproj\"",
         "",
         "--open 打开 .aascript；--project 仅作为目标工程提示。工作台不写入 .aaproj；",
         "可在 工具 → 发送到动画编辑器… 中把已保存的剧本设计交给动画编辑器确认导入。",

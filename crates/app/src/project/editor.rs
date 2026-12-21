@@ -20,11 +20,12 @@ pub(crate) fn load_local(path: &Path) -> Result<V> {
         let bytes = fs::read(path)?;
         serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))?
     };
+    let v1 = !crate::package::native(path) && st(&data["meta"], "version").starts_with("1.");
     ensure!(
-        data["meta"]["version"]
+        v1 || data["meta"]["version"]
             .as_str()
             .is_some_and(|v| v.starts_with("2.")),
-        "需要 .anime 2.x 项目"
+        "需要 .anime 1.x 或 2.x 项目"
     );
     // The upstream 2.x loader gives legacy screenplays precedence over episode scenes.
     if data["episodes"].is_null() {
@@ -49,8 +50,20 @@ pub(crate) fn load_local(path: &Path) -> Result<V> {
             ensure!(seen.insert(id(s)?), "场景 ID 重复");
         }
     }
+    if v1 {
+        for ep in data["episodes"].as_array_mut().unwrap() {
+            for scene in ep["scenes"].as_array_mut().unwrap() {
+                migrate_coordinates(scene);
+            }
+        }
+        data["meta"]["version"] = json!("2.0.0");
+        sync_legacy(&mut data)?;
+    }
     Ok(data)
 }
+#[path = "coordinates.rs"]
+mod coordinates;
+use coordinates::migrate_coordinates;
 pub fn id(v: &V) -> Result<&str> {
     v["id"]
         .as_str()

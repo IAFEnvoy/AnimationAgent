@@ -274,3 +274,43 @@ fn bundled_delta_keeps_local_metadata_and_legacy_scene_mirror() -> Result<()> {
     assert_eq!(after.p["screenplays"]["first"]["scenes"][0], *after.scene());
     Ok(())
 }
+
+#[test]
+fn plugin_scene_conflict_keeps_each_pinned_configuration() -> Result<()> {
+    let mut t = pair()?;
+    let registry = crate::effects::snapshot();
+    let plugin = registry
+        .plugins
+        .values()
+        .find(|p| p.id.ends_with(".invert"))
+        .unwrap();
+    let mut base = Document::open(&t.base)?;
+    for (doc, amount) in [(&mut base, 0.5), (&mut t.local, 0.25), (&mut t.peer, 0.75)] {
+        let mut params = plugin.params();
+        params["values"]["amount"] = json!(amount);
+        doc.scene_mut()["setup"]["objects"] = json!([{"id":"prop","type":"prop",
+            "animations":{"a":{"tracks":[{"trackType":"effect","effectParams":params}]}},
+            "initialAnimations":[{"name":"a"}]}]);
+        doc.save()?;
+    }
+    t.send()?;
+    let old = t.local.scene().clone();
+    let untouched = fs::read(&t.local.path)?;
+    assert!(apply(&mut t.local, &t.pack, None, |_| anyhow::bail!("取消")).is_err());
+    assert_eq!(fs::read(&t.local.path)?, untouched);
+    assert_eq!(
+        apply(&mut t.local, &t.pack, None, |_| Ok(false))?.conflicts,
+        1
+    );
+    assert_eq!(t.local.scene(), &old);
+    assert_eq!(
+        apply(&mut t.local, &t.pack, None, |_| Ok(true))?.conflicts,
+        1
+    );
+    let restored = Document::open(&t.local.path)?;
+    assert_eq!(restored.scene(), t.peer.scene());
+    registry.check(restored.scene())?;
+    t.local.history(false)?;
+    assert_eq!(t.local.scene(), &old);
+    Ok(())
+}

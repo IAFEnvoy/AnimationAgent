@@ -414,15 +414,39 @@ impl Settings {
         (self.quality.rate(fmt) + self.audio) as f64 * ms as f64 / 8. / 1048576.
     }
 }
-pub(super) fn command(w: u32, h: u32, fps: f32) -> Result<Command> {
-    let bundled = std::env::current_exe()?
-        .with_file_name("tools")
-        .join("ffmpeg.exe");
-    let mut cmd = if bundled.is_file() {
-        Command::new(bundled)
+// Import can try the next executable when the first lacks video decoding.
+pub(super) fn candidates() -> impl Iterator<Item = std::path::PathBuf> {
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
     } else {
-        Command::new("ffmpeg")
+        "ffmpeg"
     };
+    let bundled = std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("tools").join(name));
+    let path = std::env::var_os("PATH");
+    bundled
+        .into_iter()
+        .chain(
+            path.into_iter()
+                .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+                .filter(|dir| dir.is_absolute())
+                .map(move |dir| dir.join(name)),
+        )
+        .filter(|path| path.is_file())
+}
+
+pub(super) fn executable() -> Result<std::path::PathBuf> {
+    candidates().next()
+        .context("未找到 FFmpeg。请安装完整版，或将支持所选编码器及 AAC 的 ffmpeg.exe 放入程序旁的 tools 目录，或加入 PATH 后重新打开软件。")
+}
+
+pub(super) fn command(w: u32, h: u32, fps: f32) -> Result<Command> {
+    Ok(command_at(&executable()?, w, h, fps))
+}
+
+pub(super) fn command_at(exe: &std::path::Path, w: u32, h: u32, fps: f32) -> Command {
+    let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -444,7 +468,7 @@ pub(super) fn command(w: u32, h: u32, fps: f32) -> Result<Command> {
         "-i",
         "pipe:0",
     ]);
-    Ok(cmd)
+    cmd
 }
 fn probe(codec: Encoder, w: u32, h: u32, fps: f32) -> Result<()> {
     let frame = Scratch(std::env::temp_dir().join(format!("{}.rgba", uid())));
@@ -490,8 +514,10 @@ impl Detection {
     }
     pub fn detect(w: u32, h: u32, fps: f32) -> Self {
         let mut result = Self::default();
-        let instance = wgpu::Instance::default();
-        for gpu in pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all())) {
+        let (guard, instance) = crate::render::offscreen_instance();
+        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+        drop(guard);
+        for gpu in adapters {
             let info = gpu.get_info();
             if info.device_type != wgpu::DeviceType::Cpu && !result.names.contains(&info.name) {
                 result.names.push(info.name);

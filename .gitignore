@@ -21,3 +21,10 @@ crates/screenplay/assets/*
 !crates/screenplay/assets/logo.png
 vendor
 research
+
+# Rust sources, not bundled project assets
+!/crates/app/src/desktop/assets/
+!/crates/app/src/desktop/assets/*.rs
+
+# Python smoke-test caches
+__pycache__/

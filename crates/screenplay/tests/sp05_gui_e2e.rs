@@ -46,15 +46,15 @@ fn screenplay_exe() -> PathBuf {
     }
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let candidates = [
-        workspace.join("target/sp05-smoke-target/release/aa_screenplay.exe"),
-        workspace.join("target/release/aa_screenplay.exe"),
+        workspace.join("target/sp05-smoke-target/release/screenplay.exe"),
+        workspace.join("target/release/screenplay.exe"),
     ];
     for candidate in candidates {
         if candidate.is_file() {
             return candidate;
         }
     }
-    panic!("SP05_SCREENPLAY_EXE 未设置，且找不到验证版 aa_screenplay.exe。请先构建 --features smoke-index,smoke-workflow 的 Release 验证包。");
+    panic!("SP05_SCREENPLAY_EXE 未设置，且找不到验证版 screenplay.exe。请先构建 --features smoke-index,smoke-workflow 的 Release 验证包。");
 }
 
 fn source_text() -> String {
@@ -1029,7 +1029,7 @@ fn sp05_real_gui_real_dll_mock_http_e2e_and_screenshots() {
     if legacy_dll.is_file() {
         let legacy_dir = fixtures.join("legacy-runtime");
         std::fs::create_dir_all(&legacy_dir).unwrap();
-        let legacy_exe = legacy_dir.join("aa_screenplay.exe");
+        let legacy_exe = legacy_dir.join("screenplay.exe");
         std::fs::copy(&exe, &legacy_exe).unwrap();
         std::fs::copy(&legacy_dll, legacy_dir.join("aa_agent.dll")).unwrap();
         let legacy_doc = fixtures.join("sp05-旧DLL降级.aascript");
@@ -2007,4 +2007,128 @@ fn sp05_r1_recursive_gui_long_description_and_safety_e2e() {
         let meta = std::fs::metadata(&path).unwrap_or_else(|_| panic!("缺少 R1 截图 {}", path.display()));
         assert!(meta.len() > 10_000, "R1 截图 {} 太小：{}", name, meta.len());
     }
+}
+
+#[cfg(feature = "smoke-sp06")]
+#[test]
+#[ignore = "SP06: requires installed editor, verification workbench and fresh output directory"]
+fn sp06_editor_exit_during_generation() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    let editor = PathBuf::from(std::env::var_os("SP06_EDITOR").unwrap());
+    let output = PathBuf::from(std::env::var_os("SP05_DELIVERY_DIR").unwrap());
+    assert!(output.is_absolute() && !output.exists());
+    let dir = delivery_dir();
+    let exe = screenplay_exe();
+    let source = dir.join("fixtures").join(SOURCE_NAME);
+    write_source(&source, &source_text());
+    let doc = dir.join("fixtures/sp06.aascript");
+    save_doc(&doc, &new_blank_document(&source));
+    let server = MockServer::start(380);
+    let _config = configure_mock(&server.base());
+    launch_r1(
+        &exe,
+        &doc,
+        &dir.join("screenshots/index.png"),
+        &[
+            ("ANIMATION_AGENT_SCREENPLAY_SMOKE", "chapters"),
+            ("ANIMATION_AGENT_SCREENPLAY_INDEX_AUTO", "local"),
+            ("ANIMATION_AGENT_SCREENPLAY_CAPTURE_WAIT_IDLE", "1"),
+        ],
+        Duration::from_secs(45),
+    )
+    .unwrap();
+    let mut draft = read_doc(&doc);
+    let chapters = &draft.sources.index.chapters;
+    assert_eq!(chapters.len(), 120);
+    draft.sources.index.range = Some(AdaptationRange {
+        start_chapter: chapters[0].key.clone(),
+        end_chapter: chapters[7].key.clone(),
+    });
+    save_doc(&doc, &draft);
+    assert!(server.requests().is_empty());
+    let mut writer = Command::new(exe)
+        .arg("--open")
+        .arg(&doc)
+        .env(
+            "ANIMATION_AGENT_SCREENPLAY_INDEX_DIR",
+            dir.join("fixtures/gui-index"),
+        )
+        .env(
+            "ANIMATION_AGENT_SCREENPLAY_CAPTURE",
+            dir.join("screenshots/completed.png"),
+        )
+        .envs(r1_envs(&[
+            ("ANIMATION_AGENT_SCREENPLAY_SMOKE", "chapters"),
+            ("ANIMATION_AGENT_SCREENPLAY_AGENT_MODE", "create"),
+            ("ANIMATION_AGENT_SCREENPLAY_INDEX_AUTO", "material"),
+            ("ANIMATION_AGENT_SCREENPLAY_INDEX_AUTO_CONFIRM", "1"),
+            ("ANIMATION_AGENT_SCREENPLAY_WORKFLOW_START", "1"),
+            ("ANIMATION_AGENT_SCREENPLAY_WORKFLOW_AUTO_CONFIRM", "1"),
+            ("ANIMATION_AGENT_SCREENPLAY_CAPTURE_WAIT_COMPLETE", "1"),
+        ]))
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let mut paired = None;
+    let mut after = None;
+    let mut peak = 0;
+    loop {
+        if let Some(status) = writer.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(120) {
+            let _ = writer.kill();
+            let _ = writer.wait();
+            panic!("generation timed out");
+        }
+        let mut mem = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = std::mem::size_of_val(&mem) as u32;
+        if unsafe {
+            GetProcessMemoryInfo(
+                writer.as_raw_handle(),
+                (&mut mem as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                size,
+            )
+        } != 0
+        {
+            peak = peak.max(mem.PeakWorkingSetSize);
+        }
+        if paired.is_none() && !server.requests().is_empty() {
+            let mut app = Command::new(&editor)
+                .arg("desktop")
+                .arg(editor.parent().unwrap().join("examples/stage.aaproj"))
+                .env("ANIMATION_AGENT_SMOKE", "canvas")
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while app.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            if app.try_wait().unwrap().is_none() {
+                let _ = app.kill();
+            }
+            paired = Some(app.wait().unwrap());
+            after = Some(server.requests().len());
+        }
+        thread::sleep(Duration::from_millis(80));
+    }
+    let requests = server.requests();
+    eprintln!(
+        "SP06 requests at editor exit: {after:?}, total: {}, peak WS bytes: {peak}",
+        requests.len()
+    );
+    assert!(paired.unwrap().success());
+    assert!(
+        requests[after.unwrap()..]
+            .iter()
+            .any(|r| r.answer_kind == "workflow")
+    );
+    let done = read_doc(&doc);
+    assert_eq!(done.header().workflow.phase, WorkflowPhase::Completed);
+    assert!(done.scenes[0].accepted.is_some());
 }

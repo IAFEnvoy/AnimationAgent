@@ -41,6 +41,9 @@ impl Studio {
         }
         let left = rect.left() + 65.;
         let w = (rect.width() - 72.).max(1.);
+        if self.smoke && stage_smoke::enabled() {
+            stage_smoke::ruler(ui.ctx(), pos2(left, rect.top() + 9.), w, resp.dragged());
+        }
         let x = |ms: f32| left + ms / total * w;
         let y = rect.top();
         let ticks = if w < 640. { 5 } else { 10 };
@@ -206,6 +209,7 @@ impl Studio {
                     "subtitle-track",
                     self.doc.root(),
                     st(&b["ttsConfig"], "audioPath"),
+                    crate::editor::version(&b["ttsConfig"]["aaAlignedCues"]),
                     st(b, "text"),
                     d.to_bits(),
                 ));

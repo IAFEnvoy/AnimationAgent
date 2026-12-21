@@ -30,13 +30,16 @@ try {
     Expect .aapack '' Other.Package
     Expect '.aapack\OpenWithProgids' AnimationAgent.Package ''
     Expect 'AnimationAgent.Project\shell\open\command' '' "`"$dest\animation-agent.exe`" desktop `"%1`""
-    Expect 'AnimationAgent.Screenplay\shell\open\command' '' "`"$dest\aa_screenplay.exe`" --open `"%1`""
+    Expect 'AnimationAgent.Screenplay\shell\open\command' '' "`"$dest\screenplay.exe`" --open `"%1`""
     Expect 'AnimationAgent.Legacy' '' $null
     $prefs=$hk.CreateSubKey("$key\Install")
     $prefs.SetValue('Associate.anime',1)
     $prefs.SetValue('Associate.aaproj',0)
     $prefs.Close()
+    Set-Content "$dest\aa_screenplay.exe" 'legacy'
+    Set-Content "$dest\aa_infer.exe" 'legacy'
     Run $installer "/S /D=$dest"
+    if (Test-Path -LiteralPath "$dest\aa_screenplay.exe","$dest\aa_infer.exe" | Where-Object { $_ }) { throw 'Legacy executables left on upgrade' }
     Expect .aaproj '' $null
     Expect .anime '' $null
     Expect '.anime\OpenWithProgids' AnimationAgent.Legacy ''

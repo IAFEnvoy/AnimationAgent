@@ -1,6 +1,9 @@
+pub(in crate::desktop) mod action_controls;
+pub(crate) mod captions;
 mod object;
 pub(crate) mod vector;
 pub use object::object_panel;
+pub(in crate::desktop) use script::actions_panel;
 mod script;
 use crate::{
     document::{Document, push},
@@ -94,7 +97,7 @@ pub(crate) fn geometry(ui: &mut Ui, o: &mut V) {
         num(ui, o, "alpha", "透明度", 1., 0., 1., 0.01);
     });
 }
-fn camera(ui: &mut Ui, c: &mut V) {
+pub(super) fn camera(ui: &mut Ui, c: &mut V) {
     ui.horizontal_wrapped(|ui| {
         num(ui, c, "x", "X", 3360., -99999., 99999., 1.);
         num(ui, c, "y", "Y", 1400., -99999., 99999., 1.);
@@ -147,4 +150,44 @@ fn section<R>(ui: &mut Ui, title: &str, open: bool, body: impl FnOnce(&mut Ui) -
                 .body_returned
         })
         .inner
+}
+
+fn mask_target(objects: &[V], mask: &V, o: &V) -> bool {
+    fn owner<'a>(objects: &'a [V], o: &'a V) -> &'a str {
+        let mut key = st(o, "parentId");
+        for _ in 0..objects.len() {
+            if key.is_empty() {
+                return "";
+            }
+            let Some(p) = objects.iter().find(|o| o["id"] == key) else {
+                break;
+            };
+            if p["type"] == "composite"
+                && (p["compositeMode"] == "entity"
+                    || p["compositeMode"] != "union" && !arr(p, "_passes").is_empty())
+            {
+                return key;
+            }
+            key = st(p, "parentId");
+        }
+        ""
+    }
+    owner(objects, mask) == owner(objects, o)
+        && !matches!(st(o, "type"), "light" | "audio" | "mask" | "camera")
+        && !st(o, "id").is_empty()
+        && !within(objects, mask, st(o, "id"))
+        && !within(objects, o, st(mask, "id"))
+}
+#[test]
+fn mask_targets_respect_isolated_groups() {
+    let mut objects = vec![
+        json!({"type":"mask","id":"m"}),
+        json!({"type":"composite","id":"g","compositeMode":"entity"}),
+        json!({"type":"prop","id":"c","parentId":"g"}),
+    ];
+    assert!(!mask_target(&objects, &objects[0], &objects[0]));
+    assert!(mask_target(&objects, &objects[0], &objects[1]));
+    assert!(!mask_target(&objects, &objects[0], &objects[2]));
+    objects[1]["compositeMode"] = json!("union");
+    assert!(mask_target(&objects, &objects[0], &objects[2]));
 }

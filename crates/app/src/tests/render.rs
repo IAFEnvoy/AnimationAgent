@@ -388,3 +388,56 @@ fn ballistic_shards_seek_and_seed() -> anyhow::Result<()> {
     assert!(draw(1, 0., 25.)? == draw(17, 0., 25.)?);
     Ok(())
 }
+#[test]
+fn audit_gpu_screen_modes_and_feather() -> anyhow::Result<()> {
+    use crate::{render::Renderer, timeline::*};
+    let root = std::path::Path::new(".");
+    let mut gpu = Renderer::headless(100, 100)?;
+    let mut scene = json!({"setup":{"camera":{"x":0,"y":0,"width":100,"height":100},"objects":[{"type":"prop","id":"base","width":100,"height":100,"color":"#808080"},{"type":"screen_effect","id":"fx","zIndex":1,"params":{"lightColor":"#808080","holeWidth":80,"holeHeight":80,"openRatio":1,"baseColor":"#000000"}}]}});
+    let mut draw = |mode: &str, falloff: &str, feather: f32| -> anyhow::Result<Vec<u8>> {
+        let q = &mut scene["setup"]["objects"][1]["params"];
+        q["lightMode"] = json!(mode);
+        q["lightFalloff"] = json!(falloff);
+        q["feather"] = json!(feather);
+        gpu.draw(root, &V::Null, &evaluate(root, &V::Null, &scene, 0., false));
+        Ok(gpu.pixels()?)
+    };
+    let flat = draw("", "", 0.)?;
+    let soft = draw("", "", 10.)?;
+    let add = draw("additive", "linear", 0.)?;
+    let screen = draw("soft", "linear", 0.)?;
+    let quad = draw("additive", "quadratic", 0.)?;
+    let smooth = draw("additive", "smooth", 0.)?;
+    let pix = |v: &[u8], x: usize| v[(5000 + x) * 4];
+    assert_eq!(pix(&flat, 50), 128);
+    assert_eq!(pix(&flat, 99), 0);
+    assert!(pix(&soft, 85) < pix(&flat, 85));
+    assert!(pix(&add, 50) > pix(&screen, 50));
+    assert!(pix(&screen, 50) > 128);
+    assert!(pix(&quad, 70) < pix(&add, 70));
+    assert!(pix(&smooth, 60) > pix(&add, 60));
+    assert_eq!(pix(&add, 99), 128);
+    Ok(())
+}
+
+#[test]
+fn audit_gpu_lamp_composition_flicker_and_opt_out() -> anyhow::Result<()> {
+    use crate::{render::Renderer, timeline::*};
+    let root = std::path::Path::new(".");
+    let mut gpu = Renderer::headless(100, 100)?;
+    let mut scene = json!({"setup":{"camera":{"x":0,"y":0,"width":100,"height":100},"objects":[{"type":"prop","id":"base","width":100,"height":100,"color":"#808080"},{"type":"light","id":"r","lightColor":"#ff0000","lightRadius":40,"lightIntensity":0.5,"flicker":1},{"type":"light","id":"b","lightColor":"#0000ff","lightRadius":40,"lightIntensity":0.5}]}});
+    let mut draw = |s: &V, t: f32| -> anyhow::Result<Vec<u8>> {
+        gpu.draw(root, &V::Null, &evaluate(root, &V::Null, s, t, false));
+        Ok(gpu.pixels()?)
+    };
+    let a = draw(&scene, 0.)?;
+    let b = draw(&scene, 160.)?;
+    let i = 5050 * 4;
+    assert!(a[i] > a[i + 1] && a[i + 2] > a[i + 1]);
+    assert!(a[i] > a[i + 4 * 42]);
+    assert_ne!(a[i], b[i]);
+    assert_eq!(a, draw(&scene, 0.)?);
+    scene["setup"]["objects"][0]["receiveLighting"] = json!(false);
+    assert_eq!(&draw(&scene, 0.)?[i..i + 3], &[128, 128, 128]);
+    Ok(())
+}

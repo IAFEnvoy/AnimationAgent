@@ -29,6 +29,26 @@ fn random() -> Result<String> {
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("无法生成随机令牌"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+pub(crate) enum DesktopReply {
+    Immediate(V),
+    Render(V, std::path::PathBuf, RenderPermit),
+}
+static RENDER_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) struct RenderPermit(());
+impl RenderPermit {
+    pub fn acquire() -> Result<Self> {
+        ensure!(
+            !RENDER_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel),
+            "后台画面渲染繁忙，请稍后重试"
+        );
+        Ok(Self(()))
+    }
+}
+impl Drop for RenderPermit {
+    fn drop(&mut self) {
+        RENDER_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 struct Job {
     name: String,
     args: V,
@@ -77,9 +97,29 @@ impl Server {
         !self.stop.is_closed()
     }
     pub fn drain(&self, mut call: impl FnMut(&str, &V) -> Result<V>) {
+        self.drain_editor(|name, args| call(name, args).map(DesktopReply::Immediate));
+    }
+    pub fn drain_editor(&self, mut call: impl FnMut(&str, &V) -> Result<DesktopReply>) {
         for job in self.jobs.try_iter().take(16) {
             if !job.reply.is_closed() {
-                let _ = job.reply.send(call(&job.name, &job.args));
+                match call(&job.name, &job.args) {
+                    Ok(DesktopReply::Render(project, root, permit)) => {
+                        std::thread::spawn(move || {
+                            let _permit = permit;
+                            if !job.reply.is_closed() {
+                                let result =
+                                    feedback::render(&project, &root, &job.name, &job.args);
+                                let _ = job.reply.send(result);
+                            }
+                        });
+                    }
+                    Ok(DesktopReply::Immediate(v)) => {
+                        let _ = job.reply.send(Ok(v));
+                    }
+                    Err(e) => {
+                        let _ = job.reply.send(Err(e));
+                    }
+                }
             }
         }
     }
@@ -337,12 +377,7 @@ impl State {
                     Ok(Ok(r)) => r,
                     _ => return response(503, V::Null),
                 };
-                let failed = result.is_err();
-                let text = match result {
-                    Ok(v) => v.to_string(),
-                    Err(e) => e.to_string(),
-                };
-                success(json!({"isError":failed,"content":[{"type":"text","text":text}]}))
+                success(tool_result(name, result))
             }
             _ => response(200, err(id, -32601, "Method not found")),
         }

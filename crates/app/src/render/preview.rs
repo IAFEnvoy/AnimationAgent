@@ -35,7 +35,7 @@ struct Output {
     node: Option<NodeImage>,
     epoch: u64,
     key: String,
-    image: Vec<u8>,
+    image: (g::Buffer, u32),
     hits: Vec<Hit>,
     warning: String,
     quick: bool,
@@ -164,8 +164,10 @@ impl Worker {
         }
         let mut state = self.mail.inner.lock().unwrap();
         let epoch = self.mail.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        state.output = None;
         if changed || !playing {
-            state.output = None;
+            self.node = None;
+            self.published = false;
         }
         if changed {
             state.status = Status::default();
@@ -187,6 +189,8 @@ impl Worker {
         let mut state = self.mail.inner.lock().unwrap();
         state.clear = Some(files || state.clear == Some(true));
         self.mail.epoch.fetch_add(1, Ordering::AcqRel);
+        self.node = None;
+        self.published = false;
         state.job = None;
         state.output = None;
         self.quick = false;
@@ -197,8 +201,7 @@ impl Worker {
     pub fn status(&self) -> Status {
         self.mail.inner.lock().unwrap().status.clone()
     }
-    pub(super) fn receive(&mut self, r: &mut Renderer) -> (Status, Option<Vec<u8>>) {
-        let mut pixels = None;
+    pub fn poll(&mut self, r: &mut Renderer) -> Status {
         let (out, mut status) = {
             let mut state = self.mail.inner.lock().unwrap();
             (state.output.take(), state.status.clone())
@@ -217,7 +220,27 @@ impl Worker {
             && self.mail.current(out.epoch)
             && self.scene.as_ref().is_some_and(|s| s.key == out.key)
         {
-            pixels = Some(out.image);
+            // Keep the worker mapping alive through write_texture. Preserve row padding
+            // rather than packing the frame into a second CPU allocation.
+            let (buffer, stride) = out.image;
+            let image = match buffer.slice(..).get_mapped_range() {
+                Ok(image) => image,
+                Err(e) => {
+                    status.error = format!("预览映射失败 · {e}");
+                    self.pending = false;
+                    return status;
+                }
+            };
+            r.queue.write_texture(
+                r.target.as_image_copy(),
+                &image,
+                g::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride),
+                    rows_per_image: None,
+                },
+                r.target.size(),
+            );
             self.node = out.node;
             self.published = true;
             r.hits = out.hits;
@@ -225,27 +248,11 @@ impl Worker {
             self.quick = out.quick;
             self.pending = out.quick;
         }
-        (status, pixels)
-    }
-    pub fn poll(&mut self, r: &mut Renderer) -> Status {
-        let (status, pixels) = self.receive(r);
-        if let Some(image) = pixels {
-            r.queue.write_texture(
-                r.target.as_image_copy(),
-                &image,
-                g::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(r.target.width() * 4),
-                    rows_per_image: None,
-                },
-                r.target.size(),
-            );
-        }
         status
     }
 }
 fn offscreen(w: u32, h: u32, preferred: &str) -> Result<(Renderer, String)> {
-    let instance = g::Instance::default();
+    let (guard, instance) = super::offscreen_instance();
     let available = pollster::block_on(instance.enumerate_adapters(g::Backends::all()));
     let adapter = match available
         .into_iter()
@@ -255,6 +262,7 @@ fn offscreen(w: u32, h: u32, preferred: &str) -> Result<(Renderer, String)> {
         None => pollster::block_on(instance.request_adapter(&Default::default()))?,
     };
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    drop(guard);
     Ok((
         Renderer::new(device, queue, w, h),
         format!("{:?}", adapter.get_info()),
@@ -285,7 +293,10 @@ impl Backend {
             self.gpu.warning.clear();
             self.key = data.key.clone();
             self.disk = None;
+            // An external decoder can change independently of the application.
+            // Do not restore or persist feedback derived from video sprites.
             if data.feedback
+                && !super::video::project_has_video(&data.project)
                 && !data.draft
                 && let Some(dir) = self.dir.clone()
             {
@@ -365,7 +376,7 @@ impl Backend {
         if !mail.current(job.epoch) {
             return;
         }
-        let image = match r.pixels() {
+        let image = match r.map_texture(&r.target) {
             Ok(image) => image,
             Err(e) => {
                 mail.update(job.epoch, |s| {
@@ -374,6 +385,9 @@ impl Backend {
                 return;
             }
         };
+        if !mail.current(job.epoch) {
+            return;
+        }
         let node = if let Some(t) = &r.inspected {
             match r.read_texture(t) {
                 Ok(pixels) => Some(NodeImage {
@@ -497,6 +511,70 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    // Optional local comparison. Alternate order and drain the receiving queue so
+    // deferred transfers are included. No timing thresholds in correctness tests.
+    #[test]
+    fn transfer_parity() -> Result<()> {
+        let measure = std::env::var_os("ANIMATION_AGENT_TRANSFER_BENCH").is_some();
+        let source = Renderer::headless(1280, 720)?;
+        let dest = Renderer::headless(1280, 720)?;
+        for (w, h) in [(320, 180), (1280, 720)] {
+            let src = texture(&source.device, w, h);
+            let dst = texture(&dest.device, w, h);
+            let data: Vec<_> = (0..w * h * 4)
+                .map(|i| (i.wrapping_mul(13) >> 3) as u8)
+                .collect();
+            let layout = g::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: None,
+            };
+            source
+                .queue
+                .write_texture(src.as_image_copy(), &data, layout, src.size());
+            let mut samples = [Vec::new(), Vec::new()];
+            for i in 0..if measure { 35 } else { 1 } {
+                for kind in [i % 2, 1 - i % 2] {
+                    let start = Instant::now();
+                    if kind == 0 {
+                        let packed = source.read_texture(&src)?;
+                        dest.queue
+                            .write_texture(dst.as_image_copy(), &packed, layout, dst.size());
+                    } else {
+                        let (buffer, stride) = source.map_texture(&src)?;
+                        let image = buffer.slice(..).get_mapped_range()?;
+                        dest.queue.write_texture(
+                            dst.as_image_copy(),
+                            &image,
+                            g::TexelCopyBufferLayout {
+                                bytes_per_row: Some(stride),
+                                ..layout
+                            },
+                            dst.size(),
+                        );
+                    }
+                    dest.queue.submit([]);
+                    dest.device.poll(g::PollType::wait_indefinitely())?;
+                    if i >= 5 {
+                        samples[kind].push(start.elapsed().as_micros());
+                    }
+                    if i == 0 {
+                        assert!(dest.read_texture(&dst)? == data);
+                    }
+                }
+            }
+            if measure {
+                for (name, mut times) in ["packed", "mapped"].into_iter().zip(samples) {
+                    times.sort_unstable();
+                    eprintln!(
+                        "{w}x{h} {name} n=30 p50={}us p95={}us",
+                        times[14], times[28]
+                    );
+                }
+            }
+        }
+        Ok(())
     }
     #[test]
     fn plugin_node_inspection_survives_slot_reuse() -> Result<()> {

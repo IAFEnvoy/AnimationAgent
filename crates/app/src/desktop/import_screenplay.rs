@@ -821,9 +821,9 @@ fn actor_choice_label(target: &Option<String>, actors: &[(String, String)]) -> S
 
 fn workbench_executable() -> Option<PathBuf> {
     let name = if cfg!(windows) {
-        "aa_screenplay.exe"
+        "screenplay.exe"
     } else {
-        "aa_screenplay"
+        "screenplay"
     };
     let path = std::env::current_exe().ok()?.parent()?.join(name);
     path.is_file().then_some(path)
@@ -835,7 +835,7 @@ impl Studio {
     }
 
     pub(super) fn start_workbench(&mut self, open: Option<PathBuf>) -> Result<()> {
-        let exe = workbench_executable().context("未找到 aa_screenplay.exe")?;
+        let exe = workbench_executable().context("未找到 screenplay.exe")?;
         let mut command = std::process::Command::new(exe);
         if let Some(path) = open {
             command.arg("--open").arg(path);

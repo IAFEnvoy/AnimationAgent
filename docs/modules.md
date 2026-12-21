@@ -5,6 +5,8 @@
 | 文件 | 职责 |
 | --- | --- |
 | animation-agent.exe | 所有命令的入口、桌面 UI、编辑命令、MCP 服务、wgpu 渲染、预览、导出及混音 |
+| screenplay.exe | 独立剧本工作台（Glow），打开 `.aascript`，与主程序共用一份 `aa_agent.dll` |
+| infer.exe | CPU 推理子进程，依赖同目录 `onnxruntime.dll`，不附带模型 |
 | aa_project.dll | 工程读写、旧格式转换、素材索引、分享包生成与解包 |
 | aa_import.dll | FLA/XFL、SWF、动态图、序列和 PSD 导入 |
 | aa_typography.dll | 字体排版、文字栅格化 |
@@ -28,7 +30,7 @@ typedef int32_t (*Entry)(uint32_t op, const uint8_t *input, size_t len, Emit emi
 
 ## 性能和验证
 
-普通画布使用 egui 的 wgpu 设备和队列，直接注册渲染目标纹理。播放、编辑和路径预览无需序列化场景、回读画面和重新上传。后台反馈和节点草稿仍用独立设备，避免窗口重配与后台队列提交并发，完成的预览帧仍经 CPU 中转。视频、PNG 导出及磁盘检查点仍需读取像素。
+普通画布使用 egui 的 wgpu 设备和队列，直接注册渲染目标纹理。播放、编辑和路径预览无需序列化场景、回读画面和重新上传。后台反馈和节点草稿仍用独立设备，避免窗口重配与后台队列提交并发，完成的整幅预览帧经 [CPU 映射缓冲区](stage-rendering.md) 中转，保留行跨度，省去一次整帧打包。视频、PNG 导出及磁盘检查点仍需读取像素。
 
 历史 Windows x64 Release 实测（合并编辑器前的启动器与运行时 DLL，不含 FFmpeg、示例和符号）。
 

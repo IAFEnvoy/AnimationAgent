@@ -61,6 +61,11 @@ Section "AnimationAgent"
   File /r "${PAYLOAD}\*"
   ; Retire the former editor module on upgrade.
   Delete "$INSTDIR\aa_editor.dll"
+  ReadRegStr $0 HKCU "${UNKEY}" "InstallLocation"
+  ${If} $0 == $INSTDIR
+    Delete "$INSTDIR\aa_screenplay.exe"
+    Delete "$INSTDIR\aa_infer.exe"
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   ; Test a complete local install without touching existing shell integration.
   ${GetParameters} $0
@@ -69,6 +74,7 @@ Section "AnimationAgent"
   IfErrors integrate done
 integrate:
   !ifndef AA_TEST_ROOT
+  CreateShortcut "$SMPROGRAMS\AnimationAgent Script.lnk" "$INSTDIR\screenplay.exe"
   CreateShortcut "$SMPROGRAMS\AnimationAgent.lnk" "$INSTDIR\animation-agent.exe"
   !endif
   WriteRegStr HKCU "${UNKEY}" "DisplayName" "AnimationAgent (${FLAVOR})"
@@ -107,6 +113,7 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "${UNKEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
   !ifndef AA_TEST_ROOT
+    Delete "$SMPROGRAMS\AnimationAgent Script.lnk"
     Delete "$SMPROGRAMS\AnimationAgent.lnk"
   !endif
     !insertmacro RemoveAssociations

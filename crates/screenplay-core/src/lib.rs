@@ -22,3 +22,4 @@ pub use lock::ScriptLock;
 pub use package::ReadLimits;
 pub use session::ScriptSession;
 pub use workflow::{WorkflowPhase, WorkflowState, WorkflowUsage};
+pub mod serial;

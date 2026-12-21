@@ -33,6 +33,51 @@ pub(in crate::desktop) fn script_list(
     if added {
         search.clear();
     }
+    let mut pick = None;
+    egui::CollapsingHeader::new("整集剧本").show(ui, |ui| {
+        ScrollArea::vertical()
+            .id_salt("episode-script")
+            .max_height(200.)
+            .show(ui, |ui| {
+                for (sc, s) in arr(&doc.p["episodes"][doc.ep], "scenes").iter().enumerate() {
+                    let script = arr(s, "script");
+                    egui::CollapsingHeader::new(format!(
+                        "{} · {}  ({} 段)",
+                        sc + 1,
+                        st(s, "title"),
+                        script.len()
+                    ))
+                    .id_salt(st(s, "id"))
+                    .default_open(sc == doc.sc)
+                    .show(ui, |ui| {
+                        let mut at = 0.;
+                        for (i, b) in script.iter().enumerate() {
+                            let label = format!(
+                                "{} · {}  {}",
+                                stamp(at),
+                                script::kind_label(b),
+                                st(b, "text")
+                            );
+                            if ui
+                                .add(
+                                    Button::new(label)
+                                        .selected(sc == doc.sc && i == doc.block)
+                                        .truncate(),
+                                )
+                                .clicked()
+                            {
+                                pick = Some((sc, i, at));
+                            }
+                            at += duration(b);
+                        }
+                    });
+                }
+            });
+    });
+    if let Some((sc, index, start)) = pick {
+        doc.select(doc.ep, sc);
+        return (Some(ScriptSelection { index, start }), false);
+    }
     let blocks = arr(doc.scene(), "script");
     if blocks.is_empty() {
         ui.weak("本场暂无片段。可新建旁白、对白或演出。");

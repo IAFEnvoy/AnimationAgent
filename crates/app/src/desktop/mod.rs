@@ -4,6 +4,7 @@ mod assist;
 mod canvas;
 mod chat;
 mod commands;
+mod edit_tools;
 mod import;
 mod import_screenplay;
 pub(crate) mod inspector;
@@ -20,6 +21,7 @@ mod playback;
 mod plugins;
 mod sharing;
 mod source_editor;
+mod stage_smoke;
 mod startup;
 mod startup_view;
 mod taskbar;
@@ -27,6 +29,7 @@ mod timeline_panel;
 mod tool_column;
 mod tool_icons;
 mod transport;
+mod video_overlay;
 mod waveform;
 pub(crate) mod workbench;
 mod workspace;
@@ -168,6 +171,7 @@ impl Drop for View {
 }
 #[derive(Default)]
 struct Studio {
+    edit: edit_tools::EditTools,
     tools: assist::Tools,
     notices: notices::Notices,
     taskbar: taskbar::Taskbar,
@@ -194,6 +198,8 @@ struct Studio {
     chat: chat::Chat,
     models: models::Center,
     about_open: bool,
+    video_overlay_draft: Option<V>,
+    video_overlay: video_overlay::Preview,
     window_title: String,
     palette: commands::Palette,
     inspector_hidden: bool,
@@ -307,6 +313,7 @@ impl Studio {
         }
     }
     fn reset(&mut self) {
+        self.edit = Default::default();
         self.tools.reset_scene();
         self.time = 0.;
         self.setup = true;
@@ -318,6 +325,8 @@ impl Studio {
         self.invalidate_stage();
     }
     fn stop(&mut self) {
+        self.scrub.cancel_preparation();
+        self.edit.once = None;
         self.audio = None;
         self.playing = None;
     }
@@ -475,6 +484,10 @@ impl Studio {
             return Ok(());
         }
         if panel == PanelId::Script {
+            if self.edit.preview.is_some() {
+                self.preview_panel(ui);
+                return Ok(());
+            }
             let (selection, batch) =
                 inspector::sidebar::script_list(ui, &mut self.doc, &mut self.script_search);
             if let Some(selection) = selection {
@@ -488,6 +501,24 @@ impl Studio {
             }
             ui.separator();
             let key = st(&self.doc.scene()["script"][self.doc.block], "id").to_owned();
+            if !key.is_empty() && self.edit.preview.is_none() && ui.button("编排预览…").clicked()
+            {
+                self.stop();
+                self.edit.original = self.doc.scene()["script"][self.doc.block].clone();
+                self.edit.draft = self.edit.original.clone();
+                self.edit.preview = Some((
+                    st(self.doc.scene(), "id").into(),
+                    self.doc.block,
+                    self.time,
+                    self.setup,
+                ));
+                self.setup = false;
+                self.time = arr(self.doc.scene(), "script")
+                    .iter()
+                    .take(self.doc.block)
+                    .map(duration)
+                    .sum();
+            }
             if e::ScrollArea::vertical()
                 .id_salt(("script-detail", key))
                 .show(ui, |ui| {
@@ -509,7 +540,11 @@ impl Studio {
             .id_salt(("details", panel))
             .show(ui, |ui| match panel {
                 PanelId::Properties | PanelId::Parameters => {
-                    inspector::object_panel(ui, &mut self.doc)
+                    if self.edit.record.is_some() {
+                        self.recorded_properties(ui)
+                    } else {
+                        inspector::object_panel(ui, &mut self.doc)
+                    }
                 }
                 PanelId::Motion => crate::motion::panel(ui, &mut self.doc, &mut self.path_editor),
                 _ => unreachable!(),
@@ -678,8 +713,18 @@ impl Studio {
             return Ok(());
         }
         self.sync_range();
+        if self
+            .edit
+            .record
+            .as_ref()
+            .is_some_and(|r| !r.current(&self.doc))
+        {
+            self.edit.record = None;
+        }
+        self.stop_at_boundary();
         self.tick(ui)?;
         self.chat_tick(ui);
+        self.preview_tick();
         if !self.doc.warnings.is_empty() {
             e::Panel::top("asset_changes").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -735,6 +780,7 @@ impl Studio {
         }
         let overlay_active = self.import_screenplay.is_some()
             || self.models.show(ui, &mut self.doc)
+            || self.video_overlay_dialog(ui)
             || self.export_dialog(ui)?
             || self.about_dialog(ui)
             || self.palette_ui(ui)?;
@@ -755,7 +801,12 @@ impl Studio {
                 .show(ui, |ui| self.welcome(ui))
                 .inner;
         }
-        if !overlay_active && self.can_run_commands() && !ui.ctx().egui_wants_keyboard_input() {
+        if !overlay_active
+            && !self.tools.jump_open
+            && self.can_run_commands()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| !i.modifiers.command && !i.modifiers.alt && !i.modifiers.ctrl)
+        {
             if let Some(path) = &mut self.path_editor {
                 let (dx, dy, delete, exit) = ui.input(|i| {
                     let amount = if i.modifiers.shift { 10. } else { 1. };
@@ -776,7 +827,11 @@ impl Studio {
                 }
             } else if let Some(i) = self.doc.selected() {
                 if ui.input(|i| i.key_pressed(e::Key::Delete)) {
-                    self.doc.remove_object(i)?;
+                    if self.edit.record.is_some() {
+                        self.status = "请先结束录制再删除布景对象".into();
+                    } else {
+                        self.doc.remove_object(i)?;
+                    }
                 } else {
                     let (dx, dy) = ui.input(|i| {
                         let step = if i.modifiers.shift { 10. } else { 1. };
@@ -792,14 +847,29 @@ impl Studio {
                         )
                     });
                     if dx != 0. || dy != 0. {
-                        let o = &mut self.doc.scene_mut()["setup"]["objects"][i];
+                        let old = self
+                            .edit
+                            .record
+                            .as_ref()
+                            .map_or_else(|| self.doc.objs()[i].clone(), |r| r.pose(&self.doc, i));
+                        let mut staged = old.clone();
+                        let o = if self.edit.record.is_some() {
+                            &mut staged
+                        } else {
+                            &mut self.doc.scene_mut()["setup"]["objects"][i]
+                        };
                         o["x"] = json!(n(o, "x", 0.) + dx);
                         o["y"] = json!(n(o, "y", 0.) + dy);
+                        if let Some(r) = &self.edit.record {
+                            r.transform(&mut self.doc, &old, &staged)?;
+                        }
                     }
                 }
             }
         }
-        self.workspace_ui(ui)?;
+        if !self.edit.focus {
+            self.workspace_ui(ui)?;
+        }
         nodes::display(ui, self.view.as_mut());
         e::CentralPanel::default()
             .frame(appearance::frame(INK, 12, 9))
@@ -810,7 +880,9 @@ impl Studio {
                 self.canvas(ui, frame.wgpu_render_state().context("无法使用 wgpu")?)
             })
             .inner?;
-        self.save_layout(ui);
+        if !self.edit.focus {
+            self.save_layout(ui);
+        }
         if self.doc.dirty() {
             let timer = self.last_change.get_or_insert_with(Instant::now);
             if ui.input(|i| i.pointer.any_down() || !i.events.is_empty()) {
@@ -829,6 +901,12 @@ impl Studio {
     }
 }
 impl eframe::App for Studio {
+    fn raw_input_hook(&mut self, ctx: &e::Context, input: &mut e::RawInput) {
+        if self.smoke && stage_smoke::enabled() {
+            stage_smoke::inject(ctx, input);
+        }
+    }
+
     fn clear_color(&self, _visuals: &e::Visuals) -> [f32; 4] {
         appearance::CHROME.to_normalized_gamma_f32()
     }
@@ -905,6 +983,13 @@ impl eframe::App for Studio {
             }
             let capture_now = if self.sp04_capture_now() {
                 true
+            } else if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("audit-preview") {
+                frame_nr >= 3
+                    && self
+                        .view
+                        .as_ref()
+                        .is_some_and(|v| v.stage.visible() && !v.stage.pending())
+                    && !DONE.load(Ordering::SeqCst)
             } else if capture_export {
                 self.export_options.ready_for_capture() && !DONE.load(Ordering::SeqCst)
             } else {
@@ -938,6 +1023,9 @@ impl eframe::App for Studio {
                             .is_some_and(|v| v.stage.warning().is_empty())
                     );
                 }
+            }
+            if stage_smoke::enabled() {
+                ready = self.stress_stage(ui.ctx(), frame_nr);
             }
             if feedback_test {
                 let frame = ui.ctx().cumulative_frame_nr();
@@ -1067,6 +1155,29 @@ fn launch(
         && let Some(layer) = app.doc.objs().iter().find(|layer| layer["type"] == "text")
     {
         app.doc.object = st(layer, "id").to_owned();
+    }
+    match std::env::var("ANIMATION_AGENT_SMOKE").as_deref() {
+        Ok("audit-assets") => {
+            app.workspace.request(PanelId::Assets);
+        }
+        Ok("audit-motion") => {
+            app.doc.object = app
+                .doc
+                .objs()
+                .first()
+                .map(|o| st(o, "id").to_owned())
+                .unwrap_or_default();
+            app.workspace.request(PanelId::Motion);
+        }
+        Ok("audit-character") => app.workspace.request(PanelId::Character),
+        Ok("audit-preview") if !arr(app.doc.scene(), "script").is_empty() => {
+            app.workspace.request(PanelId::Script);
+            app.edit.original = app.doc.scene()["script"][0].clone();
+            app.edit.draft = app.edit.original.clone();
+            app.edit.preview = Some((st(app.doc.scene(), "id").to_owned(), 0, app.time, app.setup));
+            app.setup = false;
+        }
+        _ => {}
     }
     if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("cast") {
         app.workspace.request(PanelId::Actors);

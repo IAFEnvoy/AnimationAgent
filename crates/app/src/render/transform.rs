@@ -111,4 +111,71 @@ pub struct Hit {
     pub id: String,
     pub transform: Aff,
     pub parent: Aff,
+    #[serde(skip)]
+    pub(super) alpha: Option<AlphaMap>,
+    #[serde(skip)]
+    pub(super) clips: Vec<Vec<(Aff, bool, Option<AlphaMap>)>>,
+}
+// Cache one bit per texel rather than retaining the RGBA source or reading GPU pixels on clicks.
+#[derive(Clone)]
+pub(super) struct AlphaMap {
+    width: u32,
+    height: u32,
+    bits: std::sync::Arc<[u64]>,
+}
+impl AlphaMap {
+    pub(super) fn from_image(image: &RgbaImage) -> Option<Self> {
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 || !image.pixels().any(|p| p[3] == 0) {
+            return None;
+        }
+        let mut bits = vec![0u64; (width as usize * height as usize).div_ceil(64)];
+        for (i, p) in image.pixels().enumerate() {
+            if p[3] > 0 {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        Some(Self {
+            width,
+            height,
+            bits: bits.into(),
+        })
+    }
+    fn contains(&self, [x, y]: [f32; 2]) -> bool {
+        let x = (((x + 0.5) * self.width as f32) as u32).min(self.width - 1);
+        let y = (((y + 0.5) * self.height as f32) as u32).min(self.height - 1);
+        let i = (y * self.width + x) as usize;
+        self.bits[i / 64] & (1u64 << (i % 64)) != 0
+    }
+}
+impl Hit {
+    pub fn covers(&self, x: f32, y: f32) -> bool {
+        let point = self.transform.inv().xy(x, y);
+        point.iter().all(|v| v.abs() <= 0.5)
+            && self.alpha.as_ref().is_none_or(|m| m.contains(point))
+            && self.clips.iter().all(|group| {
+                group.iter().any(|(inv, ellipse, map)| {
+                    let p = inv.xy(x, y);
+                    p.iter().all(|v| v.abs() <= 0.5)
+                        && (!ellipse || p[0] * p[0] + p[1] * p[1] <= 0.25)
+                        && map.as_ref().is_none_or(|m| m.contains(p))
+                })
+            })
+    }
+}
+#[test]
+fn pick_skips_transparent_pixels_and_intersects_mask_groups() {
+    let t = Aff(1., 0., 0., 0., 1., 0.);
+    let mut image = RgbaImage::new(2, 1);
+    image.put_pixel(1, 0, Rgba([255; 4]));
+    let h = Hit {
+        id: "a".into(),
+        parent: t,
+        transform: t,
+        alpha: AlphaMap::from_image(&image),
+        clips: vec![vec![(t, true, None)], vec![(t, false, None)]],
+    };
+    assert!(!h.covers(-0.1, 0.));
+    assert!(h.covers(0.2, 0.));
+    assert!(!h.covers(0.45, 0.45));
 }

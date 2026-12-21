@@ -1,13 +1,16 @@
 //! Decoders only build an in-memory catalog. No input path is used as an output path.
 mod animate;
+mod atlas;
 mod bitmap;
 mod fla_data;
 mod psd;
 mod stage;
+pub(crate) mod svg;
 mod swf;
 #[cfg(test)]
 mod tests;
 mod wire;
+mod zip_images;
 use crate::{
     document::{Document, push},
     editor::{now, uid},
@@ -18,12 +21,14 @@ use image::RgbaImage;
 use serde_json::{Value as V, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{Cursor, Read, Write},
+    num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub(crate) use zip_images::ZipDirectory;
 const MB: usize = 1024 * 1024;
 const MAX_FRAMES: usize = 4096;
 pub struct Picture {
@@ -32,6 +37,7 @@ pub struct Picture {
     ext: &'static str,
 }
 type Pic = Arc<Picture>;
+#[derive(Clone)]
 struct Frame {
     image: Pic,
     ms: f32,
@@ -70,6 +76,9 @@ pub struct Batch {
     pub items: Vec<Item>,
     pub notices: Vec<String>,
     pub title: String,
+    pub(crate) zip_directories: Vec<ZipDirectory>,
+    // Catalog metadata is indexed by the stable order of Batch::items.
+    pub(crate) finite_plays: BTreeMap<usize, NonZeroU32>,
     bytes: usize,
     pixels: usize,
     count: usize,
@@ -215,14 +224,53 @@ impl Batch {
             return self.xfl(p);
         }
         let name = stem(p);
+        if crate::media::video::is_supported_path(p) {
+            ensure!(self.count < MAX_FRAMES, "批次帧数超限");
+            let extension = match ext(p).as_str() {
+                "mp4" => "mp4",
+                "mov" => "mov",
+                "m4v" => "m4v",
+                "webm" => "webm",
+                "mkv" => "mkv",
+                _ => bail!("未知视频格式"),
+            };
+            let bytes = read_file(p)?;
+            let info = crate::media::video::probe(p)?;
+            let image = self.picture(info.size[0], info.size[1], bytes, extension)?;
+            self.count += 1;
+            self.items.push(Item {
+                name,
+                thumb: info.poster,
+                frames: vec![Frame {
+                    image,
+                    ms: info.duration_ms as f32,
+                }],
+                checked: true,
+                layer: None,
+                origin: if info.has_alpha {
+                    "透明视频"
+                } else {
+                    "视频"
+                }
+                .into(),
+            });
+            self.notices
+                .push("视频按无声素材导入，仅支持道具和背景；播放依赖 FFmpeg。".into());
+            return Ok(());
+        }
         let bytes = read_file(p)?;
         match ext(p).as_str() {
-            "zip" => self.archive(bytes),
+            "zip" => self.zip_images(name, bytes),
             "fla" => self.fla(&bytes),
             "swf" => self.swf(name, &bytes),
             "psd" => self.psd(name, &bytes),
+            "svg" => self.svg(name, &bytes),
+            "json" => self.atlas(p, &bytes),
             _ => self.bitmap(name, &bytes),
         }
+    }
+    pub(crate) fn total_plays(&self, index: usize) -> Option<NonZeroU32> {
+        self.finite_plays.get(&index).copied()
     }
     pub fn layered(&self) -> bool {
         self.items.iter().any(|i| i.layer.is_some())
@@ -240,7 +288,7 @@ impl Batch {
                 && (1.0..=120.).contains(&seq_fps),
             "素材类别、帧率或场景无效"
         );
-        let chosen = self.items.iter().filter(|i| i.checked).collect::<Vec<_>>();
+        let chosen = self.selected_items();
         ensure!(!chosen.is_empty(), "未选择素材");
         let root = doc.root().canonicalize()?;
         let assets = root.join("assets");
@@ -251,12 +299,13 @@ impl Batch {
         let mut prepared = vec![];
         for item in &chosen {
             let mut frames = vec![];
-            let fps = if item.origin == "PNG 序列" {
+            let fixed_rate = matches!(item.origin, "PNG 序列" | zip_images::ZIP_SEQUENCE);
+            let fps = if fixed_rate {
                 seq_fps
             } else {
-                1000. * item.len() as f32 / item.duration()
+                1000. * item.frames.len() as f32 / item.frames.iter().map(|f| f.ms).sum::<f32>()
             };
-            for f in &item.frames {
+            for f in item.frames.iter() {
                 let pic = &f.image;
                 let key = Arc::as_ptr(pic);
                 if let std::collections::hash_map::Entry::Vacant(slot) = urls.entry(key) {
@@ -276,15 +325,45 @@ impl Batch {
                     slot.insert(format!("assets/{file}"));
                 }
                 let mut frame = json!({"id":uid(),"url":urls[&key]});
-                if item.origin != "PNG 序列" && item.len() > 1 {
+                if !fixed_rate && item.frames.len() > 1 {
                     frame["aaDurationMs"] = json!(f.ms);
                 }
                 frames.push(frame);
             }
             let id = uid();
             let animated = frames.len() > 1;
-            let mut a = json!({"name":item.name,"id":id,"createdAt":now(),"tags":[],"aaSource":item.origin,"aaSize":item.first().size});
-            if kind == "expression" {
+            let mut a = json!({"name":item.name,"id":id,"createdAt":now(),"tags":[],"aaSource":item.origin,"aaSize":item.frames[0].image.size});
+            if matches!(
+                item.frames[0].image.ext,
+                "mp4" | "m4v" | "mov" | "webm" | "mkv"
+            ) {
+                ensure!(
+                    kind != "expression",
+                    "视频不能作为表情导入，请选择道具或背景"
+                );
+                a["type"] = json!("video");
+                a["url"] = frames[0]["url"].clone();
+                a["loop"] = json!(false);
+                a["durationMs"] = json!(item.frames[0].ms);
+                if let Some(thumb) = item.thumb {
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    thumb.write_to(&mut png, image::ImageFormat::Png)?;
+                    let bytes = png.into_inner();
+                    let file = format!("{:x}.png", Sha256::digest(&bytes));
+                    let dest = assets.join(&file);
+                    if dest.exists() {
+                        ensure!(
+                            dest.canonicalize()?.starts_with(&root)
+                                && fs::metadata(&dest)?.len() == bytes.len() as u64
+                                && fs::read(&dest)? == bytes,
+                            "视频缩略图文件已被修改"
+                        );
+                    } else if !staging.path().join(&file).exists() {
+                        fs::File::create_new(staging.path().join(&file))?.write_all(&bytes)?;
+                    }
+                    a["stillFrameCustomUrl"] = json!(format!("assets/{file}"));
+                }
+            } else if kind == "expression" {
                 a["defaultFrame"] = frames[0].clone();
                 a["speakingFps"] = json!(fps);
                 a["speakingLoop"] = json!(true);
@@ -298,6 +377,9 @@ impl Batch {
                     a["fps"] = json!(fps);
                     a["loop"] = json!(true);
                 }
+            }
+            if animated && let Some(plays) = item.total_plays {
+                a["aaLoopCount"] = json!(plays);
             }
             if a["frames"][0]["aaDurationMs"].is_number()
                 || a["speakingFrames"][0]["aaDurationMs"].is_number()
@@ -332,7 +414,7 @@ impl Batch {
         }
         let mut groups = std::collections::BTreeMap::new();
         for (item, a) in chosen.iter().zip(prepared) {
-            let mut o = doc.make(kind, &item.name);
+            let mut o = doc.make(kind, item.name);
             o["refId"] = a["id"].clone();
             fit(&mut o, &a);
             match kind {
@@ -344,11 +426,11 @@ impl Batch {
                 _ => push(&mut doc.p["assets"], "props", a),
             }
             if place {
-                if let Some(l) = &item.layer {
+                if let Some(l) = item.layer {
                     let (group, children) = groups
                         .entry(l.document)
                         .or_insert_with(|| (doc.make("composite", &l.title), Vec::new()));
-                    let [w, h] = item.first().size;
+                    let [w, h] = item.frames[0].image.size;
                     o["width"] = json!(w);
                     o["height"] = json!(h);
                     o["x"] = json!(l.center[0]);

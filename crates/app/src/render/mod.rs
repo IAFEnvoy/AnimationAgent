@@ -1,3 +1,4 @@
+mod caption;
 mod captures;
 mod checkpoints;
 mod disk;
@@ -8,6 +9,8 @@ pub mod stage;
 mod temporal;
 mod transform;
 mod typography;
+mod video;
+pub(crate) use caption::caption_metrics;
 pub(crate) mod vector;
 use crate::timeline::*;
 use anyhow::{Context, Result, ensure};
@@ -138,28 +141,7 @@ pub fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> &'a str {
         let repeat = o["_loop"]
             .as_bool()
             .unwrap_or(a[if expression { "speakingLoop" } else { "loop" }] != false);
-        let base = n(a, "aaBaseFps", 0.);
-        let i = if base > 0. && !o["_fps"].is_number() {
-            let delay = |v: &V| n(v, "aaDurationMs", 1000. / base).max(0.01);
-            let mut t = time * fps / base;
-            if repeat {
-                t %= frames.iter().map(delay).sum::<f32>();
-            }
-            frames
-                .iter()
-                .position(|v| {
-                    t -= delay(v);
-                    t < 0.
-                })
-                .unwrap_or(frames.len() - 1)
-        } else {
-            let idx = (time * fps / 1000.) as usize;
-            if repeat {
-                idx % frames.len()
-            } else {
-                idx.min(frames.len() - 1)
-            }
-        };
+        let i = animation_frame(a, frames, time, fps, repeat, !o["_fps"].is_number());
         return st(&frames[i], "url");
     }
     if expression {
@@ -171,6 +153,55 @@ pub fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> &'a str {
         a["backgroundImage"].as_str().unwrap_or(st(a, "path"))
     }
 }
+/// Shared by scene rendering and the asset preview. `aaLoopCount` counts
+/// total plays; turning looping off always limits playback to a single play.
+pub(crate) fn animation_frame(
+    asset: &V,
+    frames: &[V],
+    time: f32,
+    fps: f32,
+    repeat: bool,
+    variable_delays: bool,
+) -> usize {
+    if frames.len() <= 1 {
+        return 0;
+    }
+    let plays = if repeat {
+        asset["aaLoopCount"].as_u64().filter(|&n| n > 0)
+    } else {
+        Some(1)
+    };
+    let time = f64::from(time.max(0.));
+    let fps = f64::from(fps.max(0.));
+    let local_time = |elapsed: f64, cycle: f64| {
+        if plays.is_some_and(|n| elapsed >= cycle * n as f64) {
+            None
+        } else if elapsed < cycle {
+            Some(elapsed)
+        } else {
+            Some(elapsed % cycle)
+        }
+    };
+    let last = frames.len() - 1;
+    let base = n(asset, "aaBaseFps", 0.);
+    if variable_delays && base > 0. {
+        let delay = |v: &V| f64::from(n(v, "aaDurationMs", 1000. / base).max(0.01));
+        let cycle = frames.iter().map(delay).sum::<f64>();
+        let Some(mut t) = local_time(time * (fps / f64::from(base)), cycle) else {
+            return last;
+        };
+        frames
+            .iter()
+            .position(|v| {
+                t -= delay(v);
+                t < 0.
+            })
+            .unwrap_or(last)
+    } else {
+        local_time((time * fps / 1000.).floor(), frames.len() as f64)
+            .map_or(last, |frame| frame as usize)
+    }
+}
 pub struct Renderer {
     pub device: g::Device,
     pub queue: g::Queue,
@@ -178,17 +209,23 @@ pub struct Renderer {
     playback: checkpoints::Playback,
     pipeline: g::RenderPipeline,
     multiply: g::RenderPipeline,
+    additive: g::RenderPipeline,
+    screen: g::RenderPipeline,
     filter: g::RenderPipeline,
     scratch: Vec<Option<g::Texture>>,
+    scratch_used: Vec<bool>,
     sampler: g::Sampler,
     pub target: g::Texture,
+    pub(crate) transparent_output: bool,
     inspect: bool,
     inspected: Option<g::Texture>,
     cache: HashMap<String, g::BindGroup>,
+    hit_maps: HashMap<String, transform::AlphaMap>,
     fills: vector::BitmapCache,
+    videos: video::Videos,
 
     pub hits: Vec<Hit>,
-    pub(crate) deferred_subtitle: Option<(String,V)>,
+    pub(crate) deferred_subtitle: Option<(String, V)>,
     pub warning: String,
     root: PathBuf,
 }
@@ -211,11 +248,20 @@ pub(crate) fn texture(d: &g::Device, w: u32, h: u32) -> g::Texture {
         view_formats: &[],
     })
 }
+// Keep the native loader alive across offscreen jobs. Serialize only adapter/device
+// creation, never frame submission, readback or the interactive window event loop.
+pub(crate) fn offscreen_instance() -> (std::sync::MutexGuard<'static, ()>, &'static g::Instance) {
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static INSTANCE: std::sync::OnceLock<g::Instance> = std::sync::OnceLock::new();
+    let guard = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    (guard, INSTANCE.get_or_init(g::Instance::default))
+}
 impl Renderer {
     pub fn headless(w: u32, h: u32) -> Result<Self> {
-        let instance = g::Instance::default();
+        let (guard, instance) = offscreen_instance();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
         let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
+        drop(guard);
         Ok(Self::new(d, q, w, h))
     }
     pub fn new(device: g::Device, queue: g::Queue, w: u32, h: u32) -> Self {
@@ -287,6 +333,18 @@ impl Renderer {
             },
             alpha: g::BlendComponent::OVER,
         });
+        let glow = |dst_factor| {
+            make(g::BlendState {
+                color: g::BlendComponent {
+                    src_factor: g::BlendFactor::One,
+                    dst_factor,
+                    operation: g::BlendOperation::Add,
+                },
+                alpha: g::BlendComponent::OVER,
+            })
+        };
+        let additive = glow(g::BlendFactor::One);
+        let screen = glow(g::BlendFactor::OneMinusSrc);
         let sampler = device.create_sampler(&g::SamplerDescriptor {
             mag_filter: g::FilterMode::Linear,
             min_filter: g::FilterMode::Linear,
@@ -303,12 +361,18 @@ impl Renderer {
 
             pipeline,
             multiply,
+            additive,
+            screen,
             filter,
+            transparent_output: false,
             scratch: vec![],
+            scratch_used: vec![],
             sampler,
             target,
             cache: HashMap::new(),
+            hit_maps: HashMap::new(),
             fills: Default::default(),
+            videos: Default::default(),
 
             hits: vec![],
             deferred_subtitle: None,
@@ -319,7 +383,9 @@ impl Renderer {
     fn surface(&mut self, slot: usize, w: u32, h: u32) -> g::Texture {
         if slot >= self.scratch.len() {
             self.scratch.resize_with(slot + 1, || None);
+            self.scratch_used.resize(slot + 1, false);
         }
+        self.scratch_used[slot] = true;
         if self.scratch[slot]
             .as_ref()
             .is_none_or(|t| t.width() != w || t.height() != h)
@@ -329,21 +395,47 @@ impl Renderer {
         self.scratch[slot].as_ref().unwrap().clone()
     }
     #[cfg(test)]
+    pub fn test_scratch_usage(&self) -> (usize, u64) {
+        self.scratch
+            .iter()
+            .flatten()
+            .fold((0, 0), |(count, bytes), tex| {
+                (
+                    count + 1,
+                    bytes + u64::from(tex.width()) * u64::from(tex.height()) * 4,
+                )
+            })
+    }
+    #[cfg(test)]
     pub fn test_branch_size(&self) -> [u32; 2] {
         let tex = self.scratch[2].as_ref().unwrap();
         [tex.width(), tex.height()]
     }
     pub fn clear(&mut self) {
         self.playback = Default::default();
+        self.scratch.clear();
+        self.scratch_used.clear();
         self.filters.history.clear();
         self.cache.clear();
+        self.hit_maps.clear();
         self.fills = Default::default();
+        self.videos = Default::default();
     }
     fn bind(&mut self, key: &str, img: RgbaImage) {
+        if !key.is_empty()
+            && !key.starts_with("text:")
+            && let Some(map) = transform::AlphaMap::from_image(&img)
+        {
+            self.hit_maps.insert(key.to_owned(), map);
+        }
+        let group = self.upload_sprite(&img);
+        self.cache.insert(key.to_string(), group);
+    }
+    fn upload_sprite(&self, img: &RgbaImage) -> g::BindGroup {
         let t = texture(&self.device, img.width(), img.height());
         self.queue.write_texture(
             t.as_image_copy(),
-            &img,
+            img,
             g::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(img.width() * 4),
@@ -351,7 +443,7 @@ impl Renderer {
             },
             t.size(),
         );
-        self.cache.insert(key.to_string(), self.texture_group(&t));
+        self.texture_group(&t)
     }
     fn texture_group(&self, t: &g::Texture) -> g::BindGroup {
         self.device.create_bind_group(&g::BindGroupDescriptor {
@@ -395,20 +487,7 @@ impl Renderer {
             return key;
         }
         if o["type"] == "text" {
-            let mut txt = st(o, "content").to_string();
-            if o["writingMode"] == "vertical" {
-                txt = txt
-                    .chars()
-                    .map(|c| c.to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            }
-            if o["revealInitialState"] == "typewriter" || o["_reveal"].is_number() {
-                txt = txt
-                    .chars()
-                    .take((n(o, "_reveal", f.time) * n(o, "revealSpeed", 10.) / 1000.) as usize)
-                    .collect();
-            }
+            let txt = crate::timeline::visible_text(o, f.time);
             let mut style = o.clone();
             for k in [
                 "x",
@@ -425,6 +504,10 @@ impl Renderer {
             }
             let key = format!("text:{style}:{txt}");
             if !self.cache.contains_key(&key) {
+                if style["id"] == "_subtitle" && style["_inner"].is_number() {
+                    self.bind(&key, text_image(&style, &txt));
+                    return key;
+                }
                 let mut img = None;
                 let result = crate::bridge::invoke("typography", 0, &(&style, txt), |_, bytes| {
                     let w = n(o, "width", 1000.).clamp(1., 4096.) as u32;
@@ -449,6 +532,25 @@ impl Renderer {
         let url = source(p, o, f);
         if url.is_empty() {
             return String::new();
+        }
+        if url.to_ascii_lowercase().ends_with(".svg") {
+            let extent = (n(o, "width", 256.) * n(o, "scaleX", 1.))
+                .abs()
+                .max((n(o, "height", 256.) * n(o, "scaleY", 1.)).abs());
+            let edge = (extent.ceil().clamp(128., 4096.) as u32).next_power_of_two();
+            let key = format!("svg:{edge}:{url}");
+            if !self.cache.contains_key(&key) {
+                match resolve(&self.root, url)
+                    .and_then(|p| crate::project::imports::svg::load_scaled(&p, edge))
+                {
+                    Ok(img) => self.bind(&key, img),
+                    Err(err) => {
+                        self.warning = err.to_string();
+                        return String::new();
+                    }
+                }
+            }
+            return key;
         }
         if !self.cache.contains_key(url) {
             let result = resolve(&self.root, url).and_then(|path| {
@@ -476,6 +578,20 @@ impl Renderer {
         self.read_texture(&self.target)
     }
     fn read_texture(&self, tex: &g::Texture) -> Result<Vec<u8>> {
+        let (buf, stride) = self.map_texture(tex)?;
+        let width = tex.width() * 4;
+        let data = buf.slice(..).get_mapped_range()?;
+        if width == stride {
+            return Ok(data.to_vec());
+        }
+        let mut packed = Vec::with_capacity(width as usize * tex.height() as usize);
+        for row in data.chunks_exact(stride as usize) {
+            packed.extend_from_slice(&row[..width as usize]);
+        }
+        Ok(packed)
+    }
+    // The caller owns the completed mapping. No wait is needed on the UI thread.
+    fn map_texture(&self, tex: &g::Texture) -> Result<(g::Buffer, u32)> {
         let width = tex.width() * 4;
         let stride = width.next_multiple_of(256);
         let buf = self.device.create_buffer(&g::BufferDescriptor {
@@ -504,19 +620,14 @@ impl Renderer {
         });
         self.device.poll(g::PollType::wait_indefinitely())?;
         rx.recv()??;
-        let data = buf.slice(..).get_mapped_range()?;
-        if width == stride {
-            return Ok(data.to_vec());
-        }
-        let mut packed = Vec::with_capacity(width as usize * tex.height() as usize);
-        for row in data.chunks_exact(stride as usize) {
-            packed.extend_from_slice(&row[..width as usize]);
-        }
-        Ok(packed)
+        Ok((buf, stride))
     }
 }
 
+thread_local! {static FONTS:std::cell::RefCell<Typography>=std::cell::RefCell::new(Typography{system:FontSystem::new(),cache:SwashCache::new()});}
 pub(crate) fn text_image(style: &V, content: &str) -> RgbaImage {
-    thread_local! {static FONTS:std::cell::RefCell<Typography>=std::cell::RefCell::new(Typography{system:FontSystem::new(),cache:SwashCache::new()});}
+    if style["id"] == "_subtitle" && style["_inner"].is_number() {
+        return FONTS.with_borrow_mut(|fonts| caption::draw(fonts, style, content));
+    }
     FONTS.with_borrow_mut(|fonts| fonts.draw(style, content))
 }

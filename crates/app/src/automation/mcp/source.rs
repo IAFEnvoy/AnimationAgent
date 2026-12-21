@@ -4,6 +4,9 @@ use aa_animate_core::{Edit, Editor};
 use std::path::PathBuf;
 pub(crate) fn tools() -> Vec<V> {
     let scope = json!({"document":{"type":"string"},"revision":{"type":"integer","minimum":0},"frame":{"type":"integer","minimum":0}});
+    let mut read = scope.clone();
+    read["include_frame"] = json!({"type":"boolean","description":"Return frame_image (base64 PNG) for the current source view. Requires matching document, revision and frame. Does not seek or save."});
+    read["include_timeline"] = json!({"type":"boolean","description":"Include layer locks and zero-based key spans with duration and tween presence."});
     let mut navigation = scope.clone();
     navigation["enter_symbol"] = json!({"type":"integer","minimum":0});
     navigation["exit_symbol"] = json!({"type":"boolean"});
@@ -13,8 +16,8 @@ pub(crate) fn tools() -> Vec<V> {
     vec![
         tool(
             "read_source",
-            "Read the isolated source session, layers, symbols, element IDs and zero-based frame. Not the desktop's unsaved changes.",
-            json!({}),
+            "Read the bound source view, symbols and element IDs. Use include_timeline=true for layer locks and key spans. For a PNG of the current frame, pass include_frame=true and the exact document, revision and zero-based frame from a previous snapshot. Does not seek or save. Desktop HTTP reads the live document; standalone servers read their own source instance.",
+            read,
             &[],
         ),
         tool(
@@ -61,7 +64,17 @@ pub(crate) fn execute(
     name: &str,
     args: &V,
 ) -> Result<V> {
-    if name != "read_source" {
+    let render_frame = name == "read_source" && super::feedback::wants_image(args)?;
+    let timeline = name == "read_source"
+        && args.get("include_timeline").map_or(Ok(false), |v| {
+            v.as_bool().context("include_timeline 必须是布尔值")
+        })?;
+    if name != "read_source"
+        || render_frame
+        || ["document", "revision", "frame"]
+            .iter()
+            .any(|&k| args.get(k).is_some())
+    {
         ensure!(
             args["document"] == id
                 && args["revision"] == editor.revision()
@@ -106,5 +119,24 @@ pub(crate) fn execute(
     let mut data = editor.snapshot();
     data["document"] = json!(id);
     data["editing_symbol"] = json!(editor.view().editing_symbol().map(|s| s.0));
+    if timeline && let Some(layers) = data["layers"].as_array_mut() {
+        for (item, layer) in layers.iter_mut().zip(&editor.view().timeline().layers) {
+            item["locked"] = json!(layer.locked);
+            item["keyframes"] = json!(
+                layer
+                    .keyframes
+                    .iter()
+                    .map(|key| json!({
+                        "start":key.start,"duration":key.duration,"label":key.label,
+                        "has_tween":key.tween.is_some() || key.motion.is_some()
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+    if render_frame {
+        let image = editor.render()?;
+        data["frame_image"] = super::feedback::png(image.width, image.height, &image.rgba)?;
+    }
     Ok(data)
 }

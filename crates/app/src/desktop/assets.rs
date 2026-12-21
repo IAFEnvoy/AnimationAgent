@@ -1,65 +1,442 @@
 use super::*;
+
+mod batch;
+mod pictures;
+mod relink;
+mod templates;
+#[cfg(test)]
+mod tests;
+
+const FIELDS: [(&str, &str, &str); 7] = [
+    ("props", "道具", "prop"),
+    ("backgrounds", "背景", "background"),
+    ("expressions", "表情", "expression"),
+    ("sounds", "音效", "audio"),
+    ("musics", "配乐", "audio"),
+    ("compositeCharacters", "人物模型", "character"),
+    ("sceneTemplates", "场景模板", "template"),
+];
+
+fn entries<'a>(p: &'a V, field: &str) -> Vec<&'a V> {
+    match field {
+        "expressions" => p[field]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .collect(),
+        "compositeCharacters" | "sceneTemplates" => arr(p, field).iter().collect(),
+        _ => arr(&p["assets"], field).iter().collect(),
+    }
+}
+
+fn entry_mut<'a>(p: &'a mut V, field: &str, key: &str) -> Option<&'a mut V> {
+    match field {
+        "expressions" => p.get_mut(field)?.get_mut(key),
+        "compositeCharacters" | "sceneTemplates" => p
+            .get_mut(field)?
+            .as_array_mut()?
+            .iter_mut()
+            .find(|v| v["id"] == key),
+        _ => p
+            .get_mut("assets")?
+            .get_mut(field)?
+            .as_array_mut()?
+            .iter_mut()
+            .find(|v| v["id"] == key),
+    }
+}
+
+fn parse_tags<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    tags.into_iter()
+        .flat_map(|s| s.split([',', '，', '\n', '、']))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn tag_ui(ui: &mut Ui, item: &mut V, recommended: &[String]) {
+    let id = ui.make_persistent_id("asset-tag-input");
+    let mut input = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+    let mut tags = parse_tags(arr(item, "tags").iter().filter_map(V::as_str));
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        tags.retain(|tag| {
+            let keep = !ui
+                .small_button(format!("{tag} ×"))
+                .on_hover_text("删除标签")
+                .clicked();
+            changed |= !keep;
+            keep
+        });
+    });
+    ui.horizontal_wrapped(|ui| {
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut input)
+                .desired_width(105.)
+                .hint_text("添加标签"),
+        );
+        if ui.small_button("添加").clicked()
+            || response.lost_focus() && ui.input(|i| i.key_pressed(e::Key::Enter))
+        {
+            tags = parse_tags(tags.iter().map(String::as_str).chain([input.as_str()]));
+            input.clear();
+            changed = true;
+        }
+        ui.menu_button("已有标签", |ui| {
+            if recommended.is_empty() {
+                ui.weak("暂无标签");
+            }
+            e::ScrollArea::vertical().max_height(180.).show(ui, |ui| {
+                for tag in recommended {
+                    if ui.button(tag).clicked() {
+                        tags = parse_tags(tags.iter().map(String::as_str).chain([tag.as_str()]));
+                        changed = true;
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+    if changed {
+        item["tags"] = json!(tags);
+    }
+    ui.data_mut(|d| d.insert_temp(id, input));
+}
+
+const GENDERS: &[(&str, &str)] = &[("male", "男"), ("female", "女"), ("other", "其他")];
+
+#[derive(Clone, Default)]
+struct Filters {
+    format: usize,
+    gender: usize,
+    oldest: bool,
+}
+
+fn visible(item: &V, query: &str, filter: &Filters, image: bool) -> bool {
+    let dynamic = item["type"] == "video"
+        || !arr(item, "frames").is_empty()
+        || !arr(item, "speakingFrames").is_empty();
+    (!image || filter.format == 0 || (filter.format == 2) == dynamic)
+        && (filter.gender == 0 || {
+            let gender = st(item, "gender");
+            let key = GENDERS[filter.gender - 1].0;
+            gender == key || gender.is_empty() && key == "other"
+        })
+        && (st(item, "name").to_lowercase().contains(query)
+            || arr(item, "tags")
+                .iter()
+                .filter_map(V::as_str)
+                .any(|s| s.to_lowercase().contains(query)))
+}
+
+fn sort_items(items: &mut [&V], oldest: bool) {
+    items.sort_by(|a, b| {
+        let time = |x: &V| x["createdAt"].as_u64().unwrap_or(0);
+        let order = time(a).cmp(&time(b));
+        (if oldest { order } else { order.reverse() }).then_with(|| st(a, "id").cmp(st(b, "id")))
+    });
+}
+
+fn invert(selected: &mut BTreeSet<String>, ids: &[String]) {
+    for id in ids {
+        if !selected.remove(id) {
+            selected.insert(id.clone());
+        }
+    }
+}
+
+fn delete_items(p: &mut V, field: &str, selected: &BTreeSet<String>) -> (usize, Vec<String>) {
+    let mut removed = 0;
+    let mut failed = vec![];
+    for id in selected {
+        let Some(item) = entries(p, field).into_iter().find(|v| v["id"] == *id) else {
+            continue;
+        };
+        let name = st(item, "name").to_owned();
+        match crate::library::remove(p, field, id) {
+            Ok(()) => removed += 1,
+            Err(e) => failed.push(format!("{name}：{e}")),
+        }
+    }
+    (removed, failed)
+}
+
 impl Studio {
     pub(super) fn assets(&mut self, ui: &mut Ui) -> Result<()> {
+        let path = self.doc.asset_path();
+        let scope = e::Id::unique(("asset-manager", &path));
+        ui.menu_button("＋ 导入 ▾", |ui| -> Result<()> {
+            self.import_controls(ui, true)?;
+            ui.separator();
+            batch::controls(ui, scope, self.source, &mut self.status);
+            Ok(())
+        })
+        .inner
+        .transpose()?;
+        batch::preview(ui, scope, &mut self.doc, &mut self.status);
+        relink::controls(ui, scope, &mut self.doc, &mut self.status);
         ui.horizontal_wrapped(|ui| {
             for (i, k) in ["道具", "背景", "表情"].iter().enumerate() {
                 ui.selectable_value(&mut self.source, i, *k);
             }
         });
-        self.import_controls(ui, false)?;
+
         ui.weak("也可把文件拖入窗口");
-        ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("搜索名称或标签"));
+        ui.add(e::TextEdit::singleline(&mut self.filter).hint_text("搜索名称或标签"));
         let query = self.filter.trim().to_lowercase();
+        let recommended = parse_tags(
+            FIELDS
+                .iter()
+                .flat_map(|(field, _, _)| entries(&self.doc.p, field))
+                .flat_map(|v| arr(v, "tags").iter().filter_map(V::as_str)),
+        );
         ui.separator();
-        for (field, label, kind) in [
-            ("props", "道具", "prop"),
-            ("backgrounds", "背景", "background"),
-            ("expressions", "表情", "expression"),
-            ("sounds", "音频", "audio"),
-            ("compositeCharacters", "模型模板", "character"),
-            ("sceneTemplates", "场景模板", "template"),
-        ] {
-            let assets: Vec<V> = match field {
-                "expressions" => self.doc.p["expressions"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|a| a.values().cloned())
-                    .collect(),
-                "compositeCharacters" | "sceneTemplates" => arr(&self.doc.p, field).to_vec(),
-                _ => arr(&self.doc.p["assets"], field).to_vec(),
-            };
-            ui.collapsing(format!("{}   {}",label,assets.len()),|ui|{
-                for a in assets{
-                    if !st(&a,"name").to_lowercase().contains(&query)&&!a["tags"].to_string().to_lowercase().contains(&query){continue}
-                    ui.push_id(st(&a,"id"),|ui|ui.horizontal(|ui|{
-                        let name=st(&a,"name");
-                        if ui.button(format!("＋ {name}")).clicked(){
-                            if matches!(kind,"character"|"template"){self.doc.instantiate(&a)}
-                            else{let mut o=self.doc.make(kind,name);o["refId"]=a["id"].clone();if kind=="background"{o["width"]=json!(1456);o["height"]=json!(819);}crate::project::imports::fit(&mut o,&a);self.doc.insert(o);}
-                            self.setup=true;self.workspace.request(PanelId::Properties);
-                        }
-                        if kind=="character"&&ui.small_button("建人物").clicked(){crate::library::add_actor(&mut self.doc.p,&a);self.workspace.request(PanelId::Actors);}
-                        if ui.small_button("移除").on_hover_text("仅移除未使用的条目，保留磁盘文件").clicked()&&let Err(e)=crate::library::remove(&mut self.doc.p,field,st(&a,"id")){self.status=e.to_string();}
-                        if kind=="audio"&&ui.small_button("设为配乐").clicked(){
-                            let ep=&mut self.doc.p["episodes"][self.doc.ep];let end=arr(ep,"scenes").len()-1;
-                            let track=json!({"id":uid(),"assetId":a["id"],"start":{"sceneId":ep["scenes"][0]["id"],"blockId":null},"end":{"sceneId":ep["scenes"][end]["id"],"blockId":null},"volume":0.5,"loop":true});
-                            push(ep,"bgmTracks",track);
-                        }
-                    }));
-                }
-            });
+        ui.push_id(scope, |ui| -> Result<()> {
+            for (field, label, kind) in FIELDS {
+                let count = entries(&self.doc.p, field).len();
+                e::CollapsingHeader::new(format!("{label}  {count}"))
+                    .id_salt(field)
+                    .default_open(count > 0 && field == FIELDS[self.source.min(2)].0)
+                    .show(ui, |ui| {
+                        self.asset_section(ui, field, kind, &query, &recommended)
+                    })
+                    .body_returned
+                    .transpose()?;
+            }
+            pictures::symbols(ui, &mut self.doc, &mut self.status)?;
+            templates::controls(ui, scope, self, &recommended);
+            Ok(())
+        })
+        .inner?;
+        if ui.button("选中图层存为模型").clicked() {
+            match crate::library::character_template(self.doc.scene(), &self.doc.object) {
+                Ok(model) => push(&mut self.doc.p, "compositeCharacters", model),
+                Err(e) => self.status = e.to_string(),
+            }
         }
-        ui.separator();
-        ui.horizontal_wrapped(|ui|{
-            for(k,label)in[("sceneTemplates","存为模板"),("compositeCharacters","选中图层存为模型")]{
-                if ui.button(label).clicked(){
-                    let s=self.doc.scene();let data=if k=="compositeCharacters"{
-                        match crate::library::character_template(s,&self.doc.object){Ok(v)=>v,Err(e)=>{self.status=e.to_string();continue}}
-                    }else{json!({"id":uid(),"name":s["title"],"gender":"other","createdAt":now(),"tags":[],"objects":s["setup"]["objects"],"renderChain":s["setup"]["renderChain"]})};
-                    push(&mut self.doc.p,k,data);
+        batch::poll_audio(ui, &path, &mut self.status);
+        self.asset_bgm(ui)
+    }
+
+    fn asset_section(
+        &mut self,
+        ui: &mut Ui,
+        field: &str,
+        kind: &str,
+        query: &str,
+        recommended: &[String],
+    ) -> Result<()> {
+        let scope = ui.make_persistent_id(field);
+        let image = matches!(kind, "prop" | "background" | "expression");
+        let gender = matches!(kind, "expression" | "character" | "template");
+        let mut filter = ui
+            .data(|d| d.get_temp::<Filters>(scope.with("filter")))
+            .unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if image {
+                for (i, label) in ["全部", "静态", "动态"].into_iter().enumerate() {
+                    ui.selectable_value(&mut filter.format, i, label);
                 }
             }
+            if gender {
+                let labels = ["全部性别", "男", "女", "其他"];
+                e::ComboBox::from_id_salt(scope.with("gender"))
+                    .selected_text(labels[filter.gender])
+                    .show_ui(ui, |ui| {
+                        for (i, label) in labels.into_iter().enumerate() {
+                            ui.selectable_value(&mut filter.gender, i, label);
+                        }
+                    });
+            }
+            ui.toggle_value(&mut filter.oldest, "最旧优先");
         });
+        ui.data_mut(|d| d.insert_temp(scope.with("filter"), filter.clone()));
+        let mut items = entries(&self.doc.p, field);
+        let mut selected = ui
+            .data(|d| d.get_temp::<BTreeSet<String>>(scope.with("selected")))
+            .unwrap_or_default();
+        selected.retain(|id| items.iter().any(|a| a["id"] == *id));
+        items.retain(|v| visible(v, query, &filter, image));
+        sort_items(&mut items, filter.oldest);
+        let ids = items
+            .iter()
+            .map(|v| st(v, "id").to_owned())
+            .collect::<Vec<_>>();
+        let delete = ui
+            .horizontal_wrapped(|ui| {
+                if ui.small_button("全选可见").clicked() {
+                    selected.extend(ids.iter().cloned());
+                }
+                if ui.small_button("反选可见").clicked() {
+                    invert(&mut selected, &ids);
+                }
+                if ui.small_button("清空选择").clicked() {
+                    selected.clear();
+                }
+                ui.add_enabled(
+                    !selected.is_empty(),
+                    e::Button::new(format!("移除选中 ({})", selected.len())),
+                )
+                .clicked()
+            })
+            .inner;
+        if delete && confirm_remove(selected.len()) {
+            let (removed, failed) = delete_items(&mut self.doc.p, field, &selected);
+            selected.retain(|id| entries(&self.doc.p, field).iter().any(|a| a["id"] == *id));
+            ui.data_mut(|d| {
+                d.insert_temp(
+                    scope.with("result"),
+                    format!(
+                        "已移除 {removed} 项，失败 {} 项。{}",
+                        failed.len(),
+                        failed.join("；")
+                    ),
+                )
+            });
+        }
+        if let Some(result) = ui.data(|d| d.get_temp::<String>(scope.with("result"))) {
+            ui.label(result);
+        }
+        let mut grid = ui
+            .data(|d| d.get_temp::<bool>(scope.with("grid")))
+            .unwrap_or(true);
+        if image || kind == "template" {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut grid, true, "缩略图");
+                ui.selectable_value(&mut grid, false, "详细列表");
+            });
+            ui.data_mut(|d| d.insert_temp(scope.with("grid"), grid));
+            if grid {
+                let cols = ((ui.available_width() + ui.spacing().item_spacing.x)
+                    / (88. + ui.spacing().item_spacing.x))
+                    .floor()
+                    .max(1.) as usize;
+                for row in ids.chunks(cols) {
+                    ui.horizontal_top(|ui| {
+                        for key in row {
+                            let Some(item) =
+                                entry_mut(&mut self.doc.p, field, key).map(|v| v.clone())
+                            else {
+                                continue;
+                            };
+                            ui.push_id(key, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    e::vec2(88., 104.),
+                                    e::Layout::top_down(e::Align::Center),
+                                    |ui| {
+                                        pictures::thumbnail(
+                                            ui,
+                                            self.doc.root(),
+                                            pictures::cover(&item, kind == "expression"),
+                                            72.,
+                                        );
+                                        let name = st(&item, "name");
+                                        if ui
+                                            .add(e::Button::new(name).truncate())
+                                            .on_hover_text(format!("{} · 点击预览或插入", name))
+                                            .clicked()
+                                        {
+                                            if kind == "template" {
+                                                templates::open_preview(ui, self, &item);
+                                            } else {
+                                                self.insert_asset(kind, &item);
+                                            }
+                                        }
+                                        let mut mark = selected.contains(key);
+                                        if ui.checkbox(&mut mark, "选择").changed() {
+                                            if mark {
+                                                selected.insert(key.clone());
+                                            } else {
+                                                selected.remove(key);
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                }
+                ui.data_mut(|d| d.insert_temp(scope.with("selected"), selected));
+                return Ok(());
+            }
+        }
+        for key in ids {
+            let Some(item) = entry_mut(&mut self.doc.p, field, &key).map(|v| v.clone()) else {
+                continue;
+            };
+            let mut marked = selected.contains(&key);
+            ui.push_id((field, &key), |ui| -> Result<()> {
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut marked, "");
+                    if image || kind == "template" { pictures::thumbnail(ui, self.doc.root(), pictures::cover(&item, kind == "expression"), 44.); }
+                    let label = if kind == "template" { format!("预览 {}", st(&item, "name")) } else { format!("＋ {}", st(&item, "name")) };
+                    if field == "musics" { ui.label(st(&item, "name")); } else if ui.button(label).clicked() {
+                        if kind == "template" {
+                            templates::open_preview(ui, self, &item);
+                        } else { self.insert_asset(kind, &item); }
+                    }
+                    if kind == "character" && ui.small_button("建人物").clicked() {
+                        crate::library::add_actor(&mut self.doc.p, &item);
+                        self.workspace.request(PanelId::Actors);
+                    }
+                    if kind == "audio" && ui.small_button("设为配乐").clicked() {
+                        let ep = &mut self.doc.p["episodes"][self.doc.ep];
+                        if let (Some(first), Some(last)) = (arr(ep, "scenes").first(), arr(ep, "scenes").last()) {
+                            let track = json!({"id":uid(),"assetId":item["id"],"start":{"sceneId":first["id"],"blockId":null},"end":{"sceneId":last["id"],"blockId":null},"volume":0.5,"loop":true});
+                            push(ep, "bgmTracks", track);
+                        }
+                    }
+                    if ui.small_button("移除").clicked() {
+                        self.status = match crate::library::remove(&mut self.doc.p, field, &key) {
+                            Ok(()) => "已移除素材，保留磁盘文件".into(), Err(e) => e.to_string(),
+                        };
+                    }
+                });
+                let project = self.doc.asset_path();
+                let root = self.doc.root().to_owned();
+                if let Some(item) = entry_mut(&mut self.doc.p, field, &key) {
+                    ui.collapsing("编辑素材", |ui| -> Result<()> {
+                        inspector::text(ui, item, "name", "名称", false);
+                        tag_ui(ui, item, recommended);
+                        if gender { inspector::choice(ui, item, "gender", "性别", GENDERS); }
+                        if image { pictures::editor(ui, &project, &root, item, kind == "expression")?; }
+                        if kind == "audio" { batch::audio_editor(ui, &project, &root, item); }
+                        if kind == "template" { templates::editor(ui, &project, &root, item)?; }
+                        Ok(())
+                    }).body_returned.transpose()?;
+                }
+                Ok(())
+            }).inner?;
+            if marked && entry_mut(&mut self.doc.p, field, &key).is_some() {
+                selected.insert(key);
+            } else {
+                selected.remove(&key);
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(scope.with("selected"), selected));
+        Ok(())
+    }
+
+    fn insert_asset(&mut self, kind: &str, item: &V) {
+        if kind == "character" || kind == "template" {
+            self.doc.instantiate(item);
+        } else {
+            let mut o = self.doc.make(kind, st(item, "name"));
+            o["refId"] = item["id"].clone();
+            if kind == "background" {
+                o["width"] = json!(1456);
+                o["height"] = json!(819);
+            }
+            crate::project::imports::fit(&mut o, item);
+            self.doc.insert(o);
+        }
+        self.setup = true;
+        self.workspace.request(PanelId::Properties);
+    }
+
+    fn asset_bgm(&mut self, ui: &mut Ui) -> Result<()> {
         let assets = &self.doc.p["assets"];
         let sounds = arr(assets, "sounds")
             .iter()
@@ -143,4 +520,13 @@ impl Studio {
         }
         Ok(())
     }
+}
+
+fn confirm_remove(count: usize) -> bool {
+    rfd::MessageDialog::new()
+        .set_title("移除素材")
+        .set_description(format!("移除 {count} 项？磁盘文件不会删除。"))
+        .set_buttons(rfd::MessageButtons::OkCancel)
+        .show()
+        == rfd::MessageDialogResult::Ok
 }

@@ -26,6 +26,23 @@ impl Renderer {
     }
     // Rebuild the same sequence of project frames after seeking, editing or switching scenes.
     pub fn draw_scene(&mut self, root: &Path, p: &V, s: &V, time: f32, setup: bool) {
+        // The normal stage/export path is not subject to MCP request limits.
+        let mut remaining = u64::MAX;
+        let _ = self.draw_scene_checked(root, p, s, time, setup, &mut remaining, |_| Ok(()));
+    }
+
+    /// Reuse the normal temporal compositor with a caller-owned draw budget and
+    /// a preflight for each frame, including frames used only for feedback.
+    pub(crate) fn draw_scene_checked(
+        &mut self,
+        root: &Path,
+        p: &V,
+        s: &V,
+        time: f32,
+        setup: bool,
+        remaining: &mut u64,
+        mut preflight: impl FnMut(&Frame) -> Result<()>,
+    ) -> Result<()> {
         // Inspect evaluated tracks so dormant definitions or unrelated assets never
         // change timing for old scenes. Reuse this evaluation on the common path.
         let frame = evaluate_with(root, p, s, time, setup, self.registry());
@@ -35,32 +52,46 @@ impl Renderer {
         }
         let temporal = !setup && self.has_feedback(&frame);
         if !temporal {
+            ensure!(*remaining > 0, "超过场景预览渲染帧数上限");
+            preflight(&frame)?;
+            *remaining -= 1;
             self.filters.history.clear();
             self.draw(root, p, &frame);
-            return;
+            return Ok(());
         }
         let fps = n(&p["meta"], "fps", 25.).clamp(1., 240.);
         let tick = tick(time, fps);
         let key =
             format!("{root:?}/{}:{fps}", crate::editor::version(p)) + &crate::editor::version(s);
         let Some(start) = self.playback.seek(key, tick, &mut self.filters.history) else {
-            return;
+            return Ok(());
         };
+        let count = (tick - start).saturating_add(1);
+        ensure!(count <= *remaining, "超过场景预览历史回放帧数上限");
+        *remaining -= count;
         for i in start..=tick {
             let t = i as f32 * 1000. / fps;
-            if t == time {
-                self.draw(root, p, &frame);
+            let evaluated;
+            let current = if t == time {
+                &frame
             } else {
-                let f = evaluate_with(root, p, s, t, false, self.registry());
-                self.draw(root, p, &f);
+                evaluated = evaluate_with(root, p, s, t, false, self.registry());
+                &evaluated
+            };
+            if let Err(error) = preflight(current) {
+                self.playback = Default::default();
+                self.filters.history.clear();
+                return Err(error);
             }
+            self.draw(root, p, current);
             if !self.warning.is_empty() {
                 self.playback = Default::default();
                 self.filters.history.clear();
-                return;
+                return Ok(());
             }
             self.playback
                 .remember(i, tick, fps.round() as u64, &self.filters.history);
         }
+        Ok(())
     }
 }

@@ -5,7 +5,8 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
         ui.heading("场景设置");
         ui.weak("在画布或图层列表中选择对象查看图层属性。");
         section(ui, "镜头", true, |ui| {
-            camera(ui, &mut d.scene_mut()["setup"]["camera"])
+            camera(ui, &mut d.scene_mut()["setup"]["camera"]);
+            framing(ui, d);
         });
         section(ui, "工程与视频", true, |ui| {
             let meta = &mut d.p["meta"];
@@ -98,9 +99,13 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                 num(ui, o, "zIndex", "层级", 1., -99999., 99999., 1.);
             });
         });
-        if let Some(cfg)=crate::library::layer_mouth(ui,&d.objs()[i],&d.p,d.root()) {
-            let o=&mut d.scene_mut()["setup"]["objects"][i];
-            if cfg.is_null(){o.as_object_mut().unwrap().remove("aaMouth");}else{o["aaMouth"]=cfg;}
+        if let Some(cfg) = crate::library::layer_mouth(ui, &d.objs()[i], &d.p, d.root()) {
+            let o = &mut d.scene_mut()["setup"]["objects"][i];
+            if cfg.is_null() {
+                o.as_object_mut().unwrap().remove("aaMouth");
+            } else {
+                o["aaMouth"] = cfg;
+            }
         }
     } else if tab == 1 {
         let names = d
@@ -108,6 +113,15 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
             .iter()
             .map(|a| (st(a, "id").to_string(), st(a, "name").to_string()))
             .collect::<Vec<_>>();
+        let mask_targets = if kind == "mask" {
+            d.objs()
+                .iter()
+                .filter(|candidate| mask_target(d.objs(), &d.objs()[i], candidate))
+                .map(|o| st(o, "id").to_owned())
+                .collect::<std::collections::HashSet<_>>()
+        } else {
+            Default::default()
+        };
         let catalog = d.p["assets"].clone();
         let expressions = d.p["expressions"].clone();
         let o = &mut d.scene_mut()["setup"]["objects"][i];
@@ -118,6 +132,7 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
             match kind.as_str() {
                 "text" => {
                     text(ui, o, "content", "文字", true);
+                    action_controls::sizes(ui, o);
                     color(ui, o, "color", "字色");
                     num(ui, o, "fontSize", "字号", 48., 4., 500., 1.);
                     choice(
@@ -185,74 +200,18 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                 num(ui, o, "strokeThickness", "描边粗细", 0., 0., 10., 1.);
                 check(ui, o, "dropShadow", "投影", false);
                 color(ui, o, "dropShadowColor", "阴影色");
+                num(ui,o,"dropShadowBlur","阴影模糊",0.,0.,32.,0.5);
+                num(ui,o,"dropShadowDistance","投影距离",4.,0.,120.,1.);
             });
                 }
-                "light" => {
-                    color(ui, o, "lightColor", "灯光");
-                    choice(
-                        ui,
-                        o,
-                        "lightType",
-                        "类型",
-                        &[("point", "点光"), ("ambient", "环境光"), ("spot", "聚光")],
-                    );
-                    num(ui, o, "lightIntensity", "强度", 1., 0., 2., 0.01);
-                    num(ui, o, "lightRadius", "半径", 500., 1., 9000., 1.);
-                    num(ui, o, "flicker", "闪烁", 0., 0., 1., 0.01);
-                    num(ui, o, "flickerSpeed", "闪烁速度", 0.5, 0., 1., 0.01);
-                    if o["lightType"] == "spot" || o["directionMode"] == "cone" {
-                        num(ui, o, "coneAngle", "开角 °", 100., 10., 360., 1.);
-                        let mut angle = n(o, "directionAngle", 0.).to_degrees();
-                        if ui
-                            .add(DragValue::new(&mut angle).prefix("方向 ").suffix("°"))
-                            .changed()
-                        {
-                            o["directionAngle"] = json!(angle.to_radians());
-                        }
-                        num(ui, o, "softness", "边缘柔化", 0.15, 0., 1., 0.01);
-                    }
-                }
+                "light" => action_controls::light(ui, o, true),
                 "screen_effect" => {
-                    let q = &mut o["params"];
-                    color(ui, q, "baseColor", "底色");
-                    choice(
-                        ui,
-                        q,
-                        "holeShape",
-                        "形状",
-                        &[
-                            ("circle", "圆形"),
-                            ("rectangle", "矩形"),
-                            ("horizontal_ellipse", "椭圆"),
-                        ],
-                    );
-                    for (k, label, default) in [
-                        ("holeCenterX", "中心 X", 0.),
-                        ("holeCenterY", "中心 Y", 0.),
-                        ("holeWidth", "宽度", 1000.),
-                        ("holeHeight", "高度", 800.),
-                        ("openRatio", "开合", 1.),
-                    ] {
-                        if k == "openRatio" {
-                            num(ui, q, k, label, default, 0., 2., 0.01)
-                        } else {
-                            num(
-                                ui,
-                                q,
-                                k,
-                                label,
-                                default,
-                                if k.starts_with("holeCenter") {
-                                    -6000.
-                                } else {
-                                    1.
-                                },
-                                6000.,
-                                1.,
-                            )
-                        }
-                    }
-                    num(ui, q, "feather", "羽化", 0., 0., 50., 1.);
+                    let opts = names
+                        .iter()
+                        .filter(|(id, _)| o["id"] != *id)
+                        .map(|(id, label)| (id.as_str(), label.as_str()))
+                        .collect::<Vec<_>>();
+                    action_controls::screen(ui, &mut o["params"], &opts, true);
                 }
                 "mask" => {
                     if !o["aaVector"].is_object() {
@@ -265,8 +224,19 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                         );
                     }
                     ui.label("裁切图层");
+                    let invalid = arr(o, "targetIds")
+                        .iter()
+                        .filter(|v| !mask_targets.contains(v.as_str().unwrap_or("")))
+                        .count();
+                    if invalid > 0 && ui.button(format!("移除 {invalid} 个失效目标")).clicked()
+                    {
+                        o["targetIds"]
+                            .as_array_mut()
+                            .unwrap()
+                            .retain(|v| mask_targets.contains(v.as_str().unwrap_or("")));
+                    }
                     for (key, name) in names {
-                        if o["id"] == key {
+                        if !mask_targets.contains(&key) {
                             continue;
                         }
                         let mut on = arr(o, "targetIds").iter().any(|v| v == &key);
@@ -414,4 +384,97 @@ fn layer_transform(ui: &mut Ui, object: &mut V) {
             num(ui, object, "alpha", "", 1., 0., 1., 0.01);
             ui.end_row();
         });
+}
+
+fn framing(ui: &mut Ui, d: &mut Document) {
+    use egui::{Color32, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+    let c = &d.scene()["setup"]["camera"];
+    let center = pos2(n(c, "x", 3360.), n(c, "y", 1400.));
+    let native = vec2(n(c, "width", 1456.).max(1.), n(c, "height", 819.).max(1.));
+    let size = native / n(c, "zoom", 1.).max(0.001);
+    let view = Rect::from_center_size(center, size);
+    let mut bounds = Rect::NOTHING;
+    let mut items = Vec::new();
+    for (i, o) in d.objs().iter().enumerate() {
+        if o["visible"] == false
+            || o["spawned"] == false
+            || matches!(
+                st(o, "type"),
+                "audio" | "camera" | "light" | "mask" | "screen_effect" | "composite"
+            )
+        {
+            continue;
+        }
+        let m = world_transform(d.objs(), i);
+        let w = n(o, "width", 1.).abs();
+        let h = n(o, "height", 1.).abs();
+        let rect = Rect::from_center_size(
+            pos2(m.2, m.5),
+            vec2(m.0.abs() * w + m.1.abs() * h, m.3.abs() * w + m.4.abs() * h),
+        );
+        bounds = bounds.union(rect);
+        items.push(rect);
+    }
+    ui.weak(format!(
+        "取景 {:.0} × {:.0} · 左上角 ({:.0}, {:.0})",
+        size.x,
+        size.y,
+        view.left(),
+        view.top()
+    ));
+    let extent = view.union(bounds);
+    let (panel, r) =
+        ui.allocate_exact_size(vec2(ui.available_width().max(1.), 112.), Sense::click());
+    let scale = (panel.width() / extent.width().max(1.))
+        .min(panel.height() / extent.height().max(1.))
+        * 0.9;
+    let map = |rect: Rect| {
+        Rect::from_center_size(
+            panel.center() + (rect.center() - extent.center()) * scale,
+            rect.size() * scale,
+        )
+    };
+    let paint = ui.painter_at(panel);
+    paint.rect_filled(panel, 3., Color32::from_gray(25));
+    for item in items {
+        paint.rect_stroke(
+            map(item),
+            0.,
+            Stroke::new(1., Color32::GRAY),
+            StrokeKind::Inside,
+        );
+    }
+    paint.rect_stroke(
+        map(view),
+        0.,
+        Stroke::new(2., crate::desktop::appearance::ACCENT),
+        StrokeKind::Inside,
+    );
+    let c = &mut d.scene_mut()["setup"]["camera"];
+    if r.clicked()
+        && let Some(pt) = r.interact_pointer_pos()
+    {
+        let pos = extent.center() + (pt - panel.center()) / scale;
+        c["x"] = json!(pos.x);
+        c["y"] = json!(pos.y);
+    }
+    r.on_hover_text("蓝框为初始取景，灰框为对象几何范围。点击设置镜头中心。");
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(bounds.is_positive(), egui::Button::new("框选全部"))
+            .clicked()
+        {
+            c["x"] = json!(bounds.center().x);
+            c["y"] = json!(bounds.center().y);
+            c["zoom"] = json!(
+                ((native.x / bounds.width()).min(native.y / bounds.height()) * 0.95)
+                    .clamp(0.01, 30.)
+            );
+        }
+        if ui.button("重置镜头").clicked() {
+            c["x"] = json!(3360);
+            c["y"] = json!(1400);
+            c["zoom"] = json!(1);
+        }
+    });
 }

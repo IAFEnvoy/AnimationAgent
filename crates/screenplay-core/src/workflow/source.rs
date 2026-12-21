@@ -79,6 +79,13 @@ impl WorkflowSources {
         document: &crate::document::Aascript,
         index: Arc<crate::source_index::IndexedContext>,
     ) -> Result<Self, WorkflowError> {
+        if let Some(b) = crate::serial::binding(document).map_err(|e| WorkflowError::Source(e.to_string()))? {
+            if index.all_chunks().any(|c| c.start < b.start as u64 || c.end > b.end as u64)
+                || index.all_chunks().next().is_none_or(|c| c.start != b.start as u64)
+                || index.all_chunks().last().is_none_or(|c| c.end != b.end as u64) {
+                return Err(WorkflowError::Source("分集索引越界或不完整，请核对来源".into()));
+            }
+        }
         if index.generation.is_empty()
             || index.generation != document.sources.index.generation
         {
@@ -144,6 +151,9 @@ pub fn load_sources(
     document: &Aascript,
     document_path: Option<&Path>,
 ) -> Result<WorkflowSources, WorkflowError> {
+    if document.header().extra.contains_key(crate::serial::CHILD) {
+        return Err(WorkflowError::Source("连载分集禁止直读全书，请先建立本集索引".into()));
+    }
     let mut items = Vec::new();
     let mut total = 0usize;
     for source_id in &document.header().input.source_refs {

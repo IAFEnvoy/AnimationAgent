@@ -1,5 +1,5 @@
 # PowerShell 7. Test the installer without registering a second copy of the app.
-param([Parameter(Mandatory)][string]$Installer)
+param([Parameter(Mandatory)][string]$Installer, [string]$ScriptFixture)
 $ErrorActionPreference='Stop'
 $Installer=(Resolve-Path -LiteralPath $Installer).Path
 $manifest=Get-Content -Raw -LiteralPath "$Installer.files.json" | ConvertFrom-Json
@@ -28,17 +28,25 @@ try {
     Write-Host "文件一致 $($manifest.Count)"
     $env:LOCALAPPDATA=Join-Path $work 'user'
     $env:ANIMATION_AGENT_SMOKE='1'
-    foreach ($required in 'aa_screenplay.exe','aa_infer.exe','onnxruntime.dll','models.json') {
+    if (@(Get-ChildItem -LiteralPath $dest -Recurse -File -Filter aa_agent.dll).Count -ne 1) { throw '共享 Agent DLL 数量错误' }
+    if (Get-ChildItem -LiteralPath $dest -File -Filter 'aa_*.exe') { throw '旧版程序残留' }
+    foreach ($required in 'screenplay.exe','infer.exe','onnxruntime.dll','models.json') {
         if (!(Test-Path -LiteralPath (Join-Path $dest $required) -PathType Leaf)) {throw "AI 组件缺失 $required"}
     }
     if (Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Extension -in '.onnx','.gguf','.safetensors','.pth') { throw '安装包不应包含模型权重' }
-    Invoke-CheckedProcess (Join-Path $dest 'aa_screenplay.exe') '--version'
+    Invoke-CheckedProcess (Join-Path $dest 'screenplay.exe') '--version'
     $app=Join-Path $dest 'animation-agent.exe'
     foreach ($module in 'agent','project','audio','typography','import') {
         if (!(Test-Path -LiteralPath "$dest\aa_$module.dll" -PathType Leaf)) { throw "模块缺失 $module" }
     }
     if (Test-Path -LiteralPath "$dest\aa_editor.dll") { throw "安装包包含旧编辑器 DLL" }
     if (Test-Path -LiteralPath "$dest\aa_render.dll") { throw "安装包包含旧渲染 DLL" }
+    if ($ScriptFixture) {
+        $doc=Join-Path $dest '我的 剧本.aascript'
+        Copy-Item -LiteralPath $ScriptFixture -Destination $doc
+        $hash=(Get-FileHash -LiteralPath $doc).Hash
+        & "$PSScriptRoot/test-workbench.ps1" -Folder $dest -Document $doc
+    }
     $fixture=Join-Path $dest 'examples\animate-advanced'
     $report=& $app import-info $fixture | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $report.scenes -ne 1 -or $report.items -ne 1) { throw 'XFL 导入失败' }
@@ -142,6 +150,7 @@ try {
         if (Test-Path -LiteralPath (Join-Path $dest $item.path)) { throw "卸载残留 $($item.path)" }
     }
     if (!(Test-Path -LiteralPath $sentinel) -or !(Test-Path -LiteralPath "$dir\effect.xml")) { throw '用户文件丢失' }
+    if ($ScriptFixture -and (Get-FileHash -LiteralPath $doc).Hash -ne $hash) { throw '剧本被修改或丢失' }
     Write-Host '安装、启动、导出、卸载和用户文件保留均通过'
 } finally {
     $env:LOCALAPPDATA=$local

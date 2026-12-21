@@ -488,12 +488,14 @@ impl Studio {
         };
     }
 
-    pub(super) fn palette_button(&mut self, ui: &mut Ui) {
+    pub(super) fn palette_button(&mut self, ui: &mut Ui, reserve_mark: bool) {
         let shortcut = ui.ctx().format_shortcut(&TOGGLE_PALETTE);
-        if ui
-            .add(e::Button::new("搜索命令…").shortcut_text(shortcut))
-            .clicked()
-        {
+        let button = if reserve_mark {
+            e::Button::new((super::menu::mark(false), "搜索命令…"))
+        } else {
+            e::Button::new("搜索命令…")
+        };
+        if ui.add(button.shortcut_text(shortcut)).clicked() {
             ui.close();
             self.open_palette();
         }

@@ -216,6 +216,11 @@ impl Aascript {
             .unwrap_or(0)
             .saturating_add(1)
             .max(1);
+        let serial = crate::serial::binding(self)?;
+        if let Some(b) = &serial {
+            anyhow::ensure!(self.header().episodes.is_empty(), "此稿仅用于一集，请在连载总稿中新增分集");
+            number = b.number;
+        }
         let existing: HashSet<&str> = self
             .script
             .script
@@ -233,7 +238,7 @@ impl Aascript {
         self.script.script.episodes.push(Episode {
             id: id.clone(),
             number,
-            title: title.into(),
+            title: serial.and_then(|b| b.title).unwrap_or_else(|| title.into()),
             ..Episode::default()
         });
         Ok(id)

@@ -60,7 +60,7 @@
 !macro ApplyAssociations
   !insertmacro Associate ${SecProject} .aaproj AnimationAgent.Project "$(ProjectType)" animation-agent.exe desktop
   !insertmacro Associate ${SecPack} .aapack AnimationAgent.Package "$(PackType)" animation-agent.exe desktop
-  !insertmacro Associate ${SecScript} .aascript AnimationAgent.Screenplay "$(ScriptType)" aa_screenplay.exe --open
+  !insertmacro Associate ${SecScript} .aascript AnimationAgent.Screenplay "$(ScriptType)" screenplay.exe --open
   !insertmacro Associate ${SecLegacy} .anime AnimationAgent.Legacy "$(LegacyType)" animation-agent.exe desktop
   !insertmacro RefreshTypes
 !macroend

@@ -21,7 +21,7 @@ pub(super) fn start(m: Model) -> Option<JoinHandle<Result<String>>> {
         let tmp = tempfile::NamedTempFile::new_in(output.parent().context("无效目录")?)?;
         let mut cmd = Command::new(
             std::env::current_exe()?
-                .with_file_name(format!("aa_infer{}", std::env::consts::EXE_SUFFIX)),
+                .with_file_name(format!("infer{}", std::env::consts::EXE_SUFFIX)),
         );
         #[cfg(windows)]
         {

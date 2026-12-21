@@ -17,14 +17,16 @@ pub fn duration(b: &V) -> f32 {
     if b["type"] == "action" {
         n(b, "duration", 1000.)
     } else {
-        n(
-            &b["ttsConfig"],
-            "duration",
-            st(b, "text").encode_utf16().count() as f32 * 250.,
-        )
+        b["ttsConfig"]["duration"]
+            .as_f64()
+            .filter(|v| *v > 0.)
+            .map_or_else(|| estimate_speech(b), |v| v as f32)
     }
     .max(1.)
 }
+#[path = "action_rules.rs"]
+mod action_rules;
+pub(crate) use action_rules::*;
 pub fn length(s: &V) -> f32 {
     arr(s, "script").iter().map(duration).sum::<f32>().max(1.)
 }
@@ -32,6 +34,10 @@ pub fn slots(b: &V) -> Vec<(f32, String)> {
     let d = duration(b);
     if b["type"] == "action" {
         return vec![(0., String::new()), (d, String::new())];
+    }
+    // Preserve numbered action slots in projects authored before the new splitter.
+    if arr(b, "actions").is_empty() || b["aaSlotVersion"] == 2 {
+        return subtitles::automatic_slots(b);
     }
     let text = st(b, "text");
     let pad = 100f32.min(d / 3.);
@@ -291,7 +297,10 @@ fn animate(
                     if count > 0 {
                         d = 1000. * count as f32 / n(track, "fps", n(mat, "fps", 25.)).max(1.);
                     }
-                    repeat = track["loop"].as_bool().unwrap_or(mat["loop"] != false);
+                    repeat = anim["loop"]
+                        .as_bool()
+                        .or_else(|| track["loop"].as_bool())
+                        .unwrap_or(mat["loop"] != false);
                 }
                 if !repeat && elapsed > d && def["fillMode"] != "forwards" && !sequence {
                     continue;
@@ -313,13 +322,11 @@ fn animate(
                 } else {
                     elapsed
                 };
-                tracks.push((
-                    target,
-                    track.clone(),
-                    u,
-                    ms,
-                    (i, animation_index, track_index),
-                ));
+                let mut sample = track.clone();
+                if sequence && anim["loop"].is_boolean() {
+                    sample["loop"] = json!(repeat);
+                }
+                tracks.push((target, sample, u, ms, (i, animation_index, track_index)));
             }
         }
     }
@@ -608,6 +615,18 @@ pub fn evaluate_with(
     setup: bool,
     registry: &crate::effects::Registry,
 ) -> Frame {
+    evaluate_inner(root, p, s, t, setup, registry, false)
+}
+fn evaluate_inner(
+    root: &std::path::Path,
+    p: &V,
+    s: &V,
+    t: f32,
+    setup: bool,
+    registry: &crate::effects::Registry,
+    sampling: bool,
+) -> Frame {
+    let mut follow = None;
     let mut performance = None;
     let mut mouth = ("", "rest", None);
     let mut speech = None;
@@ -661,12 +680,12 @@ pub fn evaluate_with(
                         performance = Some((idx, layer, local));
                     }
                 }
-                if s["aaSubtitles"]["enabled"] != false {
-                    subtitle = subtitles::at(b, data, local);
+                subtitle_style = subtitles::resolve(p, s, b, 3);
+                if subtitle_style["enabled"] != false {
+                    let (text, progress) = subtitles::sample(b, data, local);
+                    subtitle = text;
+                    subtitle_style["_progress"] = json!(progress);
                     if let Some(i) = subtitles::highlight(b, &subtitle, local) {
-                        if !subtitle_style.is_object() {
-                            subtitle_style = json!({});
-                        }
                         subtitle_style["_highlight"] = json!(i);
                     }
                 }
@@ -686,9 +705,9 @@ pub fn evaluate_with(
                     }
                 }
             }
-            let mut actions = arr(b, "actions").iter().collect::<Vec<_>>();
-            actions.sort_by_key(|a| (n(a, "slotIndex", 0.) as i32, n(a, "order", 0.) as i32));
-            for a in actions {
+            let actions = arr(b, "actions");
+            for idx in execution_order(actions) {
+                let a = &actions[idx];
                 let (start, end) = action_times(b, a);
                 if local < start {
                     continue;
@@ -701,7 +720,10 @@ pub fn evaluate_with(
                 let k = st(a, "type");
                 let q = &a["params"];
                 match k {
-                    "camera_move" | "camera_cut" => patch(&mut camera, q, u),
+                    "camera_move" | "camera_cut" => {
+                        follow = None;
+                        patch(&mut camera, q, u)
+                    }
                     "camera_shake" if local < end => {
                         let mag =
                             n(q, "intensity", 6.) * if q["decay"] == true { 1. - u } else { 1. };
@@ -710,12 +732,47 @@ pub fn evaluate_with(
                         camera["y"] = json!(n(&camera, "y", 0.) + mag * (a * 1.37).cos())
                     }
                     "camera_follow" => {
-                        if let Some(i) = lookup.get(st(q, "followTarget")) {
-                            for (k, offset) in [("x", "offsetX"), ("y", "offsetY")] {
-                                camera[k] = json!(n(&objects[*i], k, 0.) + n(q, offset, 0.))
+                        if !sampling
+                            && let Some(i) = follow_index(p, &objects, st(q, "followTarget"))
+                        {
+                            // Stay inside the last slot, before a possible jump in the next block.
+                            // The object-only sample skips follows to avoid recursive evaluation.
+                            let world = if local >= end {
+                                follow = None;
+                                let held = evaluate_inner(
+                                    root,
+                                    p,
+                                    s,
+                                    (elapsed + end).next_down().max(0.),
+                                    false,
+                                    registry,
+                                    true,
+                                );
+                                world_transform(&held.objects, i)
+                            } else {
+                                world_transform(&objects, i)
+                            };
+                            let weight = if q["smoothEntry"] == true {
+                                let progress = ((local.min(end) - start)
+                                    / n(q, "smoothEntryDuration", 300.).max(1.))
+                                .clamp(0., 1.);
+                                1. - (1. - progress).powi(3)
+                            } else {
+                                1.
+                            };
+                            if local < end {
+                                follow = Some((i, world.2, world.5, weight));
                             }
-                            if q["zoom"].is_number() {
-                                camera["zoom"] = q["zoom"].clone()
+                            for (key, dest, default) in [
+                                ("x", world.2 + n(q, "offsetX", 0.), 3360.),
+                                ("y", world.5 + n(q, "offsetY", 0.), 1400.),
+                                ("zoom", n(q, "zoom", 1.), 1.),
+                            ] {
+                                if key == "zoom" && !q[key].is_number() {
+                                    continue;
+                                }
+                                let from = n(&camera, key, default);
+                                camera[key] = json!(from + (dest - from) * weight);
                             }
                         }
                     }
@@ -728,8 +785,16 @@ pub fn evaluate_with(
                                         continue;
                                     }
                                     if let Some(&j) = lookup.get(group) {
+                                        if lookup
+                                            .get(st(op, "parentId"))
+                                            .is_some_and(|&k| within(&objects, &objects[k], group))
+                                        {
+                                            continue;
+                                        }
                                         objects[j]["spawned"] = json!(true);
                                         objects[j]["parentId"] = op["parentId"].clone();
+                                    } else {
+                                        continue;
                                     }
                                     (arr(op, "memberIds"), json!(group))
                                 }
@@ -784,8 +849,9 @@ pub fn evaluate_with(
                             }
                             "set_material" => o["currentMaterialId"] = q["materialId"].clone(),
                             "set_screen_effect" | "tween_screen_effect" => {
-                                patch(&mut o["params"], q, u)
+                                tween_style(&mut o["params"], q, u)
                             }
+                            "tween_light" | "tween_text" => tween_style(o, q, u),
                             "set_text_reveal" => {
                                 if q["action"] == "stop" {
                                     o["_reveal"] = json!(1e9)
@@ -847,7 +913,35 @@ pub fn evaluate_with(
     for binding in mouths {
         binding.apply(&mut objects[binding.layer]);
     }
-    order_layers(&mut objects, &s["setup"]);
+    if let Some((i, x, y, weight)) = follow {
+        let world = world_transform(&objects, i);
+        camera["x"] = json!(n(&camera, "x", 0.) + (world.2 - x) * weight);
+        camera["y"] = json!(n(&camera, "y", 0.) + (world.5 - y) * weight);
+    }
+    for i in 0..objects.len() {
+        if objects[i]["type"] != "screen_effect" {
+            continue;
+        }
+        let q = &objects[i]["params"];
+        if let Some(&j) = lookup.get(st(q, "targetId"))
+            && i != j
+        {
+            let world = world_transform(&objects, j);
+            let (x, y) = (
+                world.2 + n(q, "offsetX", 0.) - n(&camera, "x", 3360.),
+                world.5 + n(q, "offsetY", 0.) - n(&camera, "y", 1400.),
+            );
+            objects[i]["params"]["holeCenterX"] = json!(x);
+            objects[i]["params"]["holeCenterY"] = json!(y);
+        }
+    }
+    if !sampling {
+        order_layers(&mut objects, &s["setup"]);
+    }
+    let reserve = super::video_overlay::reserve(p);
+    if reserve > 0. && !subtitle.is_empty() {
+        subtitle_style["_bottomReserve"] = json!(reserve);
+    }
     Frame {
         setup,
         objects,
