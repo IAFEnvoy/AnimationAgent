@@ -95,7 +95,7 @@ cargo run --release --locked -- extract delta.aapack updated receiver/project.aa
 
 ### 多特效、变换和动作工作台
 
-打开 [嵌套引用示例](examples/linked-nodes.aaproj)，选中「合成」后点「编辑共享定义」查看内层子图。也可打开 [彩色光轨示例](examples/grouped-nodes.aaproj)，在「节点合成 · 余辉」轨道打开节点编辑器，切换到「选中节点」查看各阶段。可载入 [柔光子图](examples/soft-light.xml) 或安装 [导出的独立插件](effects/org.animationagent.example.softlight-1.0.0)。
+打开 [嵌套引用示例](examples/linked-nodes.aaproj)，选中「合成」后点「编辑共享定义」查看内层子图。也可打开 [彩色光轨示例](examples/grouped-nodes.aaproj)，在「节点合成 · 余辉」轨道打开节点编辑器，切换到「选中节点」查看各阶段。可载入 [柔光子图](examples/soft-light.xml) 或安装 [导出的独立插件](effects/soft_light)。
 
 打开 [图后采样与反馈示例](examples/post-feedback.aaproj)，播放并来回拖动时间轴。场景会在后台预热，重开工程可复用已有的磁盘检查点。在「命令 → 特效插件」里可查看缓存用量、磁盘恢复位置和上次定位渲染帧数。节点输入可选「图前」和「图后」，旧工程的对象输入继续使用图前采样。
 

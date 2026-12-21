@@ -62,7 +62,7 @@ CI 对 minimal/gpu/pro 都运行完整 FFmpeg 的 H.264/AAC MP4 冒烟；gpu 与
 - 当前 media 的完整依赖版本见 [versions.txt](../packaging/windows/ffmpeg/versions.txt)。
 - minimal/gpu 由 `master` 分支构建：minimal 使用 `86e4646`（run 50594384781），gpu 使用 `319c449`（run 50595245576）；两者从 FFmpeg `release/8.1` 取源码。
 - pro 由 `codex/measure-pro-export` 分支的 `bf16679` 构建（run 50607074255），增加 x265 `217c4f9b88a06513afb7ea44d55b832d6618f80c`；该分支尚未合入 master。
-- 三个 profile 的 configure 均含 `--enable-gpl --enable-version3`，二进制自报 `FFMPEG_LICENSE "GPL version 3 or later"`，随附 `COPYING.GPLv3`。libx264 与 libx265 同为 GPL；对外分发时需同时提供对应源码和构建配方（含补丁与依赖版本）。当前完整包随附 `licenses/ffmpeg-build.txt`、`licenses/ffmpeg-license.txt` 和 `licenses/COPYING.GPLv3`。
+- 三个 profile 的 configure 均含 `--enable-gpl --enable-version3`，二进制自报 `FFMPEG_LICENSE "GPL version 3 or later"`，随附 `COPYING.GPLv3`。libx264 与 libx265 同为 GPL；对外分发时需同时提供对应源码和构建配方（含补丁与依赖版本）。当前完整包随附 `licenses/ffmpeg-build.txt` 和 `licenses/FFmpeg-LICENSE-GPL-3.0-or-later.txt`（合并版本许可声明和完整 GPL 正文）。
 
 ## 当前模块与后续候选
 

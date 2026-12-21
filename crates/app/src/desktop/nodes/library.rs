@@ -383,7 +383,7 @@ fn plugin_bundled_group_example() -> Result<()> {
     assert_eq!(draft.members(), BTreeSet::from([0, 1]));
     draft.selected = 3;
     assert_eq!(draft.members(), BTreeSet::from([2, 3]));
-    let exported = Plugin::read(&root.join("effects/org.animationagent.example.softlight-1.0.0"))?;
+    let exported = Plugin::read(&root.join("effects/soft_light"))?;
     assert_eq!(fx.graph_family(), exported.graph_family());
     let template = Template::read(&exported, &root.join("examples/soft-light.xml"), "echo")?;
     let rows = template.expand(fx, &draft.rows[..2], false)?;

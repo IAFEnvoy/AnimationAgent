@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'target/release'
 ENCODER = ROOT / 'packaging/windows/ffmpeg/ffmpeg.exe'
-SHA = '3cfe3189eb64a59404e2e658303e55076f359e92aa6d3ef46fd4d3119d7b7068'
+SHA = '8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb'
 
 
 def verify_install(installer, install, bundled):
@@ -20,8 +20,9 @@ def verify_install(installer, install, bundled):
     for item in manifest:
         path = install / item['path']
         assert hashlib.sha256(path.read_bytes()).hexdigest().lower() == item['sha256'].lower(), path
-    for item in ['tools/ffmpeg.exe', 'licenses/COPYING.GPLv3', 'licenses/ffmpeg-build.txt',
-                 'licenses/ffmpeg-license.txt']:
+    for item in ['tools/ffmpeg.exe', 'licenses/ffmpeg-build.txt',
+                 'licenses/FFmpeg-LICENSE-GPL-3.0-or-later.txt', 'licenses/libvpx-LICENSE-BSD-3-Clause.txt',
+                 'licenses/libvpx-PATENTS.txt', 'licenses/hardware-notices.txt']:
         assert (install / item).is_file() == bundled, item
     print(f'{installer.name}: {len(manifest)} installed files verified')
 

@@ -12,18 +12,39 @@ function Invoke-CheckedProcess([string]$exe,[string]$arguments) {
 }
 $local=$env:LOCALAPPDATA
 $smoke=$env:ANIMATION_AGENT_SMOKE
+$originalPath=$env:Path
 try {
     Invoke-CheckedProcess $Installer "/S /NOINTEGRATION /D=$dest"
     foreach ($item in $manifest) {
         $path=Join-Path $dest $item.path
         if ((Get-FileHash -LiteralPath $path).Hash -ne $item.sha256) { throw "文件校验失败 $path" }
     }
-    $bundled = [IO.Path]::GetFileName($Installer) -notlike '*-no-ffmpeg-setup.exe'
-    foreach ($rel in 'tools\ffmpeg.exe','licenses\COPYING.GPLv3','licenses\ffmpeg-license.txt','licenses\ffmpeg-build.txt') {
+    $bundled = [IO.Path]::GetFileName($Installer) -notmatch '-no-ffmpeg(?:-|\.)'
+    if (Test-Path -LiteralPath "$dest/packaging") { throw '安装目录包含构建文件夹' }
+    $examples = Get-ChildItem -LiteralPath "$dest/examples" -Force | Sort-Object Name
+    if (($examples.Name -join ',') -ne 'chimes.wav,stage.aaproj') { throw '示例清单不符' }
+    foreach ($name in 'FAA-LICENSE-Apache-2.0','ORT-LICENSE-MIT','LangChainRS-LICENSE-MIT',
+        'AniCraft-LICENSE-MIT','AniCraft-LICENSE-Apache-2.0','PixiGlow-LICENSE-MIT','PixiMotionBlur-LICENSE-MIT') {
+        if (!(Test-Path -LiteralPath "$dest/licenses/$name.txt" -PathType Leaf)) { throw "许可缺失 $name" }
+    }
+    foreach ($rel in 'tools\ffmpeg.exe','licenses\ffmpeg-build.txt') {
         if ((Test-Path -LiteralPath (Join-Path $dest $rel)) -ne $bundled) { throw "安装包与预期不符 $rel" }
     }
-    # The bundled exporter deliberately omits H.264 decoding.
-    $decoder = (Get-Command ffmpeg.exe -CommandType Application).Source
+    $ffLicenses = @(Get-ChildItem -LiteralPath "$dest/licenses" -Filter 'FFmpeg-LICENSE*.txt')
+    if ($ffLicenses.Count -ne [int]$bundled) { throw 'FFmpeg 许可数量错误' }
+    if ($ffLicenses.Name -contains 'FFmpeg-LICENSE-GPL-3.0-or-later.txt') {
+        if (!(Select-String -LiteralPath $ffLicenses[0].FullName -SimpleMatch 'END OF TERMS AND CONDITIONS' -Quiet)) { throw '缺少 GPL 正文' }
+    }
+    if ($bundled) {
+        $decoder = Join-Path $dest 'tools\ffmpeg.exe'
+        # Exclude external FFmpeg even when installed in System32.
+        $env:Path = (($originalPath -split ';' | Where-Object {
+            $_ -and !(Test-Path -LiteralPath (Join-Path $_ 'ffmpeg.exe') -PathType Leaf)
+        }) -join ';')
+        if (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue) { throw '外部 FFmpeg 未隔离' }
+    } else {
+        $decoder = (Get-Command ffmpeg.exe -CommandType Application).Source
+    }
     Write-Host "验证编码器 $decoder"
     Write-Host "文件一致 $($manifest.Count)"
     $env:LOCALAPPDATA=Join-Path $work 'user'
@@ -47,7 +68,15 @@ try {
         $hash=(Get-FileHash -LiteralPath $doc).Hash
         & "$PSScriptRoot/test-workbench.ps1" -Folder $dest -Document $doc
     }
-    $fixture=Join-Path $dest 'examples\animate-advanced'
+    if ($bundled) {
+        foreach ($name in 'alpha.webm','alpha.mov','rotated.mp4') {
+            $video = Join-Path $PSScriptRoot "../../crates/app/src/engine/media/video-fixtures/$name"
+            $info = & $app import-info $video | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $info.items -ne 1) { throw "内置视频解码失败 $name" }
+        }
+        Write-Host '随包视频解码通过：透明 WebM、MOV 和旋转 MP4'
+    }
+    $fixture=(Resolve-Path -LiteralPath "$PSScriptRoot/../../examples/animate-advanced").Path
     $report=& $app import-info $fixture | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $report.scenes -ne 1 -or $report.items -ne 1) { throw 'XFL 导入失败' }
     $import=Join-Path $dest 'aa_import.dll'
@@ -86,9 +115,13 @@ try {
         Move-Item -LiteralPath $held -Destination $audio
     }
     Write-Host '音频 DLL、中文路径和缺失模块处理通过'
-    Invoke-CheckedProcess $app ('desktop "' + $dest + '\examples\group-effects.aaproj"')
+    # Keep test-only projects outside the installed payload and the source tree.
+    foreach ($file in 'group-effects.aaproj','post-feedback.aaproj','chimes.wav') {
+        Copy-Item -LiteralPath "$PSScriptRoot/../../examples/$file" -Destination $work
+    }
+    Invoke-CheckedProcess $app ('desktop "' + $work + '\group-effects.aaproj"')
     $env:ANIMATION_AGENT_SMOKE='feedback'
-    $example=Join-Path $dest 'examples\post-feedback.aaproj'
+    $example=Join-Path $work 'post-feedback.aaproj'
     $before=(Get-FileHash -LiteralPath $example).Hash
     Invoke-CheckedProcess $app ('desktop "' + $example + '"')
     $feedback=Join-Path $env:LOCALAPPDATA 'AnimationAgent\cache\feedback-v1'
@@ -153,6 +186,7 @@ try {
     if ($ScriptFixture -and (Get-FileHash -LiteralPath $doc).Hash -ne $hash) { throw '剧本被修改或丢失' }
     Write-Host '安装、启动、导出、卸载和用户文件保留均通过'
 } finally {
+    $env:Path=$originalPath
     $env:LOCALAPPDATA=$local
     $env:ANIMATION_AGENT_SMOKE=$smoke
     $resolved=(Resolve-Path -LiteralPath $work).Path

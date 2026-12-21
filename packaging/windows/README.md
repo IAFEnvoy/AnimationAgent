@@ -7,6 +7,8 @@
 | `windows-x64-setup.exe` | 完整版，沿用原文件名。自带 tools/ffmpeg.exe、构建信息、许可说明及 GPLv3 文本 |
 | `windows-x64-no-ffmpeg-setup.exe` | 不附带上述编码工具和对应许可文件。编辑、预览和 PNG 可直接使用。导出 MP4 需自行提供含 libx264 和 AAC 的 FFmpeg |
 
+安装目录不分发 `packaging/`。`examples/` 只保留 `stage.aaproj` 和 `chimes.wav`；自动化测试从源码仓库读取其余样本。第三方许可按 `项目简写-LICENSE-协议.txt` 命名，未知协议不加后缀；NOTICE、PATENTS、构建记录独立保留。根目录 LICENSE 和 NOTICE 属于主程序。
+
 两版都安装 animation-agent.exe、screenplay.exe、CPU 推理组件和[五个应用模块 DLL](../../docs/modules.md)。两版均优先使用程序旁的 tools/ffmpeg.exe，再通过 PATH 查找。共用安装位置和卸载入口，不用于并排安装。无内置版不会主动删除原目录中已有的 FFmpeg。若要从完整包切换到纯外部编码器，先备份修改过的示例并卸载完整版。
 
 开始菜单提供 AnimationAgent 和 AnimationAgent Script 两个入口。升级原安装目录时清理旧的 `aa_screenplay.exe`、`aa_infer.exe`；外部脚本请改用 `screenplay.exe`、`infer.exe`。两个编辑器共用同目录唯一一份 `aa_agent.dll`，退出动画编辑器不会终止剧本生成。

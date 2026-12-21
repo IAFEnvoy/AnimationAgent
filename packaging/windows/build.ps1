@@ -51,8 +51,7 @@ try {
     $dist = Join-Path $metadata.target_directory 'dist'
     $build = Join-Path $metadata.target_directory ('nsis-' + [guid]::NewGuid())
     $stage = Join-Path $build 'payload'
-    New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\docs\effects","$stage\packaging\windows" | Out-Null
-    Copy-Item -LiteralPath "$PSScriptRoot\README.md" -Destination "$stage\packaging\windows"
+    New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\docs\effects","$stage\examples" | Out-Null
     $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' })
     if ($modules.Count -ne 5) { throw "预期五个 cdylib，实际找到 $($modules.Count)" }
     # CPU runtime from the Windows x64 onnxruntime 1.28.0 wheel, never copy model caches.
@@ -60,8 +59,6 @@ try {
     $ort = Join-Path $OrtRoot 'capi/onnxruntime.dll'
     if ((Get-FileHash -LiteralPath $ort).Hash -ne 'E23E1D0CEF90BA2F10F48056FB8276B11C7FC714D1295AA4423C5ECD7A77A013') { throw '需要固定的 ONNX Runtime CPU 1.28.0 x64 运行库，见 packaging/windows/README.md' }
     Copy-Item -LiteralPath $ort,'crates/app/data/models.json' -Destination $stage
-    Copy-Item -LiteralPath "$OrtRoot/LICENSE" -Destination "$stage/licenses/onnxruntime.txt"
-    Copy-Item -LiteralPath "$OrtRoot/ThirdPartyNotices.txt" -Destination "$stage/licenses/onnxruntime-third-party.txt"
     foreach ($binary in (@('animation-agent.exe','screenplay.exe','infer.exe') + $modules)) {
         Copy-Item -LiteralPath "$($metadata.target_directory)\release\$binary" -Destination $stage
     }
@@ -72,17 +69,27 @@ try {
     foreach ($shader in 'abi2','pixel','mesh','graph') {
         Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\docs\effects\$shader.wgsl"
     }
-    Copy-Item -LiteralPath 'crates\animate-core\AniCraft-MIT.txt', 'crates\animate-core\AniCraft-APACHE.txt' -Destination "$stage\licenses"
-    Copy-Item -LiteralPath 'vendor\langchain_rs\LICENSE' -Destination "$stage\licenses\langchain_rs.txt"
-    Copy-Item -LiteralPath 'crates\app\data\LICENSE','crates\app\data\NOTICE','crates\app\data\calibration\LICENSE-glow','crates\app\data\calibration\LICENSE-motion-blur' -Destination "$stage\licenses"
-    foreach ($dir in 'examples','effects') {
-        foreach ($file in Get-ChildItem -LiteralPath $dir -File -Recurse) {
-            if ($file.Name -match '\.(lock|tmp|bak|aaproj\.open)$') { continue }
-            $rel = [IO.Path]::GetRelativePath($root,$file.FullName)
-            $dest = Join-Path $stage $rel
-            New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
-            Copy-Item -LiteralPath $file.FullName -Destination $dest
-        }
+    $notices = @{
+        'ORT-LICENSE-MIT.txt' = "$OrtRoot/LICENSE"
+        'ORT-THIRD-PARTY-NOTICES.txt' = "$OrtRoot/ThirdPartyNotices.txt"
+        'AniCraft-LICENSE-MIT.txt' = 'crates/animate-core/AniCraft-MIT.txt'
+        'AniCraft-LICENSE-Apache-2.0.txt' = 'crates/animate-core/AniCraft-APACHE.txt'
+        'LangChainRS-LICENSE-MIT.txt' = 'vendor/langchain_rs/LICENSE'
+        'FAA-LICENSE-Apache-2.0.txt' = 'crates/app/data/LICENSE'
+        'FAA-NOTICE.txt' = 'crates/app/data/NOTICE'
+        'PixiGlow-LICENSE-MIT.txt' = 'crates/app/data/calibration/LICENSE-glow'
+        'PixiMotionBlur-LICENSE-MIT.txt' = 'crates/app/data/calibration/LICENSE-motion-blur'
+    }
+    foreach ($item in $notices.GetEnumerator()) {
+        Copy-Item -LiteralPath $item.Value -Destination "$stage/licenses/$($item.Key)"
+    }
+    # Ship only the editable welcome project and its audio, not QA fixtures.
+    Copy-Item -LiteralPath 'examples/stage.aaproj','examples/chimes.wav' -Destination "$stage/examples"
+    foreach ($file in Get-ChildItem -LiteralPath 'effects' -File -Recurse) {
+        if ($file.Name -match '\.(lock|tmp|bak|aaproj\.open)$') { continue }
+        $dest = Join-Path $stage ([IO.Path]::GetRelativePath($root,$file.FullName))
+        New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
+        Copy-Item -LiteralPath $file.FullName -Destination $dest
     }
     # Snapshot the common payload before adding any encoder files.
     foreach ($edition in 'NoFFmpeg','WithFFmpeg') {
@@ -91,16 +98,24 @@ try {
         if ($edition -eq 'WithFFmpeg') {
             $editionSuffix = '' # Keep existing release links valid.
             New-Item -ItemType Directory -Path "$stage\tools" | Out-Null
-            Copy-Item -LiteralPath "$PSScriptRoot\COPYING.GPLv3" -Destination "$stage\licenses"
+            $licenseName = if ($pinned) { 'FFmpeg-LICENSE-GPL-3.0-or-later.txt' } else { 'FFmpeg-LICENSE.txt' }
+            $license = Join-Path "$stage/licenses" $licenseName
             Copy-Item -LiteralPath $FFmpeg -Destination "$stage\tools\ffmpeg.exe"
             & $FFmpeg -version | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
             if ($pinned) {
-                foreach ($notice in 'libvpx-LICENSE.txt','libvpx-PATENTS.txt','hardware-notices.txt') {
+                Copy-Item -LiteralPath "$PSScriptRoot/ffmpeg/libvpx-LICENSE.txt" -Destination "$stage/licenses/libvpx-LICENSE-BSD-3-Clause.txt"
+                foreach ($notice in 'libvpx-PATENTS.txt','hardware-notices.txt') {
                     Copy-Item -LiteralPath "$PSScriptRoot\ffmpeg\$notice" -Destination "$stage\licenses"
                 }
                 Get-Content -LiteralPath "$PSScriptRoot\ffmpeg\versions.txt" | Add-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
             }
-            & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-license.txt"
+            & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 $license
+            if ($LASTEXITCODE -ne 0) { throw 'FFmpeg 许可读取失败' }
+            if ($pinned) {
+                Get-Content -Raw -LiteralPath "$PSScriptRoot/COPYING.GPLv3" | Add-Content -Encoding utf8 $license
+            } else {
+                Copy-Item -LiteralPath "$PSScriptRoot/COPYING.GPLv3" -Destination "$stage/licenses/GNU-LICENSE-GPL-3.0.txt"
+            }
         }
         $remove = Join-Path $build 'remove.nsh'
         $output = Join-Path $dist "AnimationAgent-$version-windows-x64$editionSuffix$Suffix-setup.exe"

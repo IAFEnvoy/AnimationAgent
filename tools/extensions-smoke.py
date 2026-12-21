@@ -44,7 +44,7 @@ def inputs(root):
     print('Release video import: MP4, MOV, WebM passed')
 
 
-def project(root):
+def project_document():
     camera = dict(x=160, y=90, width=320, height=180, zoom=1)
     obj = dict(id='o', type='prop', refId='p', x=160, y=90, width=100, height=50)
     scene = dict(type='scene_container', id='s', title='Demo', setup=dict(camera=camera, objects=[obj]),
@@ -55,6 +55,11 @@ def project(root):
                episodes=[dict(id='ep', scenes=[scene])], assets=dict(props=[prop]),
                actors=[dict(id='hero', name='Hero', models=[dict(id='m', name='Hero', characterId='hero1')])],
                compositeCharacters=[dict(id='hero1', name='Hero', rootCompositeId='o', objects=[obj])])
+    return doc
+
+
+def project(root):
+    doc = project_document()
     src = root / 'project.anime'
     src.write_text(json.dumps(doc))
     path = root / 'project.aaproj'

@@ -66,4 +66,4 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-AniCraft (storytold/anicraft, 08ab8e5a), MIT OR Apache-2.0. See AniCraft-MIT.txt and AniCraft-APACHE.txt in licenses/ in the Windows distribution or crates/animate-core/ in source.
+AniCraft (storytold/anicraft, 08ab8e5a), MIT OR Apache-2.0. See licenses/AniCraft-LICENSE-MIT.txt and licenses/AniCraft-LICENSE-Apache-2.0.txt in the Windows distribution or crates/animate-core/AniCraft-{MIT,APACHE}.txt in source.
