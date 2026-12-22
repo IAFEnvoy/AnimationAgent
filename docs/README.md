@@ -2,7 +2,11 @@
 
 | 要做的事 | 从这里开始 |
 | --- | --- |
-| 运行、工程格式、协作、Agent 与 MCP | [项目 README](../README.md) |
+| 安装与启动 | [项目 README](../README.md) · [使用指南](../packaging/windows/user-guide.md) |
+| 工程格式、分享和差量协作 | [工程与分享](project-files.md) |
+| 分章改编、审校与导入剧本 | [剧本工作台](screenplay-workbench.md) |
+| 剪辑、混音和成片检查 | [视频剪辑](ext05-video-assets.md) · [字幕](subtitles.md) · [水印与进度条](video-overlays.md) |
+| 连接外部客户端 | [MCP 服务](mcp-http.md) · [Skill 示例](../skills/animationagent-mcp/SKILL.md) |
 | 桌面快捷操作、添加命令 | [桌面快速命令](desktop-commands.md) |
 | AI 配置、对话和 DeepSeek 思考回传 | [动画助手](agent.md) |
 | 接手任务、核对遗漏 | [待办与验收索引](TODO.md) |

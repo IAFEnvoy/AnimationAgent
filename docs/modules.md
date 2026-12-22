@@ -1,6 +1,6 @@
 # Windows x64 模块部署
 
-在仓库根目录执行 `cargo build --workspace --release --locked`。从 target/release 整套复制下表文件。只构建 bin 或单独 cargo run 可能缺少 DLL 或使用旧版。更新前退出应用。安装包另带示例、许可和文档，完整版带 FFmpeg。
+在仓库根目录执行 `cargo build --workspace --release --locked`。从 target/release 整套复制下表文件。只构建 bin 或单独 cargo run 可能缺少 DLL 或使用旧版。更新前退出应用。两版安装包均带示例、许可、Skills 和 FFmpeg，完整版另带字体。
 
 | 文件 | 职责 |
 | --- | --- |
