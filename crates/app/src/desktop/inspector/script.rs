@@ -669,7 +669,17 @@ pub(in crate::desktop) fn actions_panel(
                                             .collect::<Vec<_>>();
                                         let old = op["groupId"].clone();
                                         choice(ui, op, "groupId", "目标组合", &groups);
-                                        if old != op["groupId"] {
+                                        if op["kind"] == "group"
+                                            && ui.small_button("新建临时组合").clicked()
+                                        {
+                                            op["groupId"] = json!(uid());
+                                        }
+                                        if !groups.iter().any(|(id, _)| *id == st(op, "groupId")) {
+                                            text(ui, op, "groupId", "临时组合 ID", false);
+                                        }
+                                        if old != op["groupId"]
+                                            && groups.iter().any(|(id, _)| *id == st(op, "groupId"))
+                                        {
                                             op["memberIds"] = json!(
                                                 objs.iter()
                                                     .filter(|o| o["parentId"] == op["groupId"])

@@ -234,3 +234,29 @@ fn file_editor_commits_only_the_selected_scene_and_preview_is_read_only() -> Res
     assert_eq!(scene(&stored, "scene_2")?, neighbor);
     Ok(())
 }
+
+#[test]
+fn animation_quality_and_dry_runs_are_revision_bound() -> Result<()> {
+    let mut s = example();
+    s["setup"]["objects"][0]["y"] = json!(9999);
+    s["script"][0] =
+        json!({"id":"b","type":"narration","text":"短时长语速测试","actions":[],"ttsConfig":{"duration":100}});
+    let mut args = json!({"scene":s["id"],"revision":version(&s)});
+    let report = read(&s, "check_animation_quality", &args)?;
+    assert_eq!(report["warnings"], 2);
+    args["commands"] = json!([{"op":"title","text":"新标题"}]);
+    let preview = read(&s, "preview_commands", &args)?;
+    assert!(preview["changes"][0].as_str().unwrap().contains("新标题"));
+    assert_eq!(s["title"], "Track fixture");
+    let tracks = edit_args(&s, json!([{"op":"mute","index":0,"muted":true}]));
+    assert!(
+        !read(&s, "preview_track_edits", &tracks)?["changes"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    args["revision"] = json!("stale");
+    assert!(scoped(&s, "preview_commands", &args).is_err());
+    assert!(scoped(&s, "check_animation_quality", &args).is_err());
+    Ok(())
+}

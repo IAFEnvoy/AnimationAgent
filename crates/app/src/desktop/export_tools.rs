@@ -711,6 +711,45 @@ fn file_size(bytes: u64) -> String {
 }
 
 #[test]
+fn preset_survives_process_restart() -> Result<()> {
+    const PROBE: &str = "AA_PRESET_RESTART_PROBE";
+    if std::env::var_os(PROBE).is_some() {
+        let mut tools = Tools::default();
+        tools.open(None);
+        assert!(!tools.locked);
+        assert_eq!(tools.saved.len(), 1);
+        assert_eq!(tools.saved[0].name, "竖屏重启");
+        let restored = tools.saved[0].restore()?;
+        assert_eq!(restored.fit, Fit::Blur);
+        assert_eq!(restored.preset.unwrap().id, "douyin");
+        assert!(restored.detected.is_none());
+        return Ok(());
+    }
+    let profile = tempfile::tempdir()?;
+    let mut cfg = Settings::parse(&["auto".into(), "douyin".into()])?;
+    cfg.fit = Fit::Blur;
+    cfg.detected = Some(Encoder::Qsv);
+    write(
+        &profile.path().join("AnimationAgent/export-presets.json"),
+        &[Saved {
+            name: "竖屏重启".into(),
+            base: Some("douyin".into()),
+            settings: cfg,
+        }],
+    )?;
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .arg("preset_survives_process_restart")
+        .env(PROBE, "read")
+        .env("LOCALAPPDATA", profile.path())
+        .output()?;
+    ensure!(
+        result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn custom_roundtrip() -> Result<()> {
     let file = std::env::temp_dir().join(format!("export-{}.json", crate::editor::uid()));
     let mut cfg = Settings::parse(&["auto".into(), "douyin".into()])?;

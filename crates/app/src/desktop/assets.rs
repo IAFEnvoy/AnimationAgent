@@ -1,6 +1,7 @@
 use super::*;
 
 mod batch;
+mod inventory;
 mod pictures;
 mod relink;
 mod templates;
@@ -176,6 +177,7 @@ impl Studio {
         .inner
         .transpose()?;
         batch::preview(ui, scope, &mut self.doc, &mut self.status);
+        inventory::controls(ui, scope, &mut self.doc, &mut self.status);
         relink::controls(ui, scope, &mut self.doc, &mut self.status);
         ui.horizontal_wrapped(|ui| {
             for (i, k) in ["道具", "背景", "表情"].iter().enumerate() {

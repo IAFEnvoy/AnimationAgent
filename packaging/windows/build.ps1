@@ -51,7 +51,7 @@ try {
     $dist = Join-Path $metadata.target_directory 'dist'
     $build = Join-Path $metadata.target_directory ('nsis-' + [guid]::NewGuid())
     $stage = Join-Path $build 'payload'
-    New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\docs\effects","$stage\examples" | Out-Null
+    New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\skills\animationagent-effects\references","$stage\examples" | Out-Null
     $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' })
     if ($modules.Count -ne 5) { throw "预期五个 cdylib，实际找到 $($modules.Count)" }
     # CPU runtime from the Windows x64 onnxruntime 1.28.0 wheel, never copy model caches.
@@ -62,14 +62,24 @@ try {
     foreach ($binary in (@('animation-agent.exe','screenplay.exe','infer.exe') + $modules)) {
         Copy-Item -LiteralPath "$($metadata.target_directory)\release\$binary" -Destination $stage
     }
-    Copy-Item -LiteralPath 'LICENSE','NOTICE','README.md','mcp.example.json' -Destination $stage
-    Copy-Item -LiteralPath 'docs\effects\README.md' -Destination "$stage\docs\effects"
-    Copy-Item -Path 'docs\*.md' -Destination "$stage\docs"
-    Copy-Item -LiteralPath 'crates\app\src\render\plugin.wgsl' -Destination "$stage\docs\effects\host.wgsl"
+    Copy-Item -LiteralPath 'LICENSE','NOTICE','mcp.example.json' -Destination $stage
+    Copy-Item -LiteralPath "$PSScriptRoot/user-guide.md" -Destination "$stage/README.md"
+    foreach ($skill in 'animationagent-mcp','animationagent-effects') {
+        $dir = Join-Path $stage "skills/$skill"
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Copy-Item -LiteralPath "skills/$skill/SKILL.md" -Destination $dir
+    }
+    Copy-Item -LiteralPath 'crates\app\src\render\plugin.wgsl' -Destination "$stage\skills\animationagent-effects\references\host.wgsl"
     foreach ($shader in 'abi2','pixel','mesh','graph') {
-        Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\docs\effects\$shader.wgsl"
+        Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\skills\animationagent-effects\references\$shader.wgsl"
+    }
+    New-Item -ItemType Directory -Path "$stage/fonts" | Out-Null
+    foreach ($font in 'LXGWWenKai','MaShanZheng','ZCOOLQingKeHuangYou') {
+        Copy-Item -LiteralPath "fonts/$font-Regular.ttf" -Destination "$stage/fonts"
+        Copy-Item -LiteralPath "fonts/$font-LICENSE-OFL-1.1.txt" -Destination "$stage/licenses"
     }
     $notices = @{
+        'RasterLottie-LICENSE-MIT.txt' = "$PSScriptRoot/RasterLottie-LICENSE-MIT.txt"
         'ORT-LICENSE-MIT.txt' = "$OrtRoot/LICENSE"
         'ORT-THIRD-PARTY-NOTICES.txt' = "$OrtRoot/ThirdPartyNotices.txt"
         'AniCraft-LICENSE-MIT.txt' = 'crates/animate-core/AniCraft-MIT.txt'

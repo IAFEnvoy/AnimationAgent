@@ -1,4 +1,4 @@
-AnimationAgent FFmpeg 8.1 media (GPL-3.0-or-later). See FFmpeg-LICENSE-GPL-3.0-or-later.txt, ffmpeg-build.txt and docs/ffmpeg-media.md.
+AnimationAgent FFmpeg 8.1 media (GPL-3.0-or-later). See FFmpeg-LICENSE-GPL-3.0-or-later.txt and ffmpeg-build.txt.
 
 Intel libvpl
 

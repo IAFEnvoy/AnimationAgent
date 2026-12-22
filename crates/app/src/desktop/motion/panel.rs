@@ -118,13 +118,27 @@ pub(in crate::desktop) fn canvas_edit(
         return;
     }
     let before = s.draft.data.clone();
-    if write_pose(&mut s.draft, d, animation, track, key, time, delta) {
+    let change = ui.input(|i| {
+        if i.modifiers.alt {
+            PoseChange::Rotate(delta[0] * 0.01)
+        } else if i.modifiers.shift {
+            PoseChange::Scale((-delta[1] * 0.01).clamp(-4., 4.).exp())
+        } else {
+            PoseChange::Move(delta)
+        }
+    });
+    if write_pose(&mut s.draft, d, animation, track, key, time, change) {
         s.draft.record(before, s.gesture);
         store(ui.ctx(), s);
         ui.ctx().request_repaint();
     }
 }
 
+enum PoseChange {
+    Move([f32; 2]),
+    Rotate(f32),
+    Scale(f32),
+}
 fn write_pose(
     draft: &mut Draft,
     d: &Document,
@@ -132,9 +146,9 @@ fn write_pose(
     track: usize,
     key: usize,
     time: f32,
-    delta: [f32; 2],
+    change: PoseChange,
 ) -> bool {
-    if !time.is_finite() || delta.iter().any(|v| !v.is_finite()) || delta == [0., 0.] {
+    if !time.is_finite() {
         return false;
     }
     let a = &mut draft.data.owner["animations"][animation];
@@ -145,11 +159,29 @@ fn write_pose(
     {
         return false;
     }
-    translate_key(
-        &mut a["tracks"][track]["keyframes"][key],
-        delta[0],
-        delta[1],
-    );
+    let frame = &mut a["tracks"][track]["keyframes"][key];
+    let before = frame.clone();
+    match change {
+        PoseChange::Move([x, y]) if x.is_finite() && y.is_finite() => translate_key(frame, x, y),
+        PoseChange::Rotate(r) if r.is_finite() && r != 0. => {
+            frame["rotation"] = json!(n(frame, "rotation", 0.) + r);
+            if frame["out"]["rotation"].is_number() {
+                frame["out"]["rotation"] = json!(n(&frame["out"], "rotation", 0.) + r);
+            }
+        }
+        PoseChange::Scale(f) if f.is_finite() && f > 0. && f != 1. => {
+            for field in ["scaleX", "scaleY"] {
+                frame[field] = json!(n(frame, field, 1.) * f);
+                if frame["out"][field].is_number() {
+                    frame["out"][field] = json!(n(&frame["out"], field, 1.) * f);
+                }
+            }
+        }
+        _ => return false,
+    }
+    if *frame == before {
+        return false;
+    }
     true
 }
 
@@ -254,7 +286,66 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
         )
         .collect();
 
+    ui.label("快捷动作 · 应用到当前对象");
+    ui.horizontal_wrapped(|ui| {
+        for item in library::quick() {
+            let name = st(item, "name");
+            let mode = if item["loop"] == true {
+                "循环"
+            } else {
+                "单次"
+            };
+            if ui
+                .small_button(name)
+                .on_hover_text(format!(
+                    "{mode} · {} ms · 添加到草稿并设为初始动画",
+                    item["duration"]
+                ))
+                .clicked()
+            {
+                if !presets::collisions(&s.draft.data.owner, "animations", name).is_empty() {
+                    s.pending = Some(Pending::Map {
+                        preset: item.clone(),
+                        overrides: HashMap::new(),
+                    });
+                    continue;
+                }
+                match bind(&objects, &root, item)
+                    .and_then(|a| presets::install(&mut s.draft.data.owner, a, false))
+                {
+                    Ok(key) => {
+                        s.select_animation(key);
+                        s.pending = None;
+                        s.notice = format!("已添加「{name}」到草稿");
+                    }
+                    Err(err) => s.notice = err.to_string(),
+                }
+            }
+        }
+    });
     ui.collapsing("套用预制动作", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (label, apply) in [("应用 JSON…", true), ("导入工程预设…", false)] {
+                if ui.button(label).clicked()
+                    && let Some(path) = library::dialog().pick_file()
+                {
+                    match library::read(&path) {
+                        Ok(preset) => {
+                            s.notice.clear();
+                            s.pending = Some(if apply {
+                                Pending::Map {
+                                    preset,
+                                    overrides: HashMap::new(),
+                                }
+                            } else {
+                                Pending::SavePreset(preset)
+                            });
+                        }
+                        Err(err) => s.notice = format!("读取预设失败：{err}"),
+                    }
+                }
+            }
+        });
         for (i, p) in system_presets()
             .iter()
             .chain(s.draft.data.presets.as_array().into_iter().flatten())
@@ -322,6 +413,17 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
                         Err(err) => s.notice = err.to_string(),
                     }
                 }
+                if ui.small_button("导出动作 JSON…").clicked()
+                    && let Some(path) = library::dialog().set_file_name("motion.json").save_file()
+                {
+                    s.notice =
+                        match preset(&objects, &root, &s.draft.data.owner["animations"][&key])
+                            .and_then(|p| library::write(&path, &p))
+                        {
+                            Ok(()) => format!("已导出：{}", path.display()),
+                            Err(err) => format!("导出失败：{err}"),
+                        };
+                }
                 if ui.small_button("移除动画").clicked() {
                     let removed = s.draft.data.owner["animations"]
                         .as_object_mut()
@@ -339,7 +441,10 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
             animation_properties(ui, &mut s.draft.data.owner, &key, &mut s.notice);
             let a = &mut s.draft.data.owner["animations"][&key];
             ui.horizontal_wrapped(|ui| {
-                enable_preview = ui.button("在画布预览 / 编辑").clicked();
+                enable_preview = ui
+                    .button("在画布预览 / 编辑")
+                    .on_hover_text("关键帧拖动平移，Alt 沿父级 X 旋转，Shift 沿父级 Y 等比缩放")
+                    .clicked();
                 if ui.checkbox(&mut s.curve, "运动路径 / 洋葱皮").changed() && s.curve {
                     enable_preview = true;
                 }
@@ -651,6 +756,7 @@ fn pending(ui: &mut Ui, s: &mut State, objects: &[V], targets: &[(&str, &str)]) 
                 }
             }
             Pending::SavePreset(value) => {
+                text(ui, value, "name", "预设名称", false);
                 let n = presets::collisions(&s.draft.data.presets, "", st(value, "name")).len();
                 ui.strong(format!("保存工程预设「{}」", st(value, "name")));
                 if n > 0 {
@@ -661,7 +767,7 @@ fn pending(ui: &mut Ui, s: &mut State, objects: &[V], targets: &[(&str, &str)]) 
                 }
                 if ui
                     .add_enabled(
-                        n < 2,
+                        n < 2 && !st(value, "name").trim().is_empty(),
                         e::Button::new(if n == 0 {
                             "保存到草稿"
                         } else {
@@ -886,14 +992,60 @@ mod tests {
         let mut d = Document::default();
         d.p = json!({"episodes":[{"id":"ep","scenes":[{"id":"sc","setup":{"objects":[{
             "id":"o","animations":{"a":{"tracks":[{"trackType":"transform","duration":400,
-            "keyframes":[{"time":0,"x":3,"out":{"x":5}},{"time":1,"x":10}]}]}}}]}}]}]});
+            "keyframes":[{"time":0,"x":3,"out":{"x":5,"rotation":1,"scaleX":-2}},{"time":1,"x":10}]}]}}}]}}]}]});
         let mut draft = Draft::new(&d, 0);
         let p = d.p.clone();
-        assert!(!write_pose(&mut draft, &d, "a", 0, 0, 200., [7., -2.]));
+        assert!(!write_pose(
+            &mut draft,
+            &d,
+            "a",
+            0,
+            0,
+            200.,
+            PoseChange::Move([7., -2.])
+        ));
         assert!(!draft.dirty());
-        assert!(!write_pose(&mut draft, &d, "a", 0, 0, 400., [7., -2.]));
-        assert!(write_pose(&mut draft, &d, "a", 0, 0, 0., [7., -2.]));
+        assert!(!write_pose(
+            &mut draft,
+            &d,
+            "a",
+            0,
+            0,
+            400.,
+            PoseChange::Move([7., -2.])
+        ));
+        assert!(write_pose(
+            &mut draft,
+            &d,
+            "a",
+            0,
+            0,
+            0.,
+            PoseChange::Move([7., -2.])
+        ));
+        assert!(write_pose(
+            &mut draft,
+            &d,
+            "a",
+            0,
+            0,
+            0.,
+            PoseChange::Rotate(0.5)
+        ));
+        assert!(write_pose(
+            &mut draft,
+            &d,
+            "a",
+            0,
+            0,
+            0.,
+            PoseChange::Scale(2.)
+        ));
         let k = &draft.data.owner["animations"]["a"]["tracks"][0]["keyframes"][0];
+        assert_eq!(k["rotation"], 0.5);
+        assert_eq!(k["out"]["rotation"], 1.5);
+        assert_eq!(k["scaleY"], 2.0);
+        assert_eq!(k["out"]["scaleX"], -4.0);
         assert_eq!(k["x"].as_f64(), Some(10.));
         assert_eq!(k["y"].as_f64(), Some(-2.));
         assert_eq!(k["out"]["x"].as_f64(), Some(12.));

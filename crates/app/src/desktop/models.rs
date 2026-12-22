@@ -1,4 +1,5 @@
 mod cutout;
+mod runtimes;
 pub(super) mod recording;
 use crate::ai::{Model, Provider, catalog};
 use crate::api::{PLATFORMS, Profile, Settings};
@@ -25,6 +26,8 @@ pub(crate) struct Center {
     draft: Option<Profile>,
     editing: String,
     apis: bool,
+    runtimes:runtimes::Page,
+    cancel:Arc<std::sync::atomic::AtomicBool>,
     url: String,
     wav: Option<std::path::PathBuf>,
     transcript: String,
@@ -108,7 +111,7 @@ impl Center {
                     Err(_) => "抠图线程中断".into(),
                 };
             } else {
-                self.message = "CPU 正在抠图…".into();
+                self.message = "本地正在抠图…".into();
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(150));
             }
@@ -146,14 +149,18 @@ impl Center {
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.apis, false, "本地模型");
+                            if ui.selectable_label(!self.runtimes.open && !self.apis,"本地模型").clicked(){self.apis=false;self.runtimes.open=false;}
+                            if ui.selectable_label(self.runtimes.open,"推理运行时").clicked(){self.runtimes.open=true;self.apis=false;}
                             ui.selectable_value(
                                 &mut self.apis,
                                 true,
                                 format!("API 服务 · {}", self.profiles.len()),
                             );
+                            if self.apis{self.runtimes.open=false;}
                         });
                         ui.add_space(6.);
+                        if self.matte.is_some() && ui.button("取消抠图").clicked(){self.cancel.store(true,Ordering::Relaxed);}
+                        if self.runtimes.open{egui::ScrollArea::vertical().max_height(h-38.).show(ui,|ui|self.runtimes.show(ui,self.entries.as_deref().unwrap_or_default(),self.matte.is_some()));return;}
                         if self.apis {
                             egui::ScrollArea::vertical()
                                 .id_salt("apis")
@@ -258,7 +265,7 @@ impl Center {
                                             None
                                         };
                                         let verify = ui.button("校验目录").clicked();
-                                        if m.adapter=="modnet" && ui.add_enabled(ready && self.matte.is_none(),egui::Button::new("选择图片抠图…")).clicked(){self.matte=cutout::start(m.clone());}
+                                        if m.adapter=="modnet" && ui.add_enabled(ready && self.matte.is_none() && !self.runtimes.busy(),egui::Button::new("选择图片抠图…")).clicked(){self.cancel=Default::default();self.matte=cutout::start(m.clone(),self.cancel.clone());}
                                         if m.adapter=="vits-zh" && ui
                                             .add_enabled(ready, egui::Button::new("选为配音"))
                                             .clicked()

@@ -29,3 +29,9 @@
 ## 测试
 
 构建 Release 后在仓库根目录运行 `python -B packaging/windows/http_smoke.py <测试FLA路径>`（需要 Python MCP SDK）。脚本使用临时副本，测试三个后台端点和两个真实桌面进程，不派发付费模型任务。原 stdio 测试使用 `packaging/windows/mcp_smoke.py`。
+
+## 质量检查与预览
+
+先读 `read_scene` 的 `revision`。用同一 `scene` 和 `revision` 调用 `check_animation_quality`，在场景相对时间上取含首尾的 9 个样本，报告完全离开镜头的对象、每秒超过 12 个非空白字符的台词和旁白。返回 `warnings` 总数、至多 40 项 `issues` 及 `truncated`。这是布局和语速提示，不会解码素材、判断遮挡或代替成片审查。
+
+`preview_commands` 和 `preview_track_edits` 分别接受与 `apply_commands`、`apply_track_edits` 相同的参数，只在副本上执行并返回至多 64 项字段差异和修改后的质量提示。预览不锁定版本；如果提交前发生编辑，应重新读取并预览，不可跳过冲突。桌面聊天的修改在用户确认之前不写入，放弃后不采纳对应模型历史。外部 MCP 的直接写入工具仍按原权限运行，并不强制弹窗。

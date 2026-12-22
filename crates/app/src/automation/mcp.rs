@@ -1,3 +1,4 @@
+pub(crate) mod quality;
 use crate::{agent, editor::*};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value as V, json};
@@ -43,7 +44,24 @@ pub fn tools(delegate: bool) -> Vec<V> {
         feedback::frame_spec(),
         feedback::contact_sheet_spec(),
         validate::spec(),
+        tool(
+            "check_animation_quality",
+            "Sample nine performance layouts for off-camera objects and flag fast speech. Heuristics only, not rendered frames.",
+            json!({"scene":string,"revision":string}),
+            &["scene", "revision"],
+        ),
     ];
+    for (write, preview) in [
+        ("apply_commands", "preview_commands"),
+        ("apply_track_edits", "preview_track_edits"),
+    ] {
+        let mut spec = catalog.iter().find(|t| t["name"] == write).unwrap().clone();
+        spec["name"] = json!(preview);
+        spec["description"] = json!(format!(
+            "Dry run {write} with identical arguments. Returns a bounded diff and sampled quality warnings. Does not commit."
+        ));
+        catalog.push(spec);
+    }
     catalog.extend(tracks::project_specs());
     catalog
 }
@@ -72,6 +90,12 @@ pub fn scoped(s: &V, name: &str, args: &V) -> Result<Outcome> {
             json!([{"id":s["id"],"title":s["title"],"revision":version(s)}]),
         )),
         "read_scene" if args["scene"] == s["id"] => Ok(Outcome::Read(snapshot(s))),
+        "check_animation_quality" => Ok(Outcome::Read(quality::check(s, args)?)),
+        "preview_commands" => Ok(Outcome::Read(quality::preview(s, &edit(s, args)?)?)),
+        "preview_track_edits" => Ok(Outcome::Read(quality::preview(
+            s,
+            &tracks::apply(s, args)?,
+        )?)),
         "apply_commands" => Ok(Outcome::Write(edit(s, args)?)),
         "apply_track_edits" => Ok(Outcome::Write(tracks::apply(s, args)?)),
         "validate_scene" => Ok(Outcome::Read(validate::scene(s, args, None)?)),
@@ -191,6 +215,9 @@ pub(crate) fn agent_tools() -> Vec<V> {
                         | "read_scene"
                         | "apply_commands"
                         | "apply_track_edits"
+                        | "check_animation_quality"
+                        | "preview_commands"
+                        | "preview_track_edits"
                         | "preview_scene"
                         | "validate_scene"
                 )

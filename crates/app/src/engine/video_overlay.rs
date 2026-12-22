@@ -160,7 +160,7 @@ impl Art {
                     .collect();
                 if !text.is_empty() {
                     let bitmap = render::text_image(
-                        &json!({"width":4096,"height":95,"fontSize":48,"fontWeight":"bold","align":"left","wordWrap":false,"color":"#ffffff","stroke":"#000000","strokeThickness":3}),
+                        &json!({"width":4096,"height":95,"fontFamily":st(w, "fontFamily"),"fontSize":48,"fontWeight":"bold","align":"left","wordWrap":false,"color":"#ffffff","stroke":"#000000","strokeThickness":3}),
                         &text,
                     );
                     if let Some([x, y, w, h]) = alpha_bounds(&bitmap) {

@@ -1,0 +1,33 @@
+name: Build offline runtime
+on:
+  workflow_dispatch:
+    inputs:
+      backend:
+        description: "Runtime backend (cpu, directml, or all)"
+        type: choice
+        options: [all, cpu, directml]
+        default: all
+      platform:
+        description: "Target platform (windows-x64)"
+        type: choice
+        options: [windows-x64]
+        default: windows-x64
+      version:
+        description: "Runtime package version (major.minor.patch)"
+        type: string
+        required: true
+        default: '0.1.0'
+      symbols:
+        description: "Include separate PDB debug symbols"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/runtime-build-core.yml
+    with:
+      backend: ${{ inputs.backend }}
+      platform: ${{ inputs.platform }}
+      version: ${{ inputs.version }}
+      symbols: ${{ inputs.symbols }}

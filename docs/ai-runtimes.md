@@ -61,3 +61,12 @@
 ## 待决：云端 JSON 分发
 
 **暂不指定托管位置、固定 URL、远端 schema 或更新协议。** GitHub Release 是计划中的二进制发布渠道，不等于已经确定 JSON 来源。后续单独决定版本发现、渠道、镜像、签名与信任根、撤回和离线缓存策略。在线安装和自动更新依赖该决策；本地清单、手动构建、离线安装和随 Release 发布附件均不依赖它。
+
+## Windows 离线包使用和验证
+
+标准安装只带 CPU `infer.exe` 和同目录 CPU 版 ORT，不含模型。DirectML 属于可选包，不能只替换标准包里的 DLL。到模型中心的「推理运行时」页面，填入通过可信渠道独立获取的 **运行时 ZIP 本身** 的 SHA-256，选择内层 `directml-windows-x64-版本.zip`。不要填 GitHub 自动生成的外层 artifact 摘要。安装过程会运行包内程序进行探测，摘要不是作者签名。只导入已核实来源的包。
+
+- 安装后支持测试、修复同版、切换到已装旧版、卸载；目录中有未知文件时拒绝自动清理。设置位于 `%LOCALAPPDATA%/AnimationAgent/runtimes.json`，不跟随工程分享。
+- VITS 中文配音仍用 CPU。MODNet 可逐模型覆盖默认策略。要在允许混合执行的环境试用 DirectML，选「自动」并允许 CPU 回退。首版逐次生成 CPU 参考蒙版并对照，最大 Alpha 差大于 3 或加速路径失败时使用 CPU 结果，不能把单次加速内核耗时当作应用整体提速。
+- 严格 DirectML 不允许算子回落。Intel Arc 140T 上 MODNet 严格模式被 ORT 拒绝；混合运行成功，384×512 合成输入与 CPU 蒙版的最大 Alpha 差为 1（0–255）。探测到设备不代表能纯 GPU 运行所有模型。
+- `.github/workflows/build-runtime.yml` 手动触发，调用 `runtime-build-core.yml`。本地脚本 `.github/runtime.py` 在独立干净目录中构建，输出目录为 `dist`，不自动发布。离线模型测试见 `.github/check-runtime.py`。云端运行时目录和发布签名仍未接入。

@@ -139,7 +139,7 @@
 | SC01 | 图层选中、显隐和层级值 | 已实现 | 画布和图层列表双向选择并更新绘制顺序 | `components/SceneObjectList.vue` | [panels](../crates/app/src/desktop/panels.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | SC02 | 复制组合与删除引用 | 已实现 | 复制嵌套组后编辑副本不改变原组 | `components/SceneObjectList.vue` | [document](../crates/app/src/project/document.rs) · [tests/transforms](../crates/app/src/tests/transforms.rs) |
 | SC03 | 画布缩放、适配与平移 | 已实现 | 滚轮和按钮缩放，中键平移并复位 | `components/ZoomControls.vue` | [canvas](../crates/app/src/desktop/canvas.rs) |
-| SC04 | 对象拾取 | 部分实现 | 位图、矢量及直接遮罩按覆盖拾取；文字透明字间、组合自身遮罩和滤镜输出尚非逐像素。 | `composables/useScenePicking.ts` | [canvas](../crates/app/src/desktop/canvas.rs) |
+| SC04 | 对象拾取 | 部分实现 | 位图、矢量、文字透明像素、直接和组合遮罩参与拾取。未按任意 GPU 滤镜的最终像素拾取。 | `composables/useScenePicking.ts` | [canvas](../crates/app/src/desktop/canvas.rs) |
 | SC05 | 穿透管理 | 已实现 | 编辑态穿透列表支持选中、恢复及沿用原隐藏操作，不改变成片。 | `components/PassThroughPanel.vue` | [canvas](../crates/app/src/desktop/canvas.rs) |
 | SC06 | 组合锁定与深入选择 | 已实现 | 锁定组合后点击成员选择整组，Shift 点击深入；仅本次编辑有效。 | `types/sceneObject.ts` | [canvas](../crates/app/src/desktop/canvas.rs) · [panels](../crates/app/src/desktop/panels.rs) |
 | SC07 | 拖动、角点缩放、旋转及微调 | 已实现 | 核对父级旋转缩放后的方向键位移和角度吸附 | `core/SimpleGizmo.ts` | [canvas](../crates/app/src/desktop/canvas.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
@@ -161,7 +161,7 @@
 | 编号 | 功能 | 状态 | 当前边界或验收目标 | 上游 src | 本地实现、测试或落点 |
 | --- | --- | --- | --- | --- | --- |
 | TX01 | 文本、字体、粗斜体与对齐 | 已实现 | 验证系统字体、字号、字形及对齐 | `components/ObjectPropertiesPanel.vue` | [object](../crates/app/src/desktop/inspector/object.rs) · [typography](../crates/app/src/render/typography.rs) |
-| TX02 | 换行、竖排、字距与行高 | 部分实现 | 已测长中英混排换行，竖排按字素分隔；未对照上游竖排标点与列布局。 | `utils/textUtils.ts` | [typography](../crates/app/src/render/typography.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
+| TX02 | 换行、竖排、字距与行高 | 部分实现 | 按字素簇竖排，支持右起分列、显式/自动换列、字距和常用竖排标点。未做完整 OpenType 竖排字形及上游多字体对照。 | `utils/textUtils.ts` | [typography](../crates/app/src/render/typography.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | TX03 | 渐变文字和圆角底色 | 已实现 | 多色标和角度，底色含内边距、圆角与透明度 | `components/ObjectPropertiesPanel.vue` | [typography](../crates/app/src/render/typography.rs) · [frame](../crates/app/src/render/frame.rs) |
 | TX04 | 描边与投影 | 已实现 | 投影距离和模糊可调整，仅模糊阴影覆盖，实测文字与描边边缘。 | `components/ObjectPropertiesPanel.vue` | [typography](../crates/app/src/render/typography.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | TX05 | 常用字号预设 | 已实现 | 对象和文字动作可直接选择 12–144 常用字号，也可连续调整。 | `utils/textStylePresets.ts` | [object](../crates/app/src/desktop/inspector/object.rs) |
@@ -174,7 +174,7 @@
 | TX12 | 画面特效绑定目标与偏移 | 已实现 | 按绑定对象最终世界坐标和偏移定位，扣除相机中心，覆盖嵌套与运镜。 | `types/sceneObject.ts` | [frame](../crates/app/src/render/frame.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | TX13 | 画面光斑混合与衰减 | 已实现 | 新增 ADD、SCREEN 混合管线，GPU 验证线性、二次、平滑衰减。 | `utils/screenEffectRenderer.ts` | [render/scene.wgsl](../crates/app/src/render/scene.wgsl) · [frame](../crates/app/src/render/frame.rs) |
 | TX14 | 矩形与椭圆遮罩 | 已实现 | 编辑尺寸和目标，验证移动、叠加交集与回跳 | `core/maskRenderer.ts` | [object](../crates/app/src/desktop/inspector/object.rs) · [frame](../crates/app/src/render/frame.rs) · [tests/render](../crates/app/src/tests/render.rs) |
-| TX15 | 遮罩目标管理 | 部分实现 | 布景与动作排除无效、跨隔离组、自身和祖先目标，支持清理失效引用；运行时改组后的历史关系仍需对照。 | `components/animation-workbench/MaskTargetsSection.vue` | [object](../crates/app/src/desktop/inspector/object.rs) · [script](../crates/app/src/desktop/inspector/script.rs) |
+| TX15 | 遮罩目标管理 | 部分实现 | 布景和动作检查目标，运行时按当前层级重算有效性，跨隔离组暂时失效，回跳或同组后恢复；保留 XFL 遮罩层作用域。复杂历史仍需对照。 | `components/animation-workbench/MaskTargetsSection.vue` | [object](../crates/app/src/desktop/inspector/object.rs) · [script](../crates/app/src/desktop/inspector/script.rs) |
 | TX16 | 普通混合与正片叠底 | 已实现 | 核对半透明前景与彩色背景的混色 | `components/ExpressionEditorModal.vue` | [render](../crates/app/src/render/mod.rs) · [render/scene.wgsl](../crates/app/src/render/scene.wgsl) · [tests/render](../crates/app/src/tests/render.rs) |
 
 <a id="sb"></a>
@@ -206,7 +206,7 @@
 
 | 编号 | 功能 | 状态 | 当前边界或验收目标 | 上游 src | 本地实现、测试或落点 |
 | --- | --- | --- | --- | --- | --- |
-| AC01 | `set_scene_structure` | 部分实现 | 支持换父级、向已有组合成组及解组操作列表；尚缺动作内新建虚拟组合和复杂嵌套历史对照。 | `utils/setSceneStructureAction.ts` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
+| AC01 | `set_scene_structure` | 部分实现 | 支持换父级、已有组合成组解组、动作内新建临时组合和防循环检查。复杂嵌套历史仍需对照。 | `utils/setSceneStructureAction.ts` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | AC02 | `set_transform` | 已实现 | 设置位移、旋转、缩放、透明度后立即生效 | `components/ActionInspector.vue` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | AC03 | `set_visual` | 已实现 | 可编辑显隐、水平镜像及 zIndex。 | `components/ActionInspector.vue` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | AC04 | `set_lifecycle` | 已实现 | 检查出生、消失和段末自动退场 | `types/screenplay.ts` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
@@ -256,7 +256,7 @@
 | AN20 | 自定义预设保存与套用 | 已实现 | 限定当前角色子树，按别名、名称及回退名绑定 | `utils/presetAnimationMapper.ts` | [motion](../crates/app/src/desktop/motion/mod.rs) · [tests/project](../crates/app/src/tests/project.rs) |
 | AN21 | 预设缺失目标手动映射 | 已实现 | 缺失部件手动映射与覆盖确认。 | `components/animation-workbench/AnimationListPanel.vue` | [motion](../crates/app/src/desktop/motion/mod.rs) |
 | AN22 | 动画编辑草稿隔离 | 已实现 | 保存退出、放弃或继续编辑，草稿与已保存场景隔离。 | `components/animation-workbench/AnimationWorkbench.vue` | [motion](../crates/app/src/desktop/motion/mod.rs) · [document](../crates/app/src/project/document.rs) |
-| AN23 | 画布匹配轨道和回写当前帧 | 部分实现 | 画布匹配部件，仅回写已有帧位移；旋转缩放仍在轨道属性中编辑。 | `components/animation-workbench/AnimationWorkbench.vue` | [canvas](../crates/app/src/desktop/canvas.rs) · [tracks](../crates/app/src/desktop/motion/tracks.rs) |
+| AN23 | 画布匹配轨道和回写当前帧 | 部分实现 | 已有关键帧可在画布拖动位移、Alt 拖动旋转、Shift 拖动等比缩放。独立轴缩放仍用属性编辑。 | `components/animation-workbench/AnimationWorkbench.vue` | [canvas](../crates/app/src/desktop/canvas.rs) · [tracks](../crates/app/src/desktop/motion/tracks.rs) |
 | AN24 | 关键帧快捷键 | 已实现 | 标尺焦点内的关键帧快捷键。 | `components/animation-workbench/AnimationWorkbench.vue` | [tracks](../crates/app/src/desktop/motion/tracks.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
 
 <a id="fx"></a>
@@ -312,7 +312,7 @@
 | EX08 | 导出结果与重试 | 已实现 | 大小、帧数、耗时、效率与未完成项重试。 | `components/export/ExportResultDialog.vue` | [playback](../crates/app/src/desktop/playback.rs) |
 | EX09 | 快捷键与焦点保护 | 部分实现 | 输入焦点、跳帧框、组合键保护已增强；完整键盘和 IME 人工矩阵待测。 | `composables/useInteraction.ts` | [desktop](../crates/app/src/desktop/mod.rs) · [canvas](../crates/app/src/desktop/canvas.rs) |
 | EX10 | 面板缩放、折叠与全屏 | 部分实现 | 视图菜单可临时独占舞台并恢复原布局；仍需实机重启与多 DPI 验证。 | `components/SetupEditor.vue` | [布局与测试](../crates/app/src/desktop/workspace.rs) · [播放器](../crates/app/src/desktop/transport.rs) |
-| EX11 | 错误提示与恢复 | 部分实现 | 停靠面板可独立显示 Result 错误、复制详情并重开；未隔离 panic、进程崩溃或设备丢失。 | `components/common/ErrorBoundary.vue` | [通知](../crates/app/src/desktop/notices.rs) · [错误页](../crates/app/src/desktop/startup_view.rs) |
+| EX11 | 错误提示与恢复 | 部分实现 | 面板 Result 错误可重开；主编辑流程 panic 后停止写回，恢复中心提供校验快照与另存副本。进程强杀、驱动崩溃只能依靠已落盘快照，不承诺原地恢复 GPU。 | `components/common/ErrorBoundary.vue` | [通知](../crates/app/src/desktop/notices.rs) · [错误页](../crates/app/src/desktop/startup_view.rs) |
 | EX12 | 关于页面 | 已实现 | 帮助 → 关于可查看版本、直接引用与参考项目、许可及链接；安装版待复测（QA08）。 | `views/AboutPage.vue` | [关于窗口](../crates/app/src/desktop/menu.rs) |
 
 ## AnimationAgent 自有扩展
@@ -333,7 +333,7 @@
 | AA10 | PNG 单帧输出 | 已实现 | 从桌面保存当前帧，验证与预览的相机和时间一致。[菜单](../crates/app/src/desktop/panels.rs) |
 | AA11 | 特效插件 v1 / v2 / v3 | 已实现 | [接口和示例](effects/README.md)，支持节点分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、草稿与单节点实时预览、跨帧反馈异步预热、GPU 与磁盘检查点、独立节点尺寸、图前与图后对象采样、同帧循环检测、多输入无环图、插件 PNG、静态有界循环、1–8 遍滤镜、网格顶点位移与透明度、XML 变换、安装、停用、扫描、参数和依赖核对。保留旧轨道入口。 |
 | AA12 | Windows 安装包 | 已实现 | [NSIS 构建与隔离验证](../packaging/windows/README.md)，标准 Release，SP06 两版安装包均已验证双进程、离线重开和卸载保留；关联仅在隔离注册表验证。SP07 尚未重打包。 |
-| AA13 | 外部素材导入 | 部分实现 | [首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。复杂工程还原见 IM02b–d，不执行脚本。 |
+| AA13 | 外部素材导入 | 部分实现 | 新增单动画 Lottie 栅格化与 PSD 分组、像素蒙版，[首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。复杂工程还原见 IM02b–d，不执行脚本。 |
 | AA14 | 独立剧本工作台与工程导入 | 已实现 | [SP01–04](screenplay-workbench.md) 支持独立编辑、聊天、结构化创作、逐场采纳和导入 `.aaproj`。单向交接不代表工程已成功应用。 |
 | AA15 | 长篇小说取材与证据 | 已实现 | [SP05-R1](SP05.md#sp05-r1-验收记录) 已验证分章、局部检索、资料卡与分层摘要；真实 DLL 使用本机模拟服务。 |
 | AA16 | 章节编排与连载 | 已实现 | [SP07](screenplay-workbench.md#sp07-章节编排与连载) 支持五种模式、分集索引、摘要承接、进度与版本。时长按字数估算；[索引测试](../crates/screenplay/src/index_store/serial_tests.rs)和[工作台测试](../crates/screenplay/src/app/serial_view.rs)不代替跨集生成验收。 |

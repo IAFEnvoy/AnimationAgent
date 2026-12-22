@@ -19,6 +19,7 @@ mod notices;
 mod panels;
 mod playback;
 mod plugins;
+mod recovery;
 mod sharing;
 mod source_editor;
 mod stage_smoke;
@@ -174,6 +175,7 @@ struct Studio {
     edit: edit_tools::EditTools,
     tools: assist::Tools,
     notices: notices::Notices,
+    recovery: recovery::Center,
     taskbar: taskbar::Taskbar,
     batch_progress: Option<(Arc<AtomicU32>, u32)>,
     pending_http: Option<(PathBuf, u16)>,
@@ -237,7 +239,7 @@ struct Studio {
 }
 impl Studio {
     fn open(&mut self, path: &Path, new: bool) -> Result<()> {
-        self.doc.save()?;
+        self.save_with_recovery()?;
         if new {
             create(path)?
         }
@@ -275,6 +277,7 @@ impl Studio {
         self.clipboard = None;
         self.chat.attach(&doc.path);
         self.import_screenplay = None;
+        self.last_change = None;
         self.doc = doc;
         self.script_search.clear();
         self.layer_filter.clear();
@@ -889,12 +892,13 @@ impl Studio {
                 *timer = Instant::now();
             }
             if timer.elapsed().as_millis() > 450 {
-                self.doc.save()?;
+                *timer = Instant::now();
+                self.save_with_recovery()?;
                 self.last_change = None;
                 self.status = format!("已自动保存 {}", self.doc.path.display());
             } else {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(480));
+                self.checkpoint(false);
+                ui.ctx().request_repaint_after(Duration::from_millis(480));
             }
         }
         Ok(())
@@ -938,13 +942,35 @@ impl eframe::App for Studio {
                 std::thread::available_parallelism().map_or(0, usize::from)
             );
         }
+        if let Some(error) = &self.recovery.fault {
+            e::CentralPanel::default().show(ui, |ui| {
+                ui.heading("编辑器异常 · 已停止写回原工程");
+                ui.label("请在恢复中心生成副本后重启应用。");
+                ui.label(error);
+                if ui.button("复制详情").clicked() {
+                    ui.ctx().copy_text(error.clone());
+                }
+                if ui.button("恢复中心").clicked() {
+                    self.recovery.open = true;
+                }
+            });
+            self.recovery.show(ui.ctx());
+            return;
+        }
         let loading = self.poll_startup(ui);
+        if !self.smoke && (!loading || self.startup.as_ref().is_some_and(|s| s.failed())) {
+            self.recovery.show(ui.ctx());
+        }
         if loading && !(self.smoke && self.startup.as_ref().is_some_and(|s| s.failed())) {
             return;
         }
         if loading {
             // A startup smoke test may also capture the recovery screen.
-        } else if let Err(e) = self.work(ui, frame) {
+        } else if let Err(e) = self.guarded_work(ui, frame) {
+            if self.recovery.fault.is_some() {
+                ui.ctx().request_repaint();
+                return;
+            }
             assert!(!self.smoke, "桌面验证失败 {e:#}");
             self.status = format!("{e:#}");
             self.notices.error(&self.status);
@@ -953,6 +979,10 @@ impl eframe::App for Studio {
         }
         self.tools.windows(ui.ctx(), &self.doc.path);
         self.notices.show(ui.ctx(), &self.status);
+        if std::mem::take(&mut self.notices.recovery_requested) {
+            self.recovery.present();
+            ui.ctx().request_repaint();
+        }
         let progress = self
             .task
             .filter(|task| task.kind == TaskKind::Export)
@@ -1066,7 +1096,7 @@ impl eframe::App for Studio {
             && (self.source_editor.block_close()
                 || self.worker.is_some()
                 || self.chat.busy()
-                || self.doc.save().is_err())
+                || self.save_with_recovery().is_err())
         {
             ui.ctx().send_viewport_cmd(e::ViewportCommand::CancelClose);
             self.status = "任务未完成或保存冲突，暂无法关闭".into();

@@ -189,6 +189,7 @@ pub(super) fn edit_track(
             }
             let mut cut = None;
             if let Some(keys) = t["keyframes"].as_array_mut() {
+                let count = keys.len();
                 for (i, key) in keys.iter_mut().enumerate() {
                     ui.push_id(i, |ui| {
                         ui.horizontal(|ui| {
@@ -225,16 +226,9 @@ pub(super) fn edit_track(
                                     crate::inspector::vector::path(ui, &mut key["aaGuide"]);
                                 });
                             }
-                            check(ui, key, "aaHold", "保持到下一帧", false);
-                            if key["aaHold"] != true {
-                                if key["aaCurve"].is_array() {
-                                    if ui.button("移除自定义缓动曲线").clicked() {
-                                        key.as_object_mut().unwrap().remove("aaCurve");
-                                    }
-                                } else {
-                                    num(ui, key, "aaEase", "补间加速度", 0., -100., 100., 1.);
-                                }
-                            }
+                        }
+                        if i + 1 < count {
+                            crate::inspector::curve::editor(ui, key);
                         }
                         let mut split = key["out"].is_object();
                         if ui.checkbox(&mut split, "独立出帧").changed() {

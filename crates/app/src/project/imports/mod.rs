@@ -3,6 +3,7 @@ mod animate;
 mod atlas;
 mod bitmap;
 mod fla_data;
+mod lottie;
 mod psd;
 mod stage;
 pub(crate) mod svg;
@@ -50,8 +51,18 @@ pub struct Item {
     layer: Option<Layer>,
     pub origin: String,
 }
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Folder {
+    index: usize,
+    name: String,
+    alpha: f32,
+    visible: bool,
+    blend: String,
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Layer {
+    #[serde(default)]
+    folders: Vec<Folder>,
     document: usize,
     title: String,
     center: [f32; 2],
@@ -265,7 +276,8 @@ impl Batch {
             "swf" => self.swf(name, &bytes),
             "psd" => self.psd(name, &bytes),
             "svg" => self.svg(name, &bytes),
-            "json" => self.atlas(p, &bytes),
+            "json" => self.json_asset(p, &bytes),
+            "lottie" => self.dot_lottie(name, &bytes),
             _ => self.bitmap(name, &bytes),
         }
     }
@@ -427,9 +439,26 @@ impl Batch {
             }
             if place {
                 if let Some(l) = item.layer {
-                    let (group, children) = groups
-                        .entry(l.document)
-                        .or_insert_with(|| (doc.make("composite", &l.title), Vec::new()));
+                    let (children, indices) = groups.entry(l.document).or_insert_with(|| {
+                        (
+                            vec![doc.make("composite", &l.title)],
+                            HashMap::<usize, usize>::new(),
+                        )
+                    });
+                    let mut parent = 0;
+                    for folder in &l.folders {
+                        parent = *indices.entry(folder.index).or_insert_with(|| {
+                            let mut node = doc.make("composite", &folder.name);
+                            node["x"] = json!(0);
+                            node["y"] = json!(0);
+                            node["visible"] = json!(folder.visible);
+                            node["alpha"] = json!(folder.alpha);
+                            node["blendMode"] = json!(folder.blend);
+                            attach(&mut children[parent], &mut node);
+                            children.push(node);
+                            children.len() - 1
+                        });
+                    }
                     let [w, h] = item.frames[0].image.size;
                     o["width"] = json!(w);
                     o["height"] = json!(h);
@@ -438,24 +467,28 @@ impl Batch {
                     o["visible"] = json!(l.visible);
                     o["alpha"] = json!(l.alpha);
                     o["blendMode"] = json!(l.blend);
-                    o["parentId"] = group["id"].clone();
-                    o["zIndex"] = json!(children.len() + 1);
-                    for k in ["childIds", "renderChain"] {
-                        push(group, k, o["id"].clone());
-                    }
+                    attach(&mut children[parent], &mut o);
                     children.push(o);
                 } else {
                     doc.insert(o);
                 }
             }
         }
-        for (group, children) in groups.into_values() {
-            doc.insert(group);
+        for (nodes, _) in groups.into_values() {
+            let mut children = nodes.into_iter();
+            doc.insert(children.next().unwrap());
             for o in children {
                 push(&mut doc.scene_mut()["setup"], "objects", o);
             }
         }
         Ok(chosen.len())
+    }
+}
+fn attach(group: &mut V, child: &mut V) {
+    child["parentId"] = group["id"].clone();
+    child["zIndex"] = json!(group["childIds"].as_array().map_or(0, Vec::len) + 1);
+    for key in ["childIds", "renderChain"] {
+        push(group, key, child["id"].clone());
     }
 }
 fn stem_sequence(s: &str) -> String {

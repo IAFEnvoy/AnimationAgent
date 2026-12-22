@@ -216,7 +216,7 @@ fn failure(ui: &mut Ui, width: f32, error: Option<&str>) -> Action {
         .selectable(false),
     );
     ui.add_space(14.);
-    let inner_height = (ui.available_height() - 66.).clamp(0., ERROR_DETAILS_MAX_HEIGHT);
+    let inner_height = (ui.available_height() - 90.).clamp(0., ERROR_DETAILS_MAX_HEIGHT);
     let inner_width = (width - 28.).max(0.);
     let text = error_detail(error);
     let color = ui.visuals().text_color();
@@ -298,6 +298,9 @@ fn error_actions(ui: &mut Ui, width: f32) -> Action {
             )
             .clicked();
         action = resolve_action(retry, welcome, copy);
+    }
+    if ui.link("打开自动保存恢复中心").clicked() {
+        return Action::Recovery;
     }
     action
 }

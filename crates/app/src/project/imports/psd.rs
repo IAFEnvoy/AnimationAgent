@@ -48,10 +48,51 @@ struct Record {
     w: u32,
     h: u32,
     channels: Vec<(i16, usize)>,
-    blend: &'static str,
+    blend: [u8; 4],
+    clipped: bool,
+    smart: bool,
     alpha: f32,
     visible: bool,
-    group: bool,
+    group: u32,
+    mask: Option<Mask>,
+}
+struct Mask {
+    x: i64,
+    y: i64,
+    w: u32,
+    h: u32,
+    default: u8,
+    flags: u8,
+}
+impl Mask {
+    fn apply(&self, img: &mut RgbaImage, channel: &mut Reader) -> Result<()> {
+        if self.flags & 2 != 0 {
+            return Ok(());
+        }
+        let data = if self.w == 0 || self.h == 0 {
+            vec![]
+        } else {
+            size(self.w, self.h)?;
+            let mode = channel.short()?;
+            let mut lengths =
+                Reader(channel.take(if mode == 1 { self.h as usize * 2 } else { 0 })?);
+            channel.plane(self.w as usize, self.h as usize, mode, &mut lengths)?
+        };
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let (u, v) = (i64::from(x) - self.x, i64::from(y) - self.y);
+            let mut value =
+                if (0..i64::from(self.w)).contains(&u) && (0..i64::from(self.h)).contains(&v) {
+                    data[v as usize * self.w as usize + u as usize]
+                } else {
+                    self.default
+                };
+            if self.flags & 4 != 0 {
+                value = 255 - value;
+            }
+            p[3] = ((u16::from(p[3]) * u16::from(value) + 127) / 255) as u8;
+        }
+        Ok(())
+    }
 }
 fn record(r: &mut Reader) -> Result<Record> {
     let y = r.int()? as i32;
@@ -66,17 +107,33 @@ fn record(r: &mut Reader) -> Result<Record> {
         channels.push((r.short()? as i16, r.int()? as usize));
     }
     ensure!(r.take(4)? == b"8BIM", "PSD 图层签名无效");
-    let blend = if r.take(4)? == b"mul " {
-        "multiply"
-    } else {
-        "normal"
-    };
+    let mut blend = r.take(4)?.try_into()?;
     let alpha = r.byte()? as f32 / 255.;
-    r.byte()?;
+    let clipped = r.byte()? != 0;
+    let mut smart = false;
     let visible = r.byte()? & 2 == 0;
     r.byte()?;
     let mut extra = r.block()?;
-    extra.block()?;
+    let mut m = extra.block()?;
+    let mask = if m.0.is_empty() {
+        None
+    } else {
+        let top = i64::from(m.int()? as i32);
+        let left = i64::from(m.int()? as i32);
+        let mh = u32::try_from(i64::from(m.int()? as i32) - top)?;
+        let mw = u32::try_from(i64::from(m.int()? as i32) - left)?;
+        let default = m.byte()?;
+        let flags = m.byte()?;
+        let relative = flags & 1 != 0;
+        Some(Mask {
+            x: left - if relative { 0 } else { i64::from(x) },
+            y: top - if relative { 0 } else { i64::from(y) },
+            w: mw,
+            h: mh,
+            default,
+            flags,
+        })
+    };
     extra.block()?;
     let len = extra.byte()? as usize;
     let bytes = extra.take(len)?;
@@ -84,7 +141,7 @@ fn record(r: &mut Reader) -> Result<Record> {
         .map(str::to_owned)
         .unwrap_or_else(|_| encoding_rs::GBK.decode(bytes).0.into_owned());
     extra.take((3 - len % 4) % 4)?;
-    let mut group = false;
+    let mut group = 0;
     while extra.0.len() >= 12 {
         if extra.take(4)? != b"8BIM" {
             break;
@@ -105,8 +162,13 @@ fn record(r: &mut Reader) -> Result<Record> {
                 .to_owned();
         }
         if key == b"lsct" || key == b"lsdk" {
-            group = data.int()? != 0;
+            group = data.int()?;
+            // Photoshop stores the folder's actual blend key in the section divider.
+            if data.0.len() >= 8 && data.take(4)? == b"8BIM" {
+                blend = data.take(4)?.try_into()?;
+            }
         }
+        smart |= matches!(key, b"SoLd" | b"SoLE" | b"PlLd" | b"plLd");
         extra.take(odd)?;
     }
     Ok(Record {
@@ -117,10 +179,68 @@ fn record(r: &mut Reader) -> Result<Record> {
         h: h as u32,
         channels,
         blend,
+        clipped,
+        smart,
         alpha,
         visible,
         group,
+        mask,
     })
+}
+fn blend_mode(key: &[u8; 4], degraded: &mut std::collections::BTreeSet<String>) -> &'static str {
+    let label = match key {
+        b"norm" => return "normal",
+        b"mul " => return "multiply",
+        b"pass" => "穿透",
+        b"scrn" => "滤色",
+        b"over" => "叠加",
+        b"sLit" => "柔光",
+        b"hLit" => "强光",
+        b"dark" => "变暗",
+        b"lite" => "变亮",
+        b"div " => "颜色减淡",
+        b"idiv" => "颜色加深",
+        b"lddg" => "线性减淡",
+        b"lbrn" => "线性加深",
+        b"diff" => "差值",
+        b"smud" => "排除",
+        b"hue " => "色相",
+        b"sat " => "饱和度",
+        b"colr" => "颜色",
+        b"lum " => "明度",
+        _ => "未支持模式",
+    };
+    degraded.insert(format!(
+        "{label}（{}）",
+        String::from_utf8_lossy(key).escape_default()
+    ));
+    "normal"
+}
+
+// Keep only one base alpha plane, shared by all consecutive clipped siblings.
+struct ClipBase {
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    alpha: Vec<u8>,
+    visible: bool,
+    opacity: f32,
+}
+impl ClipBase {
+    fn apply(&self, img: &mut RgbaImage, x: i32, y: i32) {
+        let dx = i64::from(x) - i64::from(self.x);
+        let dy = i64::from(y) - i64::from(self.y);
+        for (u, v, p) in img.enumerate_pixels_mut() {
+            let (u, v) = (i64::from(u) + dx, i64::from(v) + dy);
+            p[3] = if (0..i64::from(self.w)).contains(&u) && (0..i64::from(self.h)).contains(&v) {
+                let a = self.alpha[v as usize * self.w as usize + u as usize];
+                ((u16::from(p[3]) * u16::from(a) + 127) / 255) as u8
+            } else {
+                0
+            };
+        }
+    }
 }
 impl Batch {
     pub(super) fn psd(&mut self, name: String, bytes: &[u8]) -> Result<()> {
@@ -139,6 +259,9 @@ impl Batch {
         r.block()?;
         let mut section = r.block()?;
         let start = self.items.len();
+        let mut degraded = std::collections::BTreeSet::new();
+        let (mut previews, mut missing, mut baked, mut orphan, mut clipped_groups) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
         if !section.0.is_empty() {
             let mut info = section.block()?;
             if !info.0.is_empty() {
@@ -147,14 +270,58 @@ impl Batch {
                 let layers = (0..count)
                     .map(|_| record(&mut info))
                     .collect::<Result<Vec<_>>>()?;
-                for layer in layers {
-                    let usable = !layer.group
+                // PSD records are bottom-up: bounding divider precedes children and folder metadata.
+                let mut stack = Vec::new();
+                let mut folders = HashMap::new();
+                for (index, layer) in layers.iter().enumerate() {
+                    match layer.group {
+                        3 => {
+                            ensure!(stack.len() < 32, "PSD 分组过深");
+                            stack.push(index);
+                        }
+                        1 | 2 => {
+                            if let Some(open) = stack.pop() {
+                                folders.insert(
+                                    open,
+                                    Folder {
+                                        index,
+                                        name: layer.name.chars().take(512).collect(),
+                                        alpha: layer.alpha,
+                                        visible: layer.visible,
+                                        blend: blend_mode(&layer.blend, &mut degraded).into(),
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut path = Vec::new();
+                let mut base: Option<ClipBase> = None;
+                let mut layers = layers.into_iter().enumerate().peekable();
+                while let Some((index, mut layer)) = layers.next() {
+                    if !layer.clipped || layer.group != 0 {
+                        base = None;
+                    }
+                    if layer.clipped && matches!(layer.group, 1 | 2) {
+                        clipped_groups += 1;
+                    }
+                    if let Some(folder) = folders.remove(&index) {
+                        path.push(folder);
+                    }
+                    if matches!(layer.group, 1 | 2) {
+                        path.pop();
+                    }
+                    let usable = layer.group == 0
                         && layer.w != 0
                         && layer.h != 0
                         && [0, 1, 2]
                             .iter()
                             .all(|id| layer.channels.iter().any(|(c, _)| c == id));
                     if !usable {
+                        if layer.smart && layer.group == 0 {
+                            missing += 1;
+                        }
                         for (_, len) in layer.channels {
                             info.take(len)?;
                         }
@@ -162,8 +329,13 @@ impl Batch {
                     }
                     size(layer.w, layer.h)?;
                     let mut img = RgbaImage::from_pixel(layer.w, layer.h, image::Rgba([255; 4]));
+                    let mut mask_data = None;
                     for (id, len) in layer.channels {
                         let mut c = Reader(info.take(len)?);
+                        if id == -2 {
+                            mask_data = Some(c);
+                            continue;
+                        }
                         if !(-1..=2).contains(&id) {
                             continue;
                         }
@@ -177,9 +349,44 @@ impl Batch {
                             p[channel] = x;
                         }
                     }
+                    if let (Some(mask), Some(mut data)) = (layer.mask, mask_data) {
+                        mask.apply(&mut img, &mut data)?;
+                    }
+                    if layer.clipped {
+                        if let Some(base) = &base {
+                            base.apply(&mut img, layer.x, layer.y);
+                            layer.visible &= base.visible;
+                            layer.alpha *= base.opacity;
+                            baked += 1;
+                        } else {
+                            // Don't expose the entire unclipped artwork on stage.
+                            layer.visible = false;
+                            orphan += 1;
+                        }
+                    } else if layers
+                        .peek()
+                        .is_some_and(|(_, next)| next.group == 0 && next.clipped)
+                    {
+                        base = Some(ClipBase {
+                            x: layer.x,
+                            y: layer.y,
+                            w: layer.w,
+                            h: layer.h,
+                            alpha: img.pixels().map(|p| p[3]).collect(),
+                            visible: layer.visible,
+                            opacity: layer.alpha,
+                        });
+                    }
                     let pic = self.png(img)?;
-                    self.still(layer.name, pic, "PSD 图层")?;
+                    let origin = if layer.smart {
+                        previews += 1;
+                        "PSD 智能对象预览"
+                    } else {
+                        "PSD 图层"
+                    };
+                    self.still(layer.name, pic, origin)?;
                     self.items.last_mut().unwrap().layer = Some(Layer {
+                        folders: path.clone(),
                         document: start,
                         title: name.clone(),
                         center: [
@@ -187,11 +394,40 @@ impl Batch {
                             layer.y as f32 + (layer.h as f32 - h as f32) / 2.,
                         ],
                         alpha: layer.alpha,
-                        blend: layer.blend.into(),
+                        blend: blend_mode(&layer.blend, &mut degraded).into(),
                         visible: layer.visible,
                     });
                 }
             }
+        }
+        if !degraded.is_empty() {
+            self.notices.push(format!(
+                "PSD：引擎不支持 {}，已降级为正常混合。",
+                degraded.into_iter().collect::<Vec<_>>().join("、")
+            ));
+        }
+        if previews > 0 {
+            self.notices.push(format!(
+                "PSD：{previews} 个智能对象使用内置像素预览，不保留可编辑源或外部链接。"
+            ));
+        }
+        if missing > 0 {
+            self.notices.push(format!(
+                "PSD：{missing} 个智能对象缺少可用 RGB 预览，已跳过独立图层。"
+            ));
+        }
+        if baked > 0 {
+            self.notices.push(format!("PSD：{baked} 个剪贴层已按基底透明度静态烘入，半透明边缘及混合效果可能有差异，移动后不会重新剪贴。"));
+        }
+        if orphan > 0 {
+            self.notices.push(format!(
+                "PSD：{orphan} 个剪贴层缺少同组像素基底，已保留原图并默认隐藏。"
+            ));
+        }
+        if clipped_groups > 0 {
+            self.notices.push(format!(
+                "PSD：{clipped_groups} 个剪贴组不支持组级剪贴，已按普通分组导入。"
+            ));
         }
         if self.items.len() == start {
             let mode = r.short()?;
@@ -210,7 +446,7 @@ impl Batch {
             let pic = self.png(img)?;
             self.still(name, pic, "PSD 合成图")?;
         } else {
-            self.notices.push("PSD 保留像素层、位置、透明度、可见性和正片叠底。分组拍平，蒙版、图层样式及其他混合模式未还原。".into());
+            self.notices.push("PSD 保留像素层、位置、透明度、可见性和正片叠底。分组保留，像素层用户蒙版烘入透明度；组蒙版、矢量蒙版、羽化及图层样式未还原。".into());
         }
         Ok(())
     }

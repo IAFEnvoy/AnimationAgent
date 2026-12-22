@@ -116,6 +116,72 @@ fn container<'a>(o: &'a V, map: &HashMap<&'a str, &'a V>) -> &'a str {
     }
     ""
 }
+fn valid_mask_target<'a>(
+    objects: &[V],
+    map: &HashMap<&'a str, &'a V>,
+    mask: &'a V,
+    target: &'a V,
+) -> bool {
+    // XFL contours live inside a mask layer (possibly in nested symbols).
+    // The layer clips its siblings, so compare its outer pass with the target's.
+    // A detached contour must not inherit its former layer's scope.
+    let group = st(mask, "aaMaskGroup");
+    let source = map
+        .get(group)
+        .copied()
+        .filter(|layer| layer["type"] == "composite" && within(objects, mask, group))
+        .unwrap_or(mask);
+    let id = st(target, "id");
+    !id.is_empty()
+        && !matches!(st(target, "type"), "light" | "audio" | "mask" | "camera")
+        && container(source, map) == container(target, map)
+        && !within(objects, mask, id)
+        && !within(objects, target, st(mask, "id"))
+}
+#[test]
+fn xfl_contours_clip_sibling_layers_only_in_their_current_pass() {
+    let mut objects = vec![
+        json!({"id":"mask-layer","type":"composite","compositeMode":"entity"}),
+        json!({"id":"symbol","type":"composite","compositeMode":"entity","parentId":"mask-layer"}),
+        json!({"id":"part","type":"mask","parentId":"symbol","aaMaskGroup":"mask-layer"}),
+        json!({"id":"content","type":"composite","compositeMode":"entity"}),
+        json!({"id":"other","type":"composite","compositeMode":"entity"}),
+    ];
+    for (part_parent, target_parent, valid) in [
+        ("symbol", "", true),
+        ("symbol", "other", false),
+        ("other", "", false),
+        ("mask-layer", "", true),
+    ] {
+        objects[2]["parentId"] = json!(part_parent);
+        objects[3]["parentId"] = json!(target_parent);
+        let map = objects.iter().map(|o| (st(o, "id"), o)).collect();
+        assert_eq!(
+            valid_mask_target(&objects, &map, &objects[2], &objects[3]),
+            valid
+        );
+        assert!(!valid_mask_target(&objects, &map, &objects[2], &objects[0]));
+    }
+}
+#[test]
+fn masks_follow_current_hierarchy() {
+    let scene = json!({"setup":{"objects":[
+        {"id":"g","type":"composite","compositeMode":"entity"},
+        {"id":"m","type":"mask","targetIds":["t"]},
+        {"id":"t","type":"text"}]},"script":[
+        {"type":"action","duration":500,"actions":[]},
+        {"type":"action","duration":500,"actions":[{"type":"set_scene_structure","params":{"operations":[{"kind":"reparent","objectIds":["t"],"parentId":"g"}]}}]},
+        {"type":"action","duration":500,"actions":[{"type":"set_scene_structure","params":{"operations":[{"kind":"reparent","objectIds":["m"],"parentId":"g"}]}}]}
+    ]});
+    for (time, valid) in [(100., true), (600., false), (1100., true), (600., false)] {
+        let frame =
+            crate::timeline::evaluate(std::path::Path::new("."), &V::Null, &scene, time, false);
+        let objects = &frame.objects;
+        let map: HashMap<_, _> = objects.iter().map(|o| (st(o, "id"), o)).collect();
+        assert_eq!(map["m"]["targetIds"], json!(["t"]));
+        assert_eq!(valid_mask_target(objects, &map, map["m"], map["t"]), valid);
+    }
+}
 fn footprint(item: &Item) -> [f32; 2] {
     let e = item[7];
     match item[5][0] as i32 {
@@ -353,6 +419,24 @@ impl Renderer {
         let mut clip_pixels = Vec::new();
         let mut clip_offsets = HashMap::new();
         let mut hit_masks = HashMap::new();
+        // Resolve links once per evaluated frame. A later reparent can make a link valid again.
+        let active_masks: Vec<_> = f
+            .objects
+            .iter()
+            .filter(|a| a["type"] == "mask" && a["visible"] != false && a["spawned"] != false)
+            .filter_map(|a| {
+                let targets: Vec<_> = arr(a, "targetIds")
+                    .iter()
+                    .filter_map(|id| {
+                        let id = id.as_str()?;
+                        let target = *map.get(id)?;
+                        valid_mask_target(&f.objects, &map, a, target)
+                            .then(|| (container(target, &map), id))
+                    })
+                    .collect();
+                (!targets.is_empty()).then_some((a, targets))
+            })
+            .collect();
         for o in list {
             let kind = st(o, "type");
             if o["visible"] == false
@@ -503,17 +587,13 @@ impl Renderer {
             tint[3] = n(o, "alpha", 1.) * alpha;
             let start = masks.len();
             let mut groups = std::collections::BTreeMap::<&str, Vec<&V>>::new();
-            for a in f.objects.iter().filter(|a| {
-                a["type"] == "mask"
-                    && a["visible"] != false
-                    && a["spawned"] != false
-                    && arr(a, "targetIds").iter().any(|id| {
-                        id.as_str().is_some_and(|k| {
-                            map.get(k).is_some_and(|v| container(v, &map) == owner)
-                                && within(&f.objects, o, k)
-                        })
-                    })
-            }) {
+            for (a, targets) in &active_masks {
+                if !targets
+                    .iter()
+                    .any(|(scope, id)| *scope == owner && within(&f.objects, o, id))
+                {
+                    continue;
+                }
                 let group = st(a, "aaMaskGroup");
                 let id = if group.is_empty() { st(a, "id") } else { group };
                 groups.entry(id).or_default().push(a);
@@ -573,7 +653,7 @@ impl Renderer {
                     ));
                     masks.push([[inv.0, inv.1, inv.2, kind], [inv.3, inv.4, inv.5, 0.]]);
                 }
-                if !parts.is_empty() {
+                if !parts.is_empty() || group[0]["aaMaskGroup"].is_string() {
                     hit_clips.push(parts);
                 }
                 let count = masks.len() - header - 1;
@@ -844,6 +924,20 @@ impl Renderer {
             batches.entry(owner).or_default().push(items.len());
             items.push(item);
             textures.push(input);
+            // Entities are emitted after their descendants. Their clips are in stage space.
+            if kind == "composite" && (!hit_clips.is_empty() || tint[3] <= 0.) {
+                for hit in &mut self.hits {
+                    if map
+                        .get(hit.id.as_str())
+                        .is_some_and(|child| within(&f.objects, child, st(o, "id")))
+                    {
+                        hit.clips.extend(hit_clips.iter().cloned());
+                        if tint[3] <= 0. {
+                            hit.clips.push(Vec::new());
+                        }
+                    }
+                }
+            }
             if kind != "composite"
                 && tint[3] > 0.
                 && !o["_ghost"].is_string()

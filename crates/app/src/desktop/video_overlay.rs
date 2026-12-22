@@ -222,6 +222,7 @@ impl Studio {
                         if v["kind"] == "image" {
                             pick_image(ui, v, self.doc.root())?;
                         } else {
+                            super::inspector::font_picker(ui, v);
                             let mut text =
                                 v["text"].as_str().unwrap_or("AnimationAgent").to_owned();
                             if ui

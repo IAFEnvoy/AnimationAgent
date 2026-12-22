@@ -62,6 +62,10 @@ async def exercise(root, kind, live):
                         scene = (await call(session,'list_scenes'))['episodes'][0]['scenes'][0]['id']
                         snap = await call(session,'read_scene',scene=scene)
                         data = dict(scene=scene,revision=snap['revision'],commands=[dict(op='title',text='HTTP 测试')])
+                        preview = await call(session, 'preview_commands', **data)
+                        assert preview['quality']['layout_samples'] == 9 and preview['changes']
+                        assert await call(session, 'read_scene', scene=scene) == snap
+                        assert path.read_bytes() == original
                         await call(session,'apply_commands',**data)
                         assert (await call(session,'read_scene',scene=scene))['scene']['title']=='HTTP 测试'
                         assert field(await session.call_tool('apply_commands',data),'is_error','isError')

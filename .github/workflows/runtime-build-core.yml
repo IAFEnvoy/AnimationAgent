@@ -1,0 +1,32 @@
+name: Runtime build core
+on:
+  workflow_call:
+    inputs:
+      backend: {description: "Runtime backend (cpu, directml, or all)", type: string, required: true}
+      platform: {description: "Target platform (windows-x64)", type: string, required: true}
+      version: {description: "Runtime package version (major.minor.patch)", type: string, required: true}
+      symbols: {description: "Include separate PDB debug symbols", type: boolean, default: false}
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: ${{ fromJSON(inputs.backend == 'all' && '["cpu","directml"]' || inputs.backend == 'cpu' && '["cpu"]' || '["directml"]') }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python .github/runtime.py
+        env:
+          BACKEND: ${{ matrix.backend }}
+          PLATFORM: ${{ inputs.platform }}
+          AA_RUNTIME_VERSION: ${{ inputs.version }}
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ inputs.symbols && '1' || '0' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: runtime-${{ matrix.backend }}-${{ inputs.platform }}-${{ inputs.version }}
+          path: dist/*
+          if-no-files-found: error

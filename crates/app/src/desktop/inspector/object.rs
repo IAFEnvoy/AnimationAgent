@@ -165,7 +165,7 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                     );
                     num(ui, o, "revealSpeed", "字 / 秒", 10., 1., 100., 1.);
                     ui.collapsing("字体和样式", |ui| {
-                text(ui, o, "fontFamily", "系统字体名称", false);
+                super::font_picker(ui, o);
                 check(ui,o,"wordWrap","自动换行",true);
                 num(ui,o,"letterSpacing","字距",0.,-10.,50.,0.2);
                 num(ui,o,"lineHeight","行高",n(o,"fontSize",48.)*1.2,1.,600.,1.);

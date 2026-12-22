@@ -377,8 +377,10 @@ impl Command {
                 }
             }
             Self::Save => {
-                app.doc.convert()?;
-                app.doc.save()?;
+                if !app.doc.dirty() {
+                    app.doc.convert()?;
+                }
+                app.save_with_recovery()?;
                 app.status = format!("已保存 {}", app.doc.path.display());
             }
             Self::Undo | Self::Redo => {

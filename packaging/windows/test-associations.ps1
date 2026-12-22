@@ -37,9 +37,27 @@ try {
     $prefs.SetValue('Associate.aaproj',0)
     $prefs.Close()
     Set-Content "$dest\aa_screenplay.exe" 'legacy'
+    $legacy = "$dest\effects\org.animationagent.example.softlight-1.0.0"
+    New-Item -ItemType Directory -Path $legacy,"$dest\examples" | Out-Null
+    Copy-Item "$PSScriptRoot\..\..\effects\soft_light\*" $legacy
+    Set-Content "$dest\animation-agent.exe" 'test'
+    Set-Content "$dest\examples\feedback.aaproj" 'edited'
+    New-Item -ItemType Directory -Path "$dest\docs\effects" | Out-Null
+    Copy-Item "$PSScriptRoot\..\..\crates\app\src\render\plugin.wgsl" "$dest\docs\effects\host.wgsl"
+    Set-Content "$dest\docs\TODO.md" 'my notes'
     Set-Content "$dest\aa_infer.exe" 'legacy'
     Run $installer "/S /D=$dest"
     if (Test-Path -LiteralPath "$dest\aa_screenplay.exe","$dest\aa_infer.exe" | Where-Object { $_ }) { throw 'Legacy executables left on upgrade' }
+    if ((Test-Path -LiteralPath "$dest\docs\effects") -or (Get-Content "$dest\docs\TODO.md") -ne 'my notes') { throw 'Legacy docs retirement failed' }
+    if (Test-Path -LiteralPath $legacy) { throw 'Old plug-in was not retired' }
+    if ((Get-Content "$dest\examples\feedback.aaproj") -ne 'edited') { throw 'Edited example lost' }
+    New-Item -ItemType Directory -Path $legacy | Out-Null
+    Copy-Item "$PSScriptRoot\..\..\effects\soft_light\*" $legacy
+    Set-Content "$legacy\effect.wgsl" 'edited'
+    Run $installer "/S /D=$dest"
+    if (!(Test-Path -LiteralPath "$legacy\effect.xml") -or (Get-Content "$legacy\effect.wgsl") -ne 'edited') {
+        throw 'Edited plug-in must keep both its shader and descriptor'
+    }
     Expect .aaproj '' $null
     Expect .anime '' $null
     Expect '.anime\OpenWithProgids' AnimationAgent.Legacy ''

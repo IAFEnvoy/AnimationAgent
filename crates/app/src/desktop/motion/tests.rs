@@ -174,3 +174,32 @@ fn shared_clock_steps_and_subset_follows_track_reordering() {
     ruler.step(-100., 90.);
     assert_eq!(ruler.time, 0.);
 }
+
+#[test]
+fn motion_json_roundtrip_rebinds_named_parts_and_preserves_curve() -> anyhow::Result<()> {
+    let d = document();
+    let mut anim = d.objs()[0]["animations"]["move"].clone();
+    anim["tracks"][0]["targetObjectId"] = json!("hand");
+    anim["tracks"][0]["keyframes"][0]["aaCurve"] = json!([[0, 0], [0.4, 0], [0.6, 1], [1, 1]]);
+    let p = preset(d.objs(), "root", &anim)?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("move.json");
+    library::write(&path, &p)?;
+    let loaded = library::read(&path)?;
+    assert_ne!(loaded["id"], p["id"]);
+    let mut objects = d.objs().to_vec();
+    objects[1]["id"] = json!("new-hand");
+    let bound = bind(&objects, "root", &loaded)?;
+    let track = arr(&bound, "tracks")
+        .iter()
+        .find(|v| v["targetObjectId"] == "new-hand")
+        .unwrap();
+    assert_eq!(track["keyframes"], anim["tracks"][0]["keyframes"]);
+    assert!(library::write(&path, &json!({})).is_err());
+    assert!(library::read(&path).is_ok());
+    let mut invalid = p;
+    invalid["targetTracks"][0]["targetKey"] = json!("missing");
+    std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+    assert!(library::read(&path).is_err());
+    Ok(())
+}

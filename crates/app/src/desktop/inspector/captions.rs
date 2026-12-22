@@ -29,7 +29,7 @@ fn presets() -> [(&'static str, V); 7] {
 
 fn controls(ui: &mut Ui, v: &mut V) {
     ui.collapsing("文字与排版", |ui| {
-        text(ui, v, "fontFamily", "系统字体名称（留空自动选择）", false);
+        super::font_picker(ui, v);
         ui.horizontal_wrapped(|ui| {
             num(ui, v, "fontSize", "字号", 44., 12., 110., 1.);
             choice(

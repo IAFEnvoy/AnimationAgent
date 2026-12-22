@@ -1,5 +1,6 @@
 pub(in crate::desktop) mod action_controls;
 pub(crate) mod captions;
+pub(crate) mod curve;
 mod object;
 pub(crate) mod vector;
 pub use object::object_panel;
@@ -16,6 +17,33 @@ use egui::{ComboBox, DragValue, TextEdit, Ui};
 pub use script::script_panel;
 pub(super) mod sidebar;
 use serde_json::{Value as V, json};
+pub(super) fn font_picker(ui: &mut Ui, o: &mut V) {
+    let mut name = st(o, "fontFamily").to_owned();
+    let fonts = [
+        ("", "自动选择"),
+        ("LXGW WenKai", "霞鹜文楷"),
+        ("Ma Shan Zheng", "马善政楷书"),
+        ("ZCOOL QingKe HuangYou", "站酷庆科黄油体"),
+        ("Noto Sans SC", "思源黑体（系统优先）"),
+        ("Noto Serif SC", "思源宋体（系统优先）"),
+    ];
+    let label = fonts
+        .iter()
+        .find(|(family, _)| *family == name)
+        .map_or("自定义", |(_, label)| *label);
+    ComboBox::from_id_salt(ui.next_auto_id())
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (family, label) in fonts {
+                ui.selectable_value(&mut name, family.to_owned(), label);
+            }
+        });
+    if name != st(o, "fontFamily") {
+        o["fontFamily"] = json!(name);
+    }
+    text(ui, o, "fontFamily", "字体名称（可手动输入）", false);
+}
+
 pub(crate) fn text(ui: &mut Ui, o: &mut V, k: &str, label: &str, multi: bool) -> bool {
     ui.label(label);
     let mut v = st(o, k).to_string();

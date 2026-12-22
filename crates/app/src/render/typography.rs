@@ -6,20 +6,137 @@ pub(super) struct Typography {
     pub(super) system: FontSystem,
     pub(super) cache: SwashCache,
 }
+pub(super) fn font_system() -> FontSystem {
+    let mut system = FontSystem::new();
+    let Ok(exe) = std::env::current_exe() else {
+        return system;
+    };
+    let Some(dir) = exe.parent() else {
+        return system;
+    };
+    let mut fonts = dir.join("fonts");
+    if !fonts.is_dir()
+        && let Some(target) = dir.ancestors().take(3).find(|p| p.ends_with("target"))
+    {
+        fonts = target.join("../fonts");
+    }
+    for name in ["LXGWWenKai", "MaShanZheng", "ZCOOLQingKeHuangYou"] {
+        let _ = system
+            .db_mut()
+            .load_font_file(fonts.join(format!("{name}-Regular.ttf")));
+    }
+    system
+}
+
+fn vertical_columns(content: &str, rows: usize, limit: usize) -> Vec<String> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut columns = vec![String::new()];
+    let mut row = 0;
+    for g in content.graphemes(true) {
+        let newline = matches!(g, "\r" | "\n" | "\r\n");
+        if newline || row == rows {
+            if columns.len() >= limit {
+                break;
+            }
+            columns.push(String::new());
+            row = 0;
+            if newline {
+                continue;
+            }
+        }
+        let col = columns.last_mut().unwrap();
+        if row > 0 {
+            col.push('\n');
+        }
+        col.push_str(match g {
+            "（" => "︵",
+            "）" => "︶",
+            "「" => "﹁",
+            "」" => "﹂",
+            "『" => "﹃",
+            "』" => "﹄",
+            "【" => "︻",
+            "】" => "︼",
+            "《" => "︽",
+            "》" => "︾",
+            "…" => "︙",
+            "—" => "︱",
+            _ => g,
+        });
+        row += 1;
+    }
+    columns
+}
 impl Typography {
     pub(super) fn draw(&mut self, o: &V, content: &str) -> RgbaImage {
         let w = n(o, "width", 1000.).clamp(1., 4096.) as u32;
         let h = n(o, "height", 150.).clamp(1., 4096.) as u32;
         let size = n(o, "fontSize", 48.).clamp(1., 500.);
+        if o["writingMode"] == "vertical" {
+            let pitch = n(o, "lineHeight", size * 1.2).round().clamp(1., 4096.) as u32;
+            let step = (size + n(o, "letterSpacing", 0.)).clamp(1., 4096.);
+            let rows = if o["wordWrap"] == false {
+                usize::MAX
+            } else {
+                ((h as f32 / step).floor() as usize).max(1)
+            };
+            let columns = vertical_columns(content, rows, w.div_ceil(pitch) as usize);
+            let width = columns.len() as i64 * pitch as i64;
+            let left = match st(o, "align") {
+                "left" => 0,
+                "right" => w as i64 - width,
+                _ => (w as i64 - width) / 2,
+            };
+            let mut style = o.clone();
+            style["writingMode"] = json!("horizontal");
+            style["width"] = json!(pitch);
+            style["lineHeight"] = json!(step);
+            style["letterSpacing"] = json!(0);
+            style["wordWrap"] = json!(false);
+            style["align"] = json!("center");
+            style["_column"] = json!(true);
+            let mut image = RgbaImage::new(w, h);
+            for (i, column) in columns.iter().rev().enumerate() {
+                if !column.is_empty() {
+                    image::imageops::overlay(
+                        &mut image,
+                        &self.draw(&style, column),
+                        left + i as i64 * pitch as i64,
+                        0,
+                    );
+                }
+            }
+            return image;
+        }
+        let available = |name: &str| {
+            self.system
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(n, _)| n == name))
+        };
+        let family = match st(o, "fontFamily") {
+            "" => Family::SansSerif,
+            "Noto Sans SC" if !available("Noto Sans SC") => {
+                if available("Microsoft YaHei") {
+                    Family::Name("Microsoft YaHei")
+                } else {
+                    Family::SansSerif
+                }
+            }
+            "Noto Serif SC" if !available("Noto Serif SC") => {
+                if available("SimSun") {
+                    Family::Name("SimSun")
+                } else {
+                    Family::Serif
+                }
+            }
+            name => Family::Name(name),
+        };
         let mut buf = Buffer::new(
             &mut self.system,
             Metrics::new(size, n(o, "lineHeight", size * 1.2).max(1.)),
         );
         buf.set_size(&mut self.system, Some(w as f32), Some(h as f32));
-        let family = match st(o, "fontFamily") {
-            "" => Family::SansSerif,
-            name => Family::Name(name),
-        };
         if o["wordWrap"] == false {
             buf.set_wrap(&mut self.system, cosmic_text::Wrap::None);
         }
@@ -54,7 +171,11 @@ impl Typography {
             .last()
             .map(|r| r.line_top + r.line_height)
             .unwrap_or(0.);
-        let offset = ((h as f32 - height) / 2.).max(0.) as i32;
+        let offset = if o["_column"] == true {
+            0
+        } else {
+            ((h as f32 - height) / 2.).max(0.) as i32
+        };
         let mut out = RgbaImage::new(w, h);
         let border = n(o, "strokeThickness", 0.).clamp(0., 10.) as i32;
         let mut passes = vec![];
@@ -157,6 +278,28 @@ impl Typography {
     }
 }
 #[test]
+fn bundled_fonts_render_distinct_chinese_text() {
+    let mut t = Typography {
+        system: font_system(),
+        cache: SwashCache::new(),
+    };
+    let mut images = Vec::new();
+    for name in ["LXGW WenKai", "Ma Shan Zheng", "ZCOOL QingKe HuangYou"] {
+        assert!(
+            t.system
+                .db()
+                .faces()
+                .any(|f| f.families.iter().any(|(n, _)| n == name)),
+            "{name}"
+        );
+        let img = t.draw(&json!({"fontFamily": name, "color":"#ffffff"}), "动画字幕");
+        assert!(img.pixels().any(|p| p[3] > 0));
+        assert!(!images.contains(&img));
+        images.push(img);
+    }
+}
+
+#[test]
 fn audit_multilingual_text_shadow_and_wrap() {
     let mut t = Typography {
         system: FontSystem::new(),
@@ -172,4 +315,32 @@ fn audit_multilingual_text_shadow_and_wrap() {
     let wrapped = t.draw(&o, &"混排 English 123 ".repeat(150));
     assert_eq!(wrapped.dimensions(), (320, 180));
     assert!(coverage(&wrapped) > 0);
+}
+
+#[test]
+fn vertical_wrap_and_text_picking() {
+    assert_eq!(
+        vertical_columns("（👩‍🚀e\u{301}）\r\nX", 2, 3),
+        ["︵\n👩‍🚀", "e\u{301}\n︶", "X"]
+    );
+    assert_eq!(
+        vertical_columns("AB\n\nC", usize::MAX, 3),
+        ["A\nB", "", "C"]
+    );
+    let style = json!({"writingMode":"vertical","width":120,"height":64,"fontSize":24,"lineHeight":40,"letterSpacing":8,"color":"#ffffff","align":"right"});
+    let img = text_image(&style, "ABA");
+    let hit = Hit {
+        id: "t".into(),
+        transform: Aff(1., 0., 0., 0., 1., 0.),
+        parent: Aff(1., 0., 0., 0., 1., 0.),
+        alpha: transform::AlphaMap::from_image(&img),
+        clips: vec![],
+    };
+    assert!(!hit.covers(-0.4, 0.));
+    for start in [40, 80] {
+        assert!(img.enumerate_pixels().any(|(x, y, p)| x >= start
+            && x < start + 40
+            && p[3] > 0
+            && hit.covers((x as f32 + 0.5) / 120. - 0.5, (y as f32 + 0.5) / 64. - 0.5)));
+    }
 }

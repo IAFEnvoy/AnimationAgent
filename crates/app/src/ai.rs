@@ -1,3 +1,4 @@
+pub mod runtime;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +21,17 @@ pub struct Asset {
     pub sha256: String,
 }
 #[derive(Clone, Deserialize)]
+pub struct Variant {
+    pub format: String,
+    pub precision: String,
+    pub shape: String,
+    pub preprocessing: String,
+    pub providers: Vec<String>,
+}
+#[derive(Clone, Deserialize)]
 pub struct Model {
+    #[serde(default)]
+    pub variants: Vec<Variant>,
     pub repo: String,
     pub revision: String,
     pub name: String,
@@ -85,6 +96,16 @@ fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 impl Model {
+    pub fn supports_dml(&self) -> bool {
+        self.adapter == "modnet"
+            && self.variants.iter().any(|v| {
+                v.format == "onnx"
+                    && v.precision == "fp32"
+                    && v.shape == "dynamic-32"
+                    && v.preprocessing == "modnet-rgb"
+                    && v.providers.iter().any(|p| p == "directml")
+            })
+    }
     pub fn dir(&self) -> Result<PathBuf> {
         Ok(
             PathBuf::from(std::env::var_os("LOCALAPPDATA").context("缺少用户目录")?)
@@ -236,9 +257,8 @@ async fn execute(
     } else {
         folder
     };
-    let mut cmd = tokio::process::Command::new(
-        folder.join(format!("infer{}", std::env::consts::EXE_SUFFIX)),
-    );
+    let mut cmd =
+        tokio::process::Command::new(folder.join(format!("infer{}", std::env::consts::EXE_SUFFIX)));
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     let mut child = cmd

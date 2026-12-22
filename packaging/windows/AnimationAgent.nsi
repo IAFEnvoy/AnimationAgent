@@ -63,6 +63,14 @@ Section "AnimationAgent"
   Delete "$INSTDIR\aa_editor.dll"
   ReadRegStr $0 HKCU "${UNKEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
+    InitPluginsDir
+    File /oname=$PLUGINSDIR\retire.ps1 "${__FILEDIR__}\retire.ps1"
+    File /oname=$PLUGINSDIR\retired.csv "${__FILEDIR__}\retired.csv"
+    nsExec::ExecToLog /TIMEOUT=15000 '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File "$PLUGINSDIR\retire.ps1" -InstallDir "$INSTDIR"'
+    Pop $1
+    ${If} $1 != 0
+      DetailPrint "Legacy files retained (cleanup unavailable: $1)"
+    ${EndIf}
     Delete "$INSTDIR\aa_screenplay.exe"
     Delete "$INSTDIR\aa_infer.exe"
   ${EndIf}

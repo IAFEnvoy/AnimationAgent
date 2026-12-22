@@ -172,7 +172,29 @@ impl Row {
 enum Update {
     Tick,
     Delta(Event),
-    End(Result<Vec<Reply>>),
+    End(Result<Proposal>),
+}
+struct Proposal {
+    path: std::path::PathBuf,
+    replies: Vec<Reply>,
+    previews: Vec<V>,
+}
+impl Proposal {
+    fn prepare(path: std::path::PathBuf, replies: Vec<Reply>) -> Result<Self> {
+        let previews = replies
+            .iter()
+            .filter_map(|r| r.change.as_ref())
+            .map(|(old, new)| {
+                ensure!(id(old)? == id(new)?, "返回了不同场景");
+                crate::mcp::quality::preview(old, new)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            path,
+            replies,
+            previews,
+        })
+    }
 }
 #[derive(Default)]
 pub(super) struct Chat {
@@ -182,6 +204,7 @@ pub(super) struct Chat {
     sessions: Vec<Session>,
     active: usize,
     rx: Option<mpsc::Receiver<Update>>,
+    proposal: Option<Proposal>,
     error: String,
     config_error: String,
 }
@@ -193,9 +216,10 @@ impl Chat {
         self.settings.is_some()
     }
     pub fn busy(&self) -> bool {
-        self.rx.is_some()
+        self.rx.is_some() || self.proposal.is_some()
     }
     pub fn init(&mut self) {
+        self.proposal = None;
         self.store = Default::default();
         self.settings = None;
         self.sessions = vec![Session::default()];
@@ -216,28 +240,54 @@ impl Chat {
     fn current(&mut self) -> &mut Session {
         &mut self.sessions[self.active]
     }
-    fn finish(&mut self, result: Result<Vec<Reply>>, doc: &mut Document) -> Result<usize> {
+    fn finish(&mut self, result: Result<Proposal>, doc: &mut Document) -> Result<()> {
         for row in &mut self.current().turns.last_mut().unwrap().replies {
             row.clear_question();
         }
-        let replies = result?;
+        let proposal = result?;
+        ensure!(proposal.path == doc.path, "工程已改变");
+        let replies = &proposal.replies;
         let s = self.current();
         let t = s.turns.last_mut().unwrap();
         ensure!(replies.len() == t.replies.len(), "返回的场景数不匹配");
-        for (row, r) in t.replies.iter().zip(&replies) {
+        for (row, r) in t.replies.iter().zip(replies) {
             if let Some((before, _)) = &r.change {
                 ensure!(id(before)? == row.id, "返回了未选中的场景");
             }
         }
+        if replies.iter().any(|r| r.change.is_some()) {
+            if !s.work {
+                t.note = "只读权限下未应用修改。选择「可编辑」后可重新发送。".into();
+                return Ok(());
+            }
+            t.note = "等待确认，尚未写入工程".into();
+            self.proposal = Some(proposal);
+            return Ok(());
+        }
+        self.accept(proposal.replies, doc).map(|_| ())
+    }
+    fn confirm(&mut self, doc: &mut Document) -> Result<usize> {
+        let proposal = self.proposal.take().context("没有待确认修改")?;
+        ensure!(
+            self.current().work && proposal.path == doc.path,
+            "工程或编辑权限已改变"
+        );
+        self.accept(proposal.replies, doc)
+    }
+    fn accept(&mut self, replies: Vec<Reply>, doc: &mut Document) -> Result<usize> {
+        let s = self.current();
+        let t = s.turns.last_mut().unwrap();
         let changes = replies
             .iter()
             .filter_map(|r| r.change.clone())
             .collect::<Vec<_>>();
-        if !changes.is_empty() && !s.work {
-            t.note = "只读权限下未应用修改。选择「可编辑」后可重新发送。".into();
-            return Ok(0);
-        }
         if !changes.is_empty() {
+            for (before, _) in &changes {
+                ensure!(
+                    scene(&doc.p, id(before)?)? == before,
+                    "场景已改变，请重新生成修改"
+                );
+            }
             doc.convert()?;
             doc.save()?;
             commit(&doc.path, &changes)?;
@@ -270,6 +320,7 @@ impl Chat {
     }
     fn failed(&mut self, message: String) {
         self.rx = None;
+        self.proposal = None;
         let turn = self.current().turns.last_mut().unwrap();
         for row in &mut turn.replies {
             row.clear_question();
@@ -334,8 +385,9 @@ impl Chat {
         self.rx = Some(rx);
         let mut cfg = self.cfg.clone();
         if !self.current().work {
-            cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，不要调用 apply_commands，不要声称已修改工程。");
+            cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，不要调用 apply_commands 或 apply_track_edits，不要声称已修改工程。");
         }
+        let path = doc.path.clone();
         std::thread::spawn(move || {
             let run = || -> Result<Vec<Reply>> {
                 let mut result = None;
@@ -364,7 +416,9 @@ impl Chat {
                 })?;
                 result.context("没有收到回复")
             };
-            let _ = tx.send(Update::End(run()));
+            let _ = tx.send(Update::End(
+                run().and_then(|replies| Proposal::prepare(path, replies)),
+            ));
         });
         Ok(())
     }
@@ -499,24 +553,75 @@ impl Studio {
                 }
                 Ok(Update::End(r)) => {
                     chat.rx = None;
-                    match chat.finish(r, &mut self.doc) {
-                        Ok(n) if n > 0 => {
-                            if let Some(view) = &mut self.view {
-                                view.stage.invalidate();
-                            }
-                            self.status = format!("已更新 {n} 个场景，可以撤销")
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            self.notices.error(&format!("Agent 请求失败 · {e:#}"));
-                            chat.failed(format!("{e:#}"));
-                            continue;
-                        }
+                    if let Err(e) = chat.finish(r, &mut self.doc) {
+                        self.notices.error(&format!("Agent 请求失败 · {e:#}"));
+                        chat.failed(format!("{e:#}"));
+                        continue;
+                    }
+                    if chat.proposal.is_some() {
+                        continue;
                     }
                     chat.persist();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(_) => chat.failed("Agent 意外结束".into()),
+            }
+        }
+        if let Some(proposal) = &chat.proposal {
+            let mut decision = None;
+            e::Window::new("Agent 修改预览")
+                .collapsible(false)
+                .default_width(540.)
+                .show(ui.ctx(), |ui| {
+                    ui.label("尚未写入 · 质检按 9 个时间点采样，不代表最终渲染。长值将省略。");
+                    e::ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                        for preview in &proposal.previews {
+                            ui.strong(format!(
+                                "场景 {} · {} 条提示",
+                                preview["scene"], preview["quality"]["warnings"]
+                            ));
+                            for line in arr(preview, "changes") {
+                                ui.label(line.as_str().unwrap_or_default());
+                            }
+                            if preview["truncated"] == true {
+                                ui.label("仅显示前 64 项变更");
+                            }
+                            for issue in arr(&preview["quality"], "issues") {
+                                ui.label(format!(
+                                    "{} ms · {} · {}",
+                                    issue["time_ms"],
+                                    issue.get("object").unwrap_or(&issue["location"]),
+                                    st(issue, "message")
+                                ));
+                            }
+                            ui.separator();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("放弃修改").clicked() {
+                            decision = Some(false);
+                        }
+                        if ui.button("确认应用全部修改").clicked() {
+                            decision = Some(true);
+                        }
+                    });
+                });
+            match decision {
+                Some(false) => chat.failed("已放弃修改，未写入工程".into()),
+                Some(true) => match chat.confirm(&mut self.doc) {
+                    Ok(n) => {
+                        if let Some(view) = &mut self.view {
+                            view.stage.invalidate();
+                        }
+                        self.status = format!("已更新 {n} 个场景，可以撤销");
+                        chat.persist();
+                    }
+                    Err(err) => {
+                        self.notices.error(&format!("无法应用修改 · {err:#}"));
+                        chat.failed(format!("{err:#}"));
+                    }
+                },
+                None => {}
             }
         }
         if !chat.busy() && chat.store.project != self.doc.path {
@@ -995,6 +1100,7 @@ fn accepted_chat_edit_is_undoable() -> Result<()> {
     let path = dir.path().join("chat.aaproj");
     std::fs::write(&path, include_bytes!("../../../../examples/stage.aaproj"))?;
     let mut doc = Document::open(&path)?;
+    let path = doc.path.clone();
     let before = doc.scene().clone();
     let mut after = before.clone();
     after["title"] = json!("修改后的标题");
@@ -1016,7 +1122,7 @@ fn accepted_chat_edit_is_undoable() -> Result<()> {
         history: vec![],
         change: Some((before.clone(), after.clone())),
     };
-    assert_eq!(chat.finish(Ok(vec![blocked]), &mut doc)?, 0);
+    chat.finish(Proposal::prepare(path.clone(), vec![blocked]), &mut doc)?;
     assert_eq!(doc.scene(), &before);
     assert!(chat.current().histories.is_empty());
     chat.current().work = true;
@@ -1024,7 +1130,31 @@ fn accepted_chat_edit_is_undoable() -> Result<()> {
         history: vec![json!({"role":"assistant","reasoning_content":"mock","content":"ok"})],
         change: Some((before.clone(), after.clone())),
     };
-    assert_eq!(chat.finish(Ok(vec![result]), &mut doc)?, 1);
+    let prepare = || {
+        Proposal::prepare(
+            path.clone(),
+            vec![Reply {
+                history: vec![],
+                change: Some((before.clone(), after.clone())),
+            }],
+        )
+    };
+    chat.finish(prepare(), &mut doc)?;
+    chat.failed("放弃".into());
+    assert!(chat.confirm(&mut doc).is_err());
+    assert_eq!(doc.scene(), &before);
+    chat.finish(prepare(), &mut doc)?;
+    let original = doc.p.clone();
+    doc.p["episodes"][doc.ep]["scenes"][doc.sc]["title"] = json!("手动编辑");
+    assert!(chat.confirm(&mut doc).is_err());
+    assert_eq!(doc.scene()["title"], "手动编辑");
+    doc.p = original;
+    chat.finish(Proposal::prepare(path.clone(), vec![result]), &mut doc)?;
+    assert!(chat.busy());
+    assert_eq!(doc.scene(), &before);
+    assert!(chat.current().histories.is_empty());
+    assert_eq!(chat.confirm(&mut doc)?, 1);
+    assert!(!chat.busy());
     assert_eq!(doc.scene(), &after);
     assert_eq!(
         chat.current().histories[&key][0]["reasoning_content"],

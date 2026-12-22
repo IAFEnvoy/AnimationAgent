@@ -636,7 +636,7 @@ fn evaluate_inner(
     let mut subtitle_style = s["aaSubtitles"].clone();
 
     let mut elapsed = 0.;
-    let lookup: HashMap<_, _> = objects
+    let mut lookup: HashMap<_, _> = objects
         .iter()
         .enumerate()
         .map(|(i, o)| (st(o, "id").to_string(), i))
@@ -784,29 +784,90 @@ fn evaluate_inner(
                                     if local >= dur && op["autoRestoreOnBlockEnd"] != false {
                                         continue;
                                     }
-                                    if let Some(&j) = lookup.get(group) {
-                                        if lookup
-                                            .get(st(op, "parentId"))
-                                            .is_some_and(|&k| within(&objects, &objects[k], group))
+                                    let parent = st(op, "parentId");
+                                    if group.is_empty()
+                                        || group == parent
+                                        || (!parent.is_empty() && !lookup.contains_key(parent))
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(&idx) = lookup.get(parent) {
+                                        let m = world_transform(&objects, idx);
+                                        if within(&objects, &objects[idx], group)
+                                            || (m.0 * m.4 - m.1 * m.3).abs() < 1e-12
+                                            || arr(op, "memberIds").iter().any(|id| {
+                                                within(
+                                                    &objects,
+                                                    &objects[idx],
+                                                    id.as_str().unwrap_or(""),
+                                                )
+                                            })
                                         {
                                             continue;
                                         }
-                                        objects[j]["spawned"] = json!(true);
-                                        objects[j]["parentId"] = op["parentId"].clone();
-                                    } else {
-                                        continue;
                                     }
-                                    (arr(op, "memberIds"), json!(group))
+                                    let j = if let Some(&j) = lookup.get(group) {
+                                        if objects[j]["type"] != "composite" {
+                                            continue;
+                                        }
+                                        // Moving a live group must not move children already inside it.
+                                        if objects[j]["spawned"] != false
+                                            && st(&objects[j], "parentId") != parent
+                                        {
+                                            let world = world_transform(&objects, j);
+                                            let local = lookup.get(parent).map_or(world, |&idx| {
+                                                world_transform(&objects, idx).inv().mul(world)
+                                            });
+                                            local.apply_to(&mut objects[j]);
+                                        }
+                                        j
+                                    } else {
+                                        if !arr(op, "memberIds").iter().any(|id| {
+                                            lookup.contains_key(id.as_str().unwrap_or(""))
+                                        }) {
+                                            continue;
+                                        }
+                                        let j = objects.len();
+                                        objects.push(json!({"id":group,"type":"composite","name":group,"compositeMode":"union","x":0,"y":0}));
+                                        lookup.insert(group.to_owned(), j);
+                                        j
+                                    };
+                                    objects[j]["spawned"] = json!(true);
+                                    objects[j]["parentId"] = op["parentId"].clone();
+                                    (arr(op, "memberIds").to_vec(), json!(group))
                                 }
                                 "ungroup" => {
-                                    if let Some(&j) = lookup.get(group) {
-                                        objects[j]["spawned"] = json!(false);
+                                    let Some(&j) = lookup.get(group) else {
+                                        continue;
+                                    };
+                                    if group.is_empty() || objects[j]["type"] != "composite" {
+                                        continue;
                                     }
-                                    (arr(op, "memberIds"), op["restoreParentId"].clone())
+                                    let parent = op
+                                        .get("restoreParentId")
+                                        .unwrap_or(&objects[j]["parentId"])
+                                        .clone();
+                                    let members = objects
+                                        .iter()
+                                        .filter(|o| {
+                                            o["parentId"] == group
+                                                && (arr(op, "memberIds").is_empty()
+                                                    || arr(op, "memberIds").contains(&o["id"]))
+                                        })
+                                        .map(|o| o["id"].clone())
+                                        .collect();
+                                    (members, parent)
                                 }
-                                "reparent" => (arr(op, "objectIds"), op["parentId"].clone()),
+                                "reparent" => {
+                                    (arr(op, "objectIds").to_vec(), op["parentId"].clone())
+                                }
                                 _ => continue,
                             };
+                            if let Some(id) = parent.as_str().filter(|id| !id.is_empty())
+                                && !lookup.contains_key(id)
+                            {
+                                continue;
+                            }
                             for id in members {
                                 if let Some(&j) = lookup.get(id.as_str().unwrap_or("")) {
                                     let current = world_transform(&objects, j);
@@ -827,6 +888,11 @@ fn evaluate_inner(
                                     local.apply_to(&mut objects[j]);
                                     objects[j]["parentId"] = parent.clone();
                                 }
+                            }
+                            if op["kind"] == "ungroup"
+                                && !objects.iter().any(|o| o["parentId"] == group)
+                            {
+                                objects[lookup[group]]["spawned"] = json!(false);
                             }
                         }
                         for change in arr(q, "objects") {

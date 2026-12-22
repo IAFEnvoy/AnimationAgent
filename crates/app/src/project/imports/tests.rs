@@ -905,3 +905,194 @@ fn ancient_character_stage() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lottie_json_and_package_sample_source_interval() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pulse.json");
+    let mut source = json!({"v":"5.8.0","w":12,"h":12,"fr":20,"ip":5,"op":6.5,
+    "layers":[{"ty":4,"ind":1,"ip":5,"op":6,"nm":"pulse","shapes":[{"ty":"gr","it":[
+        {"ty":"rc","p":{"a":0,"k":[6,6]},"s":{"a":0,"k":[6,6]},"r":{"a":0,"k":0}},
+        {"ty":"fl","c":{"a":0,"k":[0,1,0,1]},"o":{"a":0,"k":100}},
+        {"ty":"tr","p":{"a":0,"k":[0,0]},"s":{"a":0,"k":[100,100]}}
+    ]}]}]});
+    let bytes = serde_json::to_vec(&source)?;
+    fs::write(&path, &bytes)?;
+    let package = path.with_extension("lottie");
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("a/pulse.json", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(&bytes)?;
+    fs::write(&package, zip.finish()?.into_inner())?;
+    for input in [path.clone(), package] {
+        let batch = Batch::load(vec![input], false)?;
+        let item = &batch.items[0];
+        assert_eq!(item.origin, "Lottie");
+        assert_eq!(item.len(), 2);
+        assert_eq!(item.duration(), 75.);
+        for (frame, alpha) in item.frames.iter().zip([255, 0]) {
+            assert_eq!(
+                image::load_from_memory(&frame.image.bytes)?.into_rgba8()[(6, 6)][3],
+                alpha
+            );
+        }
+    }
+    for (key, value) in [("fr", 0), ("op", 5000), ("w", 16385)] {
+        let old = source[key].take();
+        source[key] = json!(value);
+        assert!(
+            Batch::default()
+                .json_asset(&path, &serde_json::to_vec(&source)?)
+                .is_err()
+        );
+        source[key] = old;
+    }
+    Ok(())
+}
+
+#[test]
+fn psd_nested_groups_and_offset_mask() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut doc = new_doc(dir.path())?;
+    let mut data = psd_header();
+    let mut info = 5u16.to_be_bytes().to_vec();
+    let mut planes = vec![];
+    for (kind, label) in [(3u32, b'-'), (3, b'-'), (0, b'P'), (2, b'I'), (1, b'O')] {
+        let mut mask = vec![];
+        if kind == 0 {
+            for v in [1u32, 2, 2, 4] {
+                info.extend(v.to_be_bytes());
+            }
+            info.extend(5u16.to_be_bytes());
+            for id in [-2i16, 0, 1, 2, -1] {
+                info.extend(id.to_be_bytes());
+                let raw = if id == -2 {
+                    vec![0, 1, 0, 2, 0, 128]
+                } else {
+                    vec![0, 0, 128, 128]
+                };
+                info.extend((raw.len() as u32).to_be_bytes());
+                planes.extend(raw);
+            }
+            for v in [1u32, 3, 2, 4] {
+                mask.extend(v.to_be_bytes());
+            }
+            mask.extend([0; 4]);
+        } else {
+            info.extend([0; 18]);
+        }
+        info.extend(b"8BIMnorm");
+        info.extend(if kind == 1 {
+            [128, 0, 2, 0]
+        } else {
+            [255, 0, 0, 0]
+        });
+        let mut extra = vec![];
+        block(&mut extra, &mask);
+        extra.extend([0, 0, 0, 0, 1, label, 0, 0]);
+        if kind != 0 {
+            extra.extend(b"8BIMlsct");
+            let mut divider = kind.to_be_bytes().to_vec();
+            if kind == 1 {
+                divider.extend(b"8BIMmul ");
+            }
+            if kind == 2 {
+                divider.extend(b"8BIMpass");
+            }
+            block(&mut extra, &divider);
+        }
+        block(&mut info, &extra);
+    }
+    info.extend(planes);
+    let mut section = vec![];
+    block(&mut section, &info);
+    block(&mut data, &section);
+    let path = dir.path().join("nested.psd");
+    fs::write(&path, data)?;
+    let batch = Batch::load(vec![path], false)?;
+    let pixels = image::load_from_memory(&batch.items[0].first().bytes)?.into_rgba8();
+    assert_eq!([pixels[(0, 0)][3], pixels[(1, 0)][3]], [0, 64]);
+    batch.commit(&mut doc, "prop", true, 10.)?;
+    let objects = doc.objs();
+    assert_eq!(objects.len(), 4);
+    for (i, name) in [(1, "O"), (2, "I"), (3, "P")] {
+        assert_eq!(objects[i]["name"], name);
+        assert_eq!(objects[i]["parentId"], objects[i - 1]["id"]);
+        assert_eq!(objects[i - 1]["renderChain"][0], objects[i]["id"]);
+    }
+    assert_eq!(objects[1]["blendMode"], "multiply");
+    assert_eq!(objects[2]["blendMode"], "normal");
+    assert_eq!(objects[1]["visible"], false);
+    assert!((objects[1]["alpha"].as_f64().unwrap() - 128. / 255.).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn psd_smart_preview_blends_and_clip_chain() -> Result<()> {
+    let mut data = psd_header();
+    let mut info = 5u16.to_be_bytes().to_vec();
+    let mut planes = Vec::new();
+    // Bottom to top: orphan, smart base, two siblings, missing smart preview.
+    for (index, key) in [b"norm", b"mul ", b"scrn", b"scrn", b"norm"]
+        .into_iter()
+        .enumerate()
+    {
+        let left = if index == 1 { 1i32 } else { 0 };
+        for v in [0, left, 1, left + 2] {
+            info.extend(v.to_be_bytes());
+        }
+        if index == 4 {
+            info.extend(0u16.to_be_bytes());
+        } else {
+            info.extend(4u16.to_be_bytes());
+            for id in [0i16, 1, 2, -1] {
+                info.extend(id.to_be_bytes());
+                info.extend(4u32.to_be_bytes());
+                let a = match (id, index) {
+                    (-1, 1) => 128,
+                    (-1, 2) => 64,
+                    _ => 255,
+                };
+                planes.extend([0u8, 0, a, a]);
+            }
+        }
+        info.extend(b"8BIM");
+        info.extend(key);
+        info.extend([
+            if index == 1 { 128 } else { 255 },
+            u8::from(matches!(index, 0 | 2 | 3)),
+            0,
+            0,
+        ]);
+        let mut extra = vec![0; 8];
+        extra.extend([1, b'A' + index as u8, 0, 0]);
+        if index == 1 || index == 4 {
+            extra.extend(b"8BIMSoLd");
+            block(&mut extra, b"soLD");
+        }
+        block(&mut info, &extra);
+    }
+    info.extend(planes);
+    let mut section = vec![];
+    block(&mut section, &info);
+    block(&mut data, &section);
+    let mut batch = Batch::default();
+    batch.psd("sample".into(), &data)?;
+    assert_eq!(batch.items.len(), 4);
+    assert!(!batch.items[0].layer.as_ref().unwrap().visible);
+    assert_eq!(batch.items[1].origin, "PSD 智能对象预览");
+    assert_eq!(batch.items[1].layer.as_ref().unwrap().blend, "multiply");
+    for (index, alpha) in [(2, 32), (3, 128)] {
+        let item = &batch.items[index];
+        let layer = item.layer.as_ref().unwrap();
+        assert_eq!(layer.blend, "normal");
+        assert_eq!(layer.alpha, 128. / 255.);
+        let pixels = image::load_from_memory(&item.first().bytes)?.into_rgba8();
+        assert_eq!([pixels[(0, 0)][3], pixels[(1, 0)][3]], [0, alpha]);
+    }
+    let notices = batch.notices.join("\n");
+    assert_eq!(notices.matches("scrn").count(), 1);
+    for msg in ["降级为正常", "缺少可用 RGB 预览", "默认隐藏", "2 个剪贴层"] {
+        assert!(notices.contains(msg), "{notices}");
+    }
+    Ok(())
+}

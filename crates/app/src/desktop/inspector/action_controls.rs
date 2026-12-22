@@ -188,7 +188,7 @@ pub(in crate::desktop) fn screen(ui: &mut Ui, q: &mut V, opts: &[(&str, &str)], 
 pub(in crate::desktop) fn text_style(ui: &mut Ui, q: &mut V, point: bool) {
     if point {
         text(ui, q, "content", "内容", true);
-        text(ui, q, "fontFamily", "系统字体", false);
+        super::font_picker(ui, q);
         choice(
             ui,
             q,

@@ -150,6 +150,44 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
         }
     });
 
+    if !app.doc.scene().is_null() {
+        ui.collapsing("从模板新建场景", |ui| {
+            ui.weak("插入到本场之后，不覆盖当前场景。可在素材库保存自己的布景模板。");
+            let mut next = None;
+            ui.horizontal_wrapped(|ui| {
+                for (title, lines) in STARTERS {
+                    if ui.button(*title).clicked() {
+                        next = Some(starter(title, lines));
+                    }
+                }
+            });
+            for (i, item) in arr(&app.doc.p, "sceneTemplates").iter().enumerate() {
+                let label = format!(
+                    "{} · {} 个图层",
+                    st(item, "name"),
+                    arr(item, "objects").len()
+                );
+                if ui
+                    .push_id(i, |ui| {
+                        ui.add_enabled(item["objects"].is_array(), egui::Button::new(label))
+                            .clicked()
+                    })
+                    .inner
+                {
+                    next = Some(from_template(item));
+                }
+            }
+            if let Some(scene) = next {
+                let (ep, index) = (app.doc.ep, app.doc.sc + 1);
+                app.doc.p["episodes"][ep]["scenes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .insert(index, scene);
+                select(app, ep, index);
+            }
+        });
+    }
+    role_picker(ui, &mut app.doc)?;
     let (ep, index) = (app.doc.ep, app.doc.sc);
     if app.doc.p["episodes"][ep].is_null() {
         app.confirm = false;
@@ -425,4 +463,216 @@ mod tests {
         assert_eq!(scenes[1]["title"], "新标题");
         Ok(())
     }
+}
+
+// Coordinates are offsets from the blank scene's camera center.
+type TextLayer = (&'static str, f32, f32, u32);
+const STARTERS: &[(&str, &[TextLayer])] = &[
+    (
+        "片头",
+        &[("作品标题", 0., -55., 86), ("副标题", 0., 65., 36)],
+    ),
+    (
+        "双人对白",
+        &[
+            ("角色 A", -350., 0., 48),
+            ("角色 B", 350., 0., 48),
+            ("对白字幕", 0., 300., 38),
+        ],
+    ),
+    (
+        "片尾",
+        &[
+            ("感谢观看", 0., -100., 72),
+            ("制作团队", 0., 30., 42),
+            ("演职人员", 0., 115., 34),
+        ],
+    ),
+];
+
+fn starter(title: &str, lines: &[TextLayer]) -> V {
+    let mut scene = blank(&uid(), title);
+    let setup = &mut scene["setup"];
+    let x = n(&setup["camera"], "x", 0.);
+    let y = n(&setup["camera"], "y", 0.);
+    for &(name, dx, dy, size) in lines {
+        let mut layer = crate::document::object("text", name, x + dx, y + dy);
+        layer["content"] = json!(name);
+        layer["fontSize"] = json!(size);
+        if dx != 0. {
+            layer["aaRoleSlot"] = json!(true);
+            layer["width"] = json!(600);
+            layer["wordWrapWidth"] = json!(600);
+        }
+        push(setup, "objects", layer);
+    }
+    render_chain::repair(setup);
+    scene
+}
+
+fn from_template(item: &V) -> V {
+    let mut scene = blank(&uid(), st(item, "name"));
+    let setup = &mut scene["setup"];
+    for field in ["objects", "renderChain"] {
+        setup[field] = json!(arr(item, field));
+    }
+    if item["camera"].is_object() {
+        setup["camera"] = item["camera"].clone();
+    }
+    render_chain::repair(setup);
+    scene
+}
+
+#[test]
+fn scene_templates_are_independent_and_restore_camera_and_order() {
+    let item = json!({"name":"test","objects":[{"id":"a"},{"id":"b"}],"renderChain":["b","a","gone"],"camera":{"x":42},"script":[{}]});
+    let mut a = from_template(&item);
+    let b = from_template(&item);
+    a["setup"]["objects"][0]["id"] = json!("changed");
+    assert_ne!(a["id"], b["id"]);
+    assert_eq!(b["setup"]["objects"], item["objects"]);
+    assert_eq!(b["setup"]["renderChain"], json!(["b", "a"]));
+    assert_eq!(b["setup"]["camera"], item["camera"]);
+    assert_eq!(b["script"], json!([]));
+    for (title, lines) in STARTERS {
+        let scene = starter(title, lines);
+        assert_eq!(arr(&scene["setup"], "renderChain").len(), lines.len());
+        assert_eq!(scene["setup"]["objects"][0]["type"], "text");
+    }
+}
+
+fn role_slot(layer: &V) -> bool {
+    layer["type"] == "text"
+        && (layer["aaRoleSlot"] == true
+            || (matches!(st(layer, "name"), "角色 A" | "角色 B")
+                && layer["content"] == layer["name"]
+                && layer["width"] == 600))
+}
+
+fn role_picker(ui: &mut Ui, doc: &mut Document) -> Result<()> {
+    use crate::project::cast::{models, on_stage};
+    if !doc.objs().iter().any(role_slot) {
+        return Ok(());
+    }
+    ui.strong("替换角色占位");
+    let mut selected = None;
+    let mut choices = Vec::new();
+    for actor in arr(&doc.p, "actors") {
+        let id = st(actor, "id");
+        if id.is_empty() || on_stage(doc.scene(), id).is_some() {
+            continue;
+        }
+        for model in models(actor) {
+            if !st(&model, "id").is_empty()
+                && arr(&doc.p, "compositeCharacters")
+                    .iter()
+                    .any(|t| t["id"] == model["characterId"])
+            {
+                choices.push((
+                    id,
+                    st(&model, "id").to_owned(),
+                    format!("{} · {}", st(actor, "name"), st(&model, "name")),
+                ));
+            }
+        }
+    }
+    if choices.is_empty() {
+        ui.weak("请先在人物库为未上场的人物绑定模型。");
+        return Ok(());
+    }
+    for slot in doc.objs().iter().filter(|o| role_slot(o)) {
+        egui::ComboBox::from_id_salt(("role-slot", st(slot, "id")))
+            .selected_text(format!("{} · 选择人物模型", st(slot, "name")))
+            .show_ui(ui, |ui| {
+                for (actor, model, label) in &choices {
+                    if ui.selectable_label(false, label.as_str()).clicked() {
+                        selected = Some((
+                            st(slot, "id").to_owned(),
+                            (*actor).to_owned(),
+                            model.clone(),
+                        ));
+                    }
+                }
+            });
+    }
+    if let Some((slot, actor, model)) = selected {
+        replace_role(doc, &slot, &actor, &model)?;
+    }
+    Ok(())
+}
+
+fn replace_role(doc: &mut Document, slot: &str, actor: &str, model: &str) -> Result<()> {
+    ensure!(
+        !actor.is_empty() && crate::project::cast::on_stage(doc.scene(), actor).is_none(),
+        "人物已上场或无效"
+    );
+    let index = doc
+        .objs()
+        .iter()
+        .position(|o| o["id"] == slot && role_slot(o))
+        .context("找不到角色占位")?;
+    let person = arr(&doc.p, "actors")
+        .iter()
+        .find(|a| a["id"] == actor)
+        .context("找不到人物")?;
+    let old = &doc.objs()[index];
+    // Let cast_model attach the model to the existing slot ID so scripts and render order survive.
+    let mut root = crate::document::object(
+        "composite",
+        st(person, "name"),
+        n(old, "x", 0.),
+        n(old, "y", 0.),
+    );
+    for field in [
+        "id",
+        "parentId",
+        "x",
+        "y",
+        "zIndex",
+        "scaleX",
+        "scaleY",
+        "rotation",
+        "flipX",
+        "alpha",
+        "animations",
+        "initialAnimations",
+    ] {
+        if let Some(value) = old.get(field) {
+            root[field] = value.clone();
+        }
+    }
+    root["extraInfo"] = json!({"kind":"actor_cast","actorId":actor});
+    let original = std::mem::replace(&mut doc.scene_mut()["setup"]["objects"][index], root);
+    if let Err(err) = doc.cast_model(actor, model) {
+        doc.scene_mut()["setup"]["objects"][index] = original;
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[test]
+fn casting_preserves_slot_identity_and_rejects_duplicate_or_missing_model() -> Result<()> {
+    let mut doc = Document::default();
+    let scene = starter("双人对白", STARTERS[1].1);
+    doc.p = json!({"actors":[{"id":"person","name":"Lin","characterId":"hero"}],"compositeCharacters":[{"id":"hero","rootCompositeId":"body","objects":[{"id":"body","type":"composite"}]}],"episodes":[{"scenes":[scene]}]});
+    let a = st(&doc.objs()[0], "id").to_owned();
+    let b = st(&doc.objs()[1], "id").to_owned();
+    assert!(replace_role(&mut doc, &a, "person", "missing").is_err());
+    assert_eq!(doc.scene(), &scene);
+    replace_role(&mut doc, &a, "person", "hero")?;
+    let root = crate::project::cast::on_stage(doc.scene(), "person").unwrap();
+    assert_eq!(root["id"], a);
+    assert_eq!(root["x"], scene["setup"]["objects"][0]["x"]);
+    assert_eq!(
+        doc.scene()["setup"]["renderChain"],
+        scene["setup"]["renderChain"]
+    );
+    assert!(
+        doc.objs()
+            .iter()
+            .any(|o| o["parentId"] == a && o["extraInfo"]["modelId"] == "hero")
+    );
+    assert!(replace_role(&mut doc, &b, "person", "hero").is_err());
+    assert!(role_slot(&doc.objs()[1]));
+    Ok(())
 }

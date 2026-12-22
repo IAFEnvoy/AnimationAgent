@@ -251,13 +251,19 @@ async fn run(
                     }
                     Ok(mcp::Outcome::Write(after)) => {
                         ensure!(calls.len() == 1, "请将修改合为一次工具调用");
-                        let count = args["commands"].as_array().map_or(0, Vec::len);
+                        let count = args[if name == "apply_track_edits" {
+                            "edits"
+                        } else {
+                            "commands"
+                        }]
+                        .as_array()
+                        .map_or(0, Vec::len);
                         send("tool", &format!("{name} · {count} 条命令通过校验"));
                         change = Some((before.clone(), after));
                         json!({"ok":true,"commands":count})
                     }
                     Err(e) => {
-                        if name == "apply_commands" {
+                        if matches!(name, "apply_commands" | "apply_track_edits") {
                             rejected_write = Some(e.to_string());
                         }
                         send("tool", &format!("{name} · {e}"));

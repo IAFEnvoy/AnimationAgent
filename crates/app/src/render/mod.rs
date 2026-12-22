@@ -14,7 +14,7 @@ pub(crate) use caption::caption_metrics;
 pub(crate) mod vector;
 use crate::timeline::*;
 use anyhow::{Context, Result, ensure};
-use cosmic_text::{FontSystem, SwashCache};
+use cosmic_text::SwashCache;
 use image::{Rgba, RgbaImage};
 use serde_json::{Value as V, json};
 use std::{
@@ -423,7 +423,6 @@ impl Renderer {
     }
     fn bind(&mut self, key: &str, img: RgbaImage) {
         if !key.is_empty()
-            && !key.starts_with("text:")
             && let Some(map) = transform::AlphaMap::from_image(&img)
         {
             self.hit_maps.insert(key.to_owned(), map);
@@ -624,7 +623,7 @@ impl Renderer {
     }
 }
 
-thread_local! {static FONTS:std::cell::RefCell<Typography>=std::cell::RefCell::new(Typography{system:FontSystem::new(),cache:SwashCache::new()});}
+thread_local! {static FONTS:std::cell::RefCell<Typography>=std::cell::RefCell::new(Typography{system:typography::font_system(),cache:SwashCache::new()});}
 pub(crate) fn text_image(style: &V, content: &str) -> RgbaImage {
     if style["id"] == "_subtitle" && style["_inner"].is_number() {
         return FONTS.with_borrow_mut(|fonts| caption::draw(fonts, style, content));

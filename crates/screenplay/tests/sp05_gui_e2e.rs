@@ -623,6 +623,11 @@ struct ConfigEnv {
 fn configure_mock(base: &str) -> ConfigEnv {
     let old = std::env::var_os("LOCALAPPDATA");
     let dir = delivery_dir().join("isolated-config");
+    write_mock_config(&dir, base);
+    unsafe { std::env::set_var("LOCALAPPDATA", &dir) };
+    ConfigEnv { old }
+}
+fn write_mock_config(dir: &Path, base: &str) {
     let folder = dir.join("AnimationAgent");
     std::fs::create_dir_all(&folder).unwrap();
     let config = json!({
@@ -630,8 +635,6 @@ fn configure_mock(base: &str) -> ConfigEnv {
         "system": "", "limit": 262144, "threshold": 70, "compact": true, "thinking": false
     });
     std::fs::write(folder.join("ai.bin"), protect(&serde_json::to_vec(&config).unwrap())).unwrap();
-    unsafe { std::env::set_var("LOCALAPPDATA", &dir) };
-    ConfigEnv { old }
 }
 impl Drop for ConfigEnv {
     fn drop(&mut self) {
@@ -2132,3 +2135,9 @@ fn sp06_editor_exit_during_generation() {
     assert_eq!(done.header().workflow.phase, WorkflowPhase::Completed);
     assert!(done.scenes[0].accepted.is_some());
 }
+
+#[allow(dead_code)]
+#[path = "../src/index_store/mod.rs"]
+mod index_store;
+#[path = "qa09/serial.rs"]
+mod qa09;

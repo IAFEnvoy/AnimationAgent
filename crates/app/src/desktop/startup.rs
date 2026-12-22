@@ -75,6 +75,7 @@ pub(super) enum Action {
     None,
     Retry,
     Welcome,
+    Recovery,
     Copy,
 }
 pub(super) struct State<'a> {
@@ -248,6 +249,7 @@ impl Studio {
                 ui.ctx().request_repaint();
                 return true;
             }
+            Action::Recovery => self.recovery.present(),
             Action::Copy => ui.ctx().copy_text(boot.error.clone().unwrap_or_default()),
             Action::None => {}
         }

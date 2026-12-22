@@ -1255,3 +1255,31 @@ fn indexed_screenplay_package_excludes_private_sources() -> anyhow::Result<()> {
     assert!(text.contains("screenplayImport"));
     Ok(())
 }
+
+#[test]
+#[ignore = "Set QA09_EXPORT to the two exported QA09 fixtures"]
+fn qa09_import_two_accepted_episodes() -> anyhow::Result<()> {
+    let root = std::path::PathBuf::from(std::env::var_os("QA09_EXPORT").expect("QA09_EXPORT"));
+    let dir = tempfile::tempdir()?;
+    let (mut doc, path) = project(dir.path());
+    for i in 0..2 {
+        let source = screenplay::load_source(&root.join(format!("ep{i}.aascript")))?;
+        let (_, plan) = first_plan(&doc, &source, true);
+        assert!(plan.can_apply, "{plan:#?}");
+        assert_eq!((plan.accepted_scenes, plan.new_scenes), (1, 1));
+        apply(&mut doc, &plan);
+        doc.save()?;
+        doc = Document::open(&path)?;
+        assert_eq!(doc.p["episodes"].as_array().unwrap().len(), i + 1);
+        let (_, repeat) = first_plan(&doc, &source, true);
+        assert_eq!(
+            (
+                repeat.new_scenes,
+                repeat.updated_scenes,
+                repeat.conflict_scenes
+            ),
+            (0, 0, 0)
+        );
+    }
+    Ok(())
+}

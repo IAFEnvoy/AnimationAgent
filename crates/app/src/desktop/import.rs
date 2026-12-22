@@ -10,8 +10,8 @@ pub(super) fn advanced(path: &Path) -> bool {
         .to_lowercase()
         .as_str()
     {
-        "zip" | "swf" | "psd" | "fla" | "xfl" | "apng" | "gif" | "json" | "svg" | "mp4" | "mov"
-        | "webm" | "mkv" | "m4v" => true,
+        "zip" | "swf" | "psd" | "fla" | "xfl" | "apng" | "gif" | "json" | "lottie" | "svg" | "mp4"
+        | "mov" | "webm" | "mkv" | "m4v" => true,
         "xml" => path
             .file_name()
             .is_some_and(|f| f.eq_ignore_ascii_case("DOMDocument.xml")),

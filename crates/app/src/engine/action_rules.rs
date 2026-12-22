@@ -8,11 +8,7 @@ pub(crate) fn visible_text(o: &V, time: f32) -> String {
         usize::MAX
     };
     let chars = st(o, "content").graphemes(true).take(limit);
-    if o["writingMode"] == "vertical" {
-        chars.collect::<Vec<_>>().join("\n")
-    } else {
-        chars.collect()
-    }
+    chars.collect()
 }
 pub(super) fn estimate_speech(b: &V) -> f32 {
     let speed = n(b, "speed", 1.);
@@ -241,7 +237,7 @@ mod tests {
         assert_eq!(o["lightRadius"], 300.);
         assert_eq!(o["baseColor"], "#808080");
         let v = json!({"content":"中👩‍🚀e\u{301}A","revealInitialState":"typewriter","writingMode":"vertical","revealSpeed":1});
-        assert_eq!(visible_text(&v, 3000.), "中\n👩‍🚀\ne\u{301}");
+        assert_eq!(visible_text(&v, 3000.), "中👩‍🚀e\u{301}");
         assert_eq!(duration(&json!({"text":"你#好，","speed":2})), 390.);
         assert_eq!(
             duration(&json!({"text":"中文","ttsConfig":{"duration":321}})),
@@ -275,4 +271,25 @@ fn audit_tween_color_radius_and_stop_replay() {
             assert_eq!(f.objects[0]["directionAngle"], 1.);
         }
     }
+}
+
+#[test]
+fn virtual_group_history_is_rebuilt_on_seek() {
+    let s = json!({"setup":{"objects":[{"id":"p","type":"prop","x":35},{"id":"outer","type":"composite","x":10}]},"script":[
+        {"type":"action","duration":500,"actions":[{"type":"set_scene_structure","params":{"operations":[{"kind":"group","groupId":"temp","parentId":"outer","memberIds":["p"],"autoRestoreOnBlockEnd":false}]}}]},
+        {"type":"action","duration":500,"actions":[{"type":"set_scene_structure","params":{"operations":[{"kind":"ungroup","groupId":"temp"}]}}]}]});
+    for ms in [100., 600., 100.] {
+        let f = evaluate(std::path::Path::new("."), &V::Null, &s, ms, false);
+        let i = f.objects.iter().position(|o| o["id"] == "p").unwrap();
+        assert_eq!(
+            f.objects[i]["parentId"],
+            if ms < 500. { "temp" } else { "outer" }
+        );
+        assert_eq!(world_transform(&f.objects, i).2, 35.);
+        assert_eq!(
+            f.objects.iter().find(|o| o["id"] == "temp").unwrap()["spawned"],
+            ms < 500.
+        );
+    }
+    assert_eq!(arr(&s["setup"], "objects").len(), 2);
 }

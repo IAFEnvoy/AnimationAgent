@@ -24,6 +24,11 @@ const CREDITS: &[(&str, &[Credit])] = &[
                 "MIT 或 Apache-2.0",
                 "matrix-research-inc/egui-elegance",
             ),
+            (
+                "RasterLottie",
+                "MIT 或 Apache-2.0",
+                "neodyland/rasterlottie",
+            ),
             ("egui_dock", "MIT", "anhosh/egui_dock"),
             ("wgpu", "MIT 或 Apache-2.0", "gfx-rs/wgpu"),
             ("tiny-skia", "BSD-3-Clause", "RazrFalcon/tiny-skia"),
@@ -157,6 +162,9 @@ impl Studio {
     fn file_menu(&mut self, ui: &mut Ui, opened: bool, has_scene: bool, dirty: bool) -> Result<()> {
         Command::New.menu(self, ui)?;
         Command::Open.menu(self, ui)?;
+        if action(ui, true, "自动保存与崩溃恢复中心", "") {
+            self.recovery.present();
+        }
         submenu(
             ui,
             "本次最近打开",
@@ -640,7 +648,7 @@ impl Studio {
                 "素材包与动画",
                 &[
                     "zip", "fla", "xfl", "xml", "swf", "psd", "png", "apng", "gif", "webp", "jpg",
-                    "jpeg", "svg", "json", "mp4", "mov", "webm", "mkv", "m4v",
+                    "jpeg", "svg", "json", "lottie", "mp4", "mov", "webm", "mkv", "m4v",
                 ],
             )
             .pick_files()

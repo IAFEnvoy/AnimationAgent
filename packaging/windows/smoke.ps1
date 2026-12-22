@@ -1,5 +1,5 @@
 # PowerShell 7. Test the installer without registering a second copy of the app.
-param([Parameter(Mandatory)][string]$Installer, [string]$ScriptFixture)
+param([Parameter(Mandatory)][string]$Installer, [string]$ScriptFixture, [switch]$Serial)
 $ErrorActionPreference='Stop'
 $Installer=(Resolve-Path -LiteralPath $Installer).Path
 $manifest=Get-Content -Raw -LiteralPath "$Installer.files.json" | ConvertFrom-Json
@@ -19,11 +19,32 @@ try {
         $path=Join-Path $dest $item.path
         if ((Get-FileHash -LiteralPath $path).Hash -ne $item.sha256) { throw "文件校验失败 $path" }
     }
+    if (@(Get-ChildItem -LiteralPath "$dest/fonts" -File).Count -ne 3) { throw '字体数量异常' }
+    foreach ($font in 'LXGWWenKai','MaShanZheng','ZCOOLQingKeHuangYou') {
+        foreach ($rel in "fonts/$font-Regular.ttf","licenses/$font-LICENSE-OFL-1.1.txt") {
+            $src = Join-Path "$PSScriptRoot/../../fonts" (Split-Path $rel -Leaf)
+            if ((Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath "$dest/$rel").Hash) { throw "字体或授权不匹配 $rel" }
+        }
+    }
     $bundled = [IO.Path]::GetFileName($Installer) -notmatch '-no-ffmpeg(?:-|\.)'
     if (Test-Path -LiteralPath "$dest/packaging") { throw '安装目录包含构建文件夹' }
+    foreach ($link in [regex]::Matches((Get-Content -Raw -LiteralPath "$dest/README.md"), '\]\(([^)]+)\)')) {
+        if (!(Test-Path -LiteralPath (Join-Path $dest $link.Groups[1].Value))) { throw "帮助链接失效 $link" }
+    }
+    foreach ($name in 'effect.xml','effect.wgsl') {
+        if (!(Test-Path -LiteralPath "$dest/effects/soft_light/$name")) { throw "柔光特效缺失 $name" }
+    }
+    if (Test-Path -LiteralPath "$dest/docs") { throw '安装包不应包含开发文档' }
+    foreach ($skill in 'animationagent-mcp','animationagent-effects') {
+        $body = Get-Content -Raw -LiteralPath "$dest/skills/$skill/SKILL.md"
+        if ($body -notmatch "(?m)^name: $skill\s*$" -or $body -notmatch '(?m)^description: .+') { throw "Skill 元数据错误 $skill" }
+    }
+    foreach ($shader in 'host','abi2','pixel','mesh','graph') {
+        if (!(Test-Path -LiteralPath "$dest/skills/animationagent-effects/references/$shader.wgsl")) { throw "缺少插件接口 $shader" }
+    }
     $examples = Get-ChildItem -LiteralPath "$dest/examples" -Force | Sort-Object Name
     if (($examples.Name -join ',') -ne 'chimes.wav,stage.aaproj') { throw '示例清单不符' }
-    foreach ($name in 'FAA-LICENSE-Apache-2.0','ORT-LICENSE-MIT','LangChainRS-LICENSE-MIT',
+    foreach ($name in 'RasterLottie-LICENSE-MIT','FAA-LICENSE-Apache-2.0','ORT-LICENSE-MIT','LangChainRS-LICENSE-MIT',
         'AniCraft-LICENSE-MIT','AniCraft-LICENSE-Apache-2.0','PixiGlow-LICENSE-MIT','PixiMotionBlur-LICENSE-MIT') {
         if (!(Test-Path -LiteralPath "$dest/licenses/$name.txt" -PathType Leaf)) { throw "许可缺失 $name" }
     }
@@ -55,6 +76,13 @@ try {
         if (!(Test-Path -LiteralPath (Join-Path $dest $required) -PathType Leaf)) {throw "AI 组件缺失 $required"}
     }
     if (Get-ChildItem -LiteralPath $dest -Recurse -File | Where-Object Extension -in '.onnx','.gguf','.safetensors','.pth') { throw '安装包不应包含模型权重' }
+    $hello = '{"protocol":1,"id":1,"op":"hello"}' | & "$dest/infer.exe" --rpc | ConvertFrom-Json
+    if ($LASTEXITCODE -or $hello.protocol -ne 1 -or $hello.result.provider -ne 'cpu' -or
+        $hello.result.adapters -notcontains 'modnet' -or $hello.result.adapters -notcontains 'vits-zh') {
+        throw '标准推理包握手失败或 CPU 适配器缺失'
+    }
+    $devices = '{"protocol":1,"id":2,"op":"devices"}' | & "$dest/infer.exe" --rpc | ConvertFrom-Json
+    if ($LASTEXITCODE -or $devices.result -notcontains 'cpu:0') { throw '标准推理包无法加载 CPU 设备' }
     Invoke-CheckedProcess (Join-Path $dest 'screenplay.exe') '--version'
     $app=Join-Path $dest 'animation-agent.exe'
     foreach ($module in 'agent','project','audio','typography','import') {
@@ -62,6 +90,7 @@ try {
     }
     if (Test-Path -LiteralPath "$dest\aa_editor.dll") { throw "安装包包含旧编辑器 DLL" }
     if (Test-Path -LiteralPath "$dest\aa_render.dll") { throw "安装包包含旧渲染 DLL" }
+    if ($Serial) { & "$PSScriptRoot/test-serial.ps1" -Folder $dest -Work $work }
     if ($ScriptFixture) {
         $doc=Join-Path $dest '我的 剧本.aascript'
         Copy-Item -LiteralPath $ScriptFixture -Destination $doc
@@ -91,6 +120,8 @@ try {
     } finally {
         Move-Item -LiteralPath $held -Destination $import
     }
+    $env:ANIMATION_AGENT_SMOKE='about'
+    Invoke-CheckedProcess $app ('desktop "'+$dest+'\examples\stage.aaproj"')
     $env:ANIMATION_AGENT_SMOKE='menu-文件'
     Invoke-CheckedProcess $app ('desktop "'+$dest+'\examples\stage.aaproj"')
     $env:ANIMATION_AGENT_SMOKE='ai-settings'
@@ -133,15 +164,19 @@ try {
     $dir=Join-Path $env:LOCALAPPDATA 'AnimationAgent\effects\sepia'
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     Copy-Item -Path "$dest\effects\sepia\*" -Destination $dir
-    $sha=[Security.Cryptography.IncrementalHash]::CreateHash('SHA256')
-    foreach ($file in 'effect.xml','effect.wgsl') {
-        $text=[IO.File]::ReadAllText((Join-Path $dir $file)).Replace([string][char]13+[char]10,[string][char]10)
-        $bytes=[Text.Encoding]::UTF8.GetBytes($text)
-        $sha.AppendData([BitConverter]::GetBytes([uint64]$bytes.Length))
-        $sha.AppendData($bytes)
+    function PluginDigest([string]$dir) {
+        $sha=[Security.Cryptography.IncrementalHash]::CreateHash('SHA256')
+        foreach ($file in 'effect.xml','effect.wgsl') {
+            $text=[IO.File]::ReadAllText((Join-Path $dir $file)).Replace([string][char]13+[char]10,[string][char]10)
+            $bytes=[Text.Encoding]::UTF8.GetBytes($text)
+            $sha.AppendData([BitConverter]::GetBytes([uint64]$bytes.Length))
+            $sha.AppendData($bytes)
+        }
+        $digest=[Convert]::ToHexString($sha.GetHashAndReset()).ToLowerInvariant()
+        $sha.Dispose()
+        return $digest
     }
-    $digest=[Convert]::ToHexString($sha.GetHashAndReset()).ToLowerInvariant()
-    $sha.Dispose()
+    $digest=PluginDigest $dir
     $project=Join-Path $work 'plugin.anime'
     $out=Join-Path $work 'plugin.mp4'
     @"
@@ -175,6 +210,22 @@ try {
     $frame=[IO.File]::ReadAllBytes($rgb)
     if ($frame.Length -ne 12288 -or [Math]::Abs($frame[0]-100) -gt 6 -or [Math]::Abs($frame[1]-89) -gt 6 -or [Math]::Abs($frame[2]-69) -gt 6) { throw "插件导出颜色错误 $($frame[0..2])" }
     Write-Host "外部特效导出首像素 $($frame[0..2])"
+    # Exercise the actual Markdown example, not a separate fixture.
+    $skill=Get-Content -Raw -LiteralPath "$dest/skills/animationagent-effects/SKILL.md"
+    $gray=Join-Path $env:LOCALAPPDATA 'AnimationAgent/effects/gray_mix'
+    New-Item -ItemType Directory -Path $gray | Out-Null
+    foreach ($ext in 'xml','wgsl') {
+        $match=[regex]::Match($skill, '(?s)```'+$ext+'\r?\n(.+?)\r?\n```')
+        if (!$match.Success) { throw "缺少插件示例 $ext" }
+        Set-Content -LiteralPath "$gray/effect.$ext" -Value $match.Groups[1].Value -Encoding utf8
+    }
+    $sample=(Get-Content -Raw -LiteralPath $project).Replace('org.animationagent.example.sepia','org.example.graymix').Replace($digest,(PluginDigest $gray))
+    Set-Content -LiteralPath "$work/gray.anime" -Value $sample -Encoding utf8
+    Invoke-CheckedProcess $app ('export "'+$work+'\gray.anime" "'+$work+'\gray.mp4"')
+    Invoke-CheckedProcess $decoder ('-v error -i "'+$work+'\gray.mp4" -frames:v 1 -f rawvideo -pix_fmt rgb24 "'+$work+'\gray.rgb"')
+    $color=[IO.File]::ReadAllBytes("$work/gray.rgb")
+    if ($color.Length -ne 12288 -or ($color[0..2] | Where-Object { [Math]::Abs($_ - 54) -gt 6 })) { throw "灰度示例输出错误 $($color[0..2])" }
+    Write-Host "Skill 灰度示例首像素 $($color[0..2])"
     $env:LOCALAPPDATA=$local
     $sentinel=Join-Path $dest 'user-file.txt'
     'keep' | Set-Content -LiteralPath $sentinel

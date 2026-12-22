@@ -51,10 +51,15 @@ async def main(root):
     shutil.copy('examples/stage.aaproj', project)
     shutil.copy('examples/chimes.wav', root)
     async with connect('mcp-editor', project) as (editor, tools):
-        assert set(tools) == {'list_scenes', 'read_scene', 'apply_commands'}
+        assert {'list_scenes', 'read_scene', 'apply_commands', 'check_animation_quality', 'preview_commands', 'preview_track_edits'} <= set(tools)
         scene = (await call(editor, 'list_scenes'))['episodes'][0]['scenes'][0]['id']
         before = await call(editor, 'read_scene', scene=scene)
         args = dict(scene=scene, revision=before['revision'], commands=[{'op':'title','text':'连接测试'}])
+        quality = await call(editor, 'check_animation_quality', scene=scene, revision=before['revision'])
+        assert quality['layout_samples'] == 9
+        preview = await call(editor, 'preview_commands', **args)
+        assert preview['changes'] and preview['revision'] == before['revision']
+        assert await call(editor, 'read_scene', scene=scene) == before
         await call(editor, 'apply_commands', **args)
         assert (await call(editor, 'read_scene', scene=scene))['scene']['title'] == '连接测试'
         assert field(await editor.call_tool('apply_commands', args), 'is_error', 'isError')
@@ -68,7 +73,7 @@ async def main(root):
     source = Path(shutil.copy(sys.argv[1], root))
     original = source.read_bytes()
     async with connect('mcp-source', source) as (client, tools):
-        assert set(tools) == {'read_source', 'navigate_source', 'apply_source_edits', 'save_source_copy'}
+        assert {'read_source', 'navigate_source', 'apply_source_edits', 'save_source_copy'} <= set(tools)
         snap = await call(client, 'read_source')
         scope = {key: snap[key] for key in ('document','revision','frame')}
         if snap['symbols']:

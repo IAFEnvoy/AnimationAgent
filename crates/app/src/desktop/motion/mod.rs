@@ -1,5 +1,6 @@
 //! Animation definitions and reusable, name-addressed character motions.
 mod draft;
+mod library;
 mod panel;
 mod presets;
 mod ruler;

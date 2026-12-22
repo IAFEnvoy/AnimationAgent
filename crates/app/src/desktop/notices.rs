@@ -32,6 +32,7 @@ pub(super) fn error_icon(ui: &mut Ui, size: f32) {
 #[derive(Default)]
 pub(super) struct Notices {
     pub history: bool,
+    pub recovery_requested: bool,
     pub mascot: bool,
     initialized: bool,
     previous: String,
@@ -88,6 +89,7 @@ impl Notices {
                 "请确认",
                 "已关闭",
                 "已保存",
+                "已移除",
                 "区间已",
             ]
             .iter()
@@ -213,7 +215,11 @@ impl Notices {
                         if ui.button("复制详情").clicked() {
                             ctx.copy_text(text.clone());
                         }
-                        done = ui.button("关闭").clicked();
+                        if *error && ui.button("恢复中心").clicked() {
+                            self.recovery_requested = true;
+                            done = true;
+                        }
+                        done |= ui.button("关闭").clicked();
                     });
                 });
             if done || !open {

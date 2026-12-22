@@ -168,9 +168,16 @@ impl PathEditor {
         f.objects[i] = Self::pose(&base, t, &keys[self.selected.min(keys.len() - 1)]);
         f.objects.extend(ghosts);
     }
-    pub fn draw(&mut self, ui: &mut Ui, rect: Rect, area: Rect, d: &mut Document) {
+    pub fn draw(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        area: Rect,
+        d: &mut Document,
+        hits: &[crate::render::Hit],
+    ) {
         if self.draft.is_some() {
-            self.draw_draft(ui, rect, area, d);
+            self.draw_draft(ui, rect, area, d, hits);
             return;
         }
         let Some(t) = self.track(d) else { return };
@@ -501,7 +508,14 @@ impl PathEditor {
             }
         }
     }
-    fn draw_draft(&mut self, ui: &mut Ui, rect: Rect, area: Rect, d: &mut Document) {
+    fn draw_draft(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        area: Rect,
+        d: &mut Document,
+        hits: &[crate::render::Hit],
+    ) {
         if !ui.is_enabled() || rect.width() <= 0. || rect.height() <= 0. {
             return;
         }
@@ -598,27 +612,15 @@ impl PathEditor {
                 .or(response.interact_pointer_pos())
         {
             let f = motion_frame(d, &self.owner, &p.animation, &p.excluded, p.time);
-            let cam = Aff::camera(&f.camera);
             let local = (pos - rect.min) / rect.size();
-            let hit = f.objects.iter().enumerate().rev().find(|(i, o)| {
-                if o["spawned"] == false
-                    || matches!(
-                        st(o, "type"),
-                        "composite" | "mask" | "light" | "audio" | "screen_effect"
-                    )
-                    || n(o, "alpha", 1.) <= 0.
-                {
-                    return false;
-                }
-                let world = cam.mul(world_transform(&f.objects, *i));
-                if (world.0 * world.4 - world.1 * world.3).abs() <= 1e-10 {
-                    return false;
-                }
-                let [x, y] = world.inv().xy(local.x, local.y);
-                x.abs() <= n(o, "width", 100.) * 0.5 && y.abs() <= n(o, "height", 100.) * 0.5
-            });
+            // Use the displayed frame's paint order, glyph alpha and inherited masks.
+            let hit = hits
+                .iter()
+                .rev()
+                .find(|h| h.covers(local.x, local.y))
+                .and_then(|h| f.objects.iter().find(|o| o["id"] == h.id));
             self.grab = None;
-            if let Some((_, hit)) = hit {
+            if let Some(hit) = hit {
                 // Selection only; never write interpolated poses into the scene.
                 d.object = st(hit, "id").to_owned();
                 if let Some(track) =

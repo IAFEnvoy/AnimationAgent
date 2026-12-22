@@ -421,6 +421,7 @@ dependencies = [
  "libloading 0.8.9",
  "png",
  "pollster",
+ "rasterlottie",
  "rayon",
  "reqwest",
  "resvg",
@@ -3723,6 +3724,19 @@ name = "rangemap"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2d43a8c8c74056248124068fde0df374d1ddf9039e747d190f01c36faeaab08"
+
+[[package]]
+name = "rasterlottie"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d927b491163e8ef9fc7859e900beba5a4e3331021e73a068982ffbe40c38b359"
+dependencies = [
+ "rustc-hash 2.1.5",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tiny-skia 0.12.0",
+]
 
 [[package]]
 name = "raw-window-handle"

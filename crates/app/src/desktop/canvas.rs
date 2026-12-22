@@ -330,7 +330,7 @@ impl Studio {
             }
         }
         if let Some(path) = &mut self.path_editor {
-            path.draw(ui, rect, area, &mut self.doc);
+            path.draw(ui, rect, area, &mut self.doc, view.stage.hits());
             return Ok(());
         }
         let mut handle = None;
