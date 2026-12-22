@@ -3,6 +3,7 @@ use super::*;
 pub(super) mod batch;
 mod inventory;
 mod pictures;
+pub(super) mod personal;
 mod relink;
 mod templates;
 mod video;
@@ -175,6 +176,7 @@ fn delete_items(p: &mut V, field: &str, selected: &BTreeSet<String>) -> (usize, 
 
 impl Studio {
     pub(super) fn assets(&mut self, ui: &mut Ui) -> Result<()> {
+        if self.personal_controls(ui)? {return Ok(())}
         let path = self.doc.asset_path();
         let scope = e::Id::unique(("asset-manager", &path));
         ui.menu_button("＋ 导入 ▾", |ui| -> Result<()> {
@@ -355,6 +357,9 @@ impl Studio {
                                             }
                                         }
                                         video::menu(ui, self, &item);
+                                        if ui.small_button("收进库").on_hover_text("预览依赖并收进我的素材库").clicked() {
+                                            self.collect_personal(field, key);
+                                        }
                                         let mut mark = selected.contains(key);
                                         if ui.checkbox(&mut mark, "选择").changed() {
                                             if mark {
@@ -389,6 +394,7 @@ impl Studio {
                         } else { self.insert_asset(kind, &item); }
                     }
                     video::menu(ui, self, &item);
+                    if ui.small_button("收进库").clicked() {self.collect_personal(field, &key);}
                     if kind == "character" && ui.small_button("建人物").clicked() {
                         crate::library::add_actor(&mut self.doc.p, &item);
                         self.workspace.request(PanelId::Actors);

@@ -3,6 +3,7 @@ mod captures;
 mod checkpoints;
 mod disk;
 mod frame;
+mod grading;
 mod plugins;
 pub(crate) mod preview;
 pub mod stage;

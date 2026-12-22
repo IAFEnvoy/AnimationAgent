@@ -71,6 +71,9 @@ try {
     foreach ($shader in 'abi2','pixel','mesh','graph') {
         Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\skills\animationagent-effects\references\$shader.wgsl"
     }
+    Copy-Item -Recurse -LiteralPath 'skills/animationagent-effects/templates' -Destination "$stage/skills/animationagent-effects"
+    python tools/check-skills.py --payload $stage
+    if ($LASTEXITCODE -ne 0) { throw 'Skill 或插件模板校验失败。' }
     $notices = @{
         'RasterLottie-LICENSE-MIT.txt' = "$PSScriptRoot/RasterLottie-LICENSE-MIT.txt"
         'ORT-LICENSE-MIT.txt' = "$OrtRoot/LICENSE"

@@ -1,8 +1,9 @@
 mod adapters;
+mod metrics;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead},
+    io::{self, BufRead, Write},
     time::Instant,
 };
 const DML: bool = cfg!(feature = "directml");
@@ -26,8 +27,13 @@ fn dispatch(r: &Value) -> Result<Value> {
     };
     match op {
         "hello" | "capabilities" => Ok(
-            json!({"provider":provider,"adapters":adapters,"format":"onnx","version":option_env!("AA_RUNTIME_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))}),
+            json!({"persistent":true,"provider":provider,"adapters":adapters,"format":"onnx","version":option_env!("AA_RUNTIME_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))}),
         ),
+        "identity" => Ok(if DML {
+            metrics::identity().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        }),
         "devices" => {
             init()?;
             drop(adapters::builder(false)?);
@@ -39,7 +45,11 @@ fn dispatch(r: &Value) -> Result<Value> {
                 "不支持该适配器"
             );
             let start = Instant::now();
+            progress(r, "initialize");
+            let baseline = (op == "benchmark").then(metrics::memory);
             init()?;
+            let init_us = start.elapsed().as_micros();
+            progress(r, "load");
             let mut result = if op == "probe" {
                 let f = if r["adapter"] == "modnet" {
                     "model.onnx"
@@ -53,6 +63,10 @@ fn dispatch(r: &Value) -> Result<Value> {
             } else {
                 adapters::run(r)?
             };
+            if op == "benchmark" {
+                result["baseline"] = json!(baseline);
+                result["initUs"] = json!(init_us);
+            }
             result["elapsedMs"] = json!(start.elapsed().as_millis());
             Ok(result)
         }
@@ -66,15 +80,36 @@ fn main() -> Result<()> {
         init()?;
         return adapters::run(&r).map(|_| ());
     }
-    // One task per process. The owner cancels by terminating the worker.
-    let r: Value = serde_json::from_str(&io::stdin().lock().lines().next().context("缺少请求")??)?;
-    let id = &r["id"];
-    let reply = match dispatch(&r) {
-        Ok(result) => json!({"protocol":1,"id":id,"result":result}),
-        Err(e) => json!({"protocol":1,"id":id,"error":format!("{e:#}")}),
-    };
-    println!("{reply}");
+    for line in io::stdin().lock().lines() {
+        let r: Value = match serde_json::from_str(&line?) {
+            Ok(r) => r,
+            Err(e) => {
+                emit(json!({"protocol":1,"id":null,"error":e.to_string()}))?;
+                continue;
+            }
+        };
+        let result = dispatch(&r);
+        let stop = result.is_ok() && r["op"] == "shutdown";
+        let id = &r["id"];
+        emit(match result {
+            Ok(result) => json!({"protocol":1,"id":id,"result":result}),
+            Err(e) => json!({"protocol":1,"id":id,"error":format!("{e:#}")}),
+        })?;
+        if stop {
+            break;
+        }
+    }
     Ok(())
+}
+fn emit(value: Value) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{value}")?;
+    out.flush()
+}
+fn progress(r: &Value, stage: &str) {
+    if r["progress"] == true && r["id"].is_u64() && r.get("op").is_some() {
+        let _ = emit(json!({"protocol":1,"id":r["id"],"stage":stage}));
+    }
 }
 #[test]
 fn negotiation() {

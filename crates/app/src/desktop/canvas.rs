@@ -127,6 +127,32 @@ impl Studio {
             view.node_image = None;
         }
         let playing = self.playing.is_some();
+        let vector_target = if self.setup
+            && !playing
+            && draft.is_none()
+            && self.path_editor.is_none()
+            && self.edit.record.is_none()
+            && self.group.len() <= 1
+            && let Some(i) = self.doc.selected()
+            && self.doc.objs()[i]["aaVector"].is_object()
+            && !self
+                .edit
+                .locked
+                .iter()
+                .any(|id| within(self.doc.objs(), &self.doc.objs()[i], id))
+        {
+            let id = ui
+                .scope_id()
+                .with(("vector", self.doc.ep, self.doc.sc, &self.doc.object));
+            crate::inspector::vector::canvas_tools(
+                ui,
+                id,
+                &mut self.doc.scene_mut()["setup"]["objects"][i]["aaVector"],
+            )
+            .map(|target| (i, target))
+        } else {
+            None
+        };
         let request = StageRequest {
             root: self.doc.root(),
             project: &self.doc.p,
@@ -311,6 +337,21 @@ impl Studio {
         }
         if self.workspace.hand {
             response.on_hover_cursor(e::CursorIcon::Grab);
+            return Ok(());
+        }
+        if let Some((i, target)) = vector_target
+            && block_draft.is_none()
+        {
+            self.drag = None;
+            if let Some(hit) = view.stage.hits().iter().find(|h| h.id == self.doc.object) {
+                target.draw(
+                    ui,
+                    &mut self.doc.scene_mut()["setup"]["objects"][i]["aaVector"],
+                    area,
+                    rect,
+                    hit.transform,
+                );
+            }
             return Ok(());
         }
         if !self.setup

@@ -1,4 +1,5 @@
 pub(crate) mod final_cut;
+mod personal;
 pub(crate) mod quality;
 use crate::{agent, editor::*};
 use anyhow::{Context, Result, bail, ensure};
@@ -70,6 +71,7 @@ pub fn tools(delegate: bool) -> Vec<V> {
         catalog.push(spec);
     }
     catalog.extend(tracks::project_specs());
+    catalog.extend(personal::specs());
     catalog
 }
 fn check_revision(s: &V, args: &V) -> Result<()> {
@@ -184,6 +186,9 @@ pub(crate) fn project_read(project: &V, root: &Path, name: &str, args: &V) -> Re
         let s = scene(project, args["scene"].as_str().context("需要场景 ID")?)?;
         return Ok(Some(validate::scene(s, args, Some((project, root)))?));
     }
+    if matches!(name, "search_library" | "inspect_library_item") {
+        return personal::read(project, name, args).map(Some);
+    }
     tracks::project_read(project, name, args)
 }
 pub(crate) use tracks::is_project_write;
@@ -200,11 +205,20 @@ pub(crate) fn commit_project(
             expected.is_none_or(|old| old == project),
             "工程已在外部修改，请重新打开"
         );
-        let result = tracks::project_write(project, name, args)?.context("非工程写入工具")?;
+        let result = if name == "import_library_item" {
+            personal::import(project, &crate::package::parent(path)?, args)?
+        } else {
+            tracks::project_write(project, name, args)?.context("非工程写入工具")?
+        };
         sync_legacy(project)?;
         output = Some((result, project.clone()));
         Ok(())
     })?;
+    if name == "import_library_item"
+        && let Ok(store) = crate::project::personal::Store::current()
+    {
+        let _ = store.flag(args["id"].as_str().unwrap_or_default(), "used");
+    }
     output.context("工程修改未完成")
 }
 pub(crate) fn agent_frame(

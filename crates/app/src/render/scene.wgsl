@@ -66,6 +66,24 @@ fn fragment(v:Raster)->@location(0) vec4f{
     let px=textureSampleLevel(img,samp,uv,0);
     var color=px*v.tint;
     if v.local.y>.5{color=vec4f(color.rgb/max(px.a,.00001),color.a);}
+    if kind==13. {
+        // Straight RGB. Signed dominance threshold: green (+), blue (-).
+        var c=color.rgb;
+        if v.fx.y!=0. {
+            let green=v.fx.y>0.;
+            let primary=select(c.b,c.g,green);
+            let other=max(c.r,select(c.g,c.b,green));
+            let excess=max(primary-other,0.);
+            let threshold=abs(v.fx.y);
+            let matte=smoothstep(max(0.,threshold-v.fx.z),min(1.,threshold+v.fx.z),excess);
+            color.a*=1.-matte;
+            c-=select(vec3f(0.,0.,1.),vec3f(0.,1.,0.),green)*excess*v.fx.w;
+        }
+        let gray=dot(c,vec3f(.299,.587,.114));
+        c=mix(vec3f(gray),c,v.rgb.z);
+        c=(c-.5)*v.rgb.y+.5+v.rgb.x+vec3f(v.rgb.w,0.,-v.rgb.w);
+        color=vec4f(clamp(c,vec3f(0.),vec3f(1.)),color.a);
+    }
     var coverage=1.;
     var ci=u32(round(v.mask.x));
     while ci<u32(round(v.mask.y)){

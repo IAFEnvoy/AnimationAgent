@@ -58,6 +58,10 @@ pub(super) fn panel(ui: &mut Ui, d: &mut Document, i: usize) {
                     .range(0.25..=4.),
             )
             .changed();
+        changed |= ui
+            .checkbox(&mut clip.reverse, "倒放")
+            .on_hover_text("从出点向入点播放，入点和出点仍按素材时间填写")
+            .changed();
         let duration = clip.duration_ms();
         ui.weak(format!(
             "片长 {:.3} 秒 · 结束于 {:.3} 秒",
@@ -81,7 +85,12 @@ pub(super) fn panel(ui: &mut Ui, d: &mut Document, i: usize) {
     let audio_only = o["aaVideoAudioOnly"] == true;
     let mut detach = false;
     section(ui, "视频原声", true, |ui| {
-        changed |= ui.checkbox(&mut clip.audio_enabled, "播放原声").changed();
+        let label = if clip.reverse {
+            "倒放原声（取消则静音）"
+        } else {
+            "播放原声"
+        };
+        changed |= ui.checkbox(&mut clip.audio_enabled, label).changed();
         ui.add_enabled_ui(clip.audio_enabled, |ui| {
             changed |= ui.checkbox(&mut preserve, "变速不变调（atempo）").changed();
             let mut volume = clip.volume * 100.;
@@ -266,6 +275,7 @@ fn video_detach_preserves_clip_without_duplicate_picture() {
     d.p = json!({"episodes":[{"scenes":[{"setup":{"objects":[{"id":"v","refId":"src","type":"prop","name":"样片"}]}}]}]});
     let asset = json!({"durationMs":5000});
     let mut clip = VideoClip::read(&V::Null, &asset);
+    clip.reverse = true;
     clip.source_in_ms = 500.;
     clip.audio_enabled = true;
     d.scene_mut()["setup"]["objects"][0]["aaPreservePitch"] = json!(true);

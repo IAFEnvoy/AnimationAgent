@@ -27,6 +27,7 @@ pub(crate) struct Center {
     editing: String,
     apis: bool,
     runtimes:runtimes::Page,
+    stage:Arc<std::sync::Mutex<String>>,
     cancel:Arc<std::sync::atomic::AtomicBool>,
     url: String,
     wav: Option<std::path::PathBuf>,
@@ -111,7 +112,7 @@ impl Center {
                     Err(_) => "抠图线程中断".into(),
                 };
             } else {
-                self.message = "本地正在抠图…".into();
+                self.message = format!("本地抠图：{}…", self.stage.lock().unwrap());
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(150));
             }
@@ -265,7 +266,7 @@ impl Center {
                                             None
                                         };
                                         let verify = ui.button("校验目录").clicked();
-                                        if m.adapter=="modnet" && ui.add_enabled(ready && self.matte.is_none() && !self.runtimes.busy(),egui::Button::new("选择图片抠图…")).clicked(){self.cancel=Default::default();self.matte=cutout::start(m.clone(),self.cancel.clone());}
+                                        if m.adapter=="modnet" && ui.add_enabled(ready && self.matte.is_none() && !self.runtimes.busy(),egui::Button::new("选择图片抠图…")).clicked(){self.cancel=Default::default();self.stage=Default::default();self.matte=cutout::start(m.clone(),self.cancel.clone(),self.stage.clone());}
                                         if m.adapter=="vits-zh" && ui
                                             .add_enabled(ready, egui::Button::new("选为配音"))
                                             .clicked()

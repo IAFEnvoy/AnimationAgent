@@ -1,4 +1,5 @@
 use super::*;
+mod grading;
 mod video;
 pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
     use crate::desktop::appearance;
@@ -337,6 +338,9 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
             }
         });
         video::panel(ui, d, i);
+        if matches!(kind.as_str(), "prop" | "background" | "symbol" | "expression" | "image" | "video") {
+            grading::panel(ui, &mut d.scene_mut()["setup"]["objects"][i]);
+        }
         still::panel(ui, d, i, time)?;
         crate::library::selected_media(ui, d, i)?;
     } else {

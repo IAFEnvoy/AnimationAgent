@@ -47,6 +47,11 @@ impl Mix {
                 end: f64::from(end) / 1000.,
                 gain: v.volume,
                 repeat: false,
+                reverse_frames: v.reverse.then(|| {
+                    (f64::from(v.source_out_ms - v.source_in_ms) * f64::from(rate)
+                        / (1000. * f64::from(tempo)))
+                    .round() as usize
+                }),
                 video_period: looping.then(|| f64::from(v.duration_ms()) / 1000.),
                 fade_in: f64::from(v.fade_in_ms) / 1000.,
                 fade_out: f64::from(v.fade_out_ms) / 1000.,
@@ -64,6 +69,7 @@ fn extract(
     tempo: f32,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Vec<f32>, u32)> {
+    const MAX_SAMPLES: usize = 128 * 1024 * 1024;
     let mut pcm = Vec::new();
     let exe = encoder::executable();
     if let Ok(exe) = &exe {
@@ -80,7 +86,7 @@ fn extract(
                     bail!("音频准备已取消");
                 }
                 ensure!(
-                    pcm.len() + samples.len() <= 128 * 1024 * 1024,
+                    samples.len() <= MAX_SAMPLES.saturating_sub(pcm.len()),
                     "视频原声片段过长，请缩短选区"
                 );
                 pcm.try_reserve(samples.len())?;
@@ -120,7 +126,7 @@ fn extract(
         let last = out.saturating_sub(cursor).min(frames);
         let window = &data[first * 2..last * 2];
         ensure!(
-            pcm.len() + window.len() <= 128 * 1024 * 1024,
+            window.len() <= MAX_SAMPLES.saturating_sub(pcm.len()),
             "视频原声片段过长，请缩短选区"
         );
         pcm.try_reserve(window.len())?;
@@ -137,4 +143,30 @@ fn extract(
         result?;
     }
     Ok((pcm, rate))
+}
+
+#[test]
+fn reverse_stereo_short_track_loops_without_padding() {
+    let mut mix = Mix::default();
+    mix.0.push(Clip {
+        samples: vec![0.1, 0.2, 0.3, 0.4].into(),
+        offset: 0.,
+        rate: 4.,
+        start: 0.,
+        end: 2.,
+        gain: 1.,
+        repeat: false,
+        reverse_frames: Some(4),
+        video_period: Some(1.),
+        fade_in: 0.,
+        fade_out: 0.,
+    });
+    for base in [0., 1.] {
+        assert_eq!(mix.sample(base), [0.; 2]);
+        assert_eq!(mix.sample(base + 0.5), [0.3, 0.4]);
+        assert_eq!(mix.sample(base + 0.75), [0.1, 0.2]);
+    }
+    assert_eq!(mix.sample(2.), [0.; 2]);
+    mix.0[0].reverse_frames = Some(usize::MAX);
+    assert_eq!(mix.sample(0.), [0.; 2]);
 }

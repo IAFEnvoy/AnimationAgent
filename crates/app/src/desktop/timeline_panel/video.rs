@@ -25,12 +25,26 @@ fn edit(c: &mut VideoClip, handle: Handle, delta: f32, source_end: f32, total: f
     match handle {
         Handle::Body => c.start_ms = (c.start_ms + delta).clamp(0., total.min(86_400_000.)),
         Handle::Left => {
+            let available = if c.reverse {
+                source_end - c.source_out_ms
+            } else {
+                c.source_in_ms
+            };
             let shift = (delta * rate).clamp(
-                (-c.source_in_ms).max(-c.start_ms * rate),
+                (-available).max(-c.start_ms * rate),
                 (c.source_out_ms - c.source_in_ms - min_span).max(0.),
             );
             c.start_ms = (c.start_ms + shift / rate).max(0.);
-            c.source_in_ms = (c.source_in_ms + shift).max(0.);
+            if c.reverse {
+                c.source_out_ms = (c.source_out_ms - shift).min(source_end);
+            } else {
+                c.source_in_ms = (c.source_in_ms + shift).max(0.);
+            }
+        }
+        Handle::Right if c.reverse => {
+            c.source_in_ms = (c.source_in_ms - delta * rate)
+                .min(c.source_out_ms - min_span)
+                .max(0.);
         }
         Handle::Right => {
             c.source_out_ms = (c.source_out_ms + delta * rate)
@@ -54,7 +68,12 @@ impl Studio {
     pub(super) fn video_cut(&self, i: usize) -> Option<f32> {
         let o = &self.doc.objs()[i];
         let c = VideoClip::read(o, asset(&self.doc.p, o));
-        let cut = c.source_in_ms + (self.time - c.start_ms) * c.playback_rate;
+        let distance = (self.time - c.start_ms) * c.playback_rate;
+        let cut = if c.reverse {
+            c.source_out_ms - distance
+        } else {
+            c.source_in_ms + distance
+        };
         let min = c.playback_rate.max(1.);
         (cut >= c.source_in_ms + min && cut <= c.source_out_ms - min).then_some(cut)
     }
@@ -72,11 +91,16 @@ impl Studio {
         let a = asset(&self.doc.p, o);
         let mut head = VideoClip::read(o, a);
         let mut tail = VideoClip::read(o, a);
-        head.source_out_ms = cut;
+        if head.reverse {
+            head.source_in_ms = cut;
+            tail.source_out_ms = cut;
+        } else {
+            head.source_out_ms = cut;
+            tail.source_in_ms = cut;
+        }
         head.end_mode = "hide".into();
         head.fade_out_ms = 0.;
         head.fade_in_ms = head.fade_in_ms.min(head.duration_ms());
-        tail.source_in_ms = cut;
         tail.start_ms = self.time;
         tail.fade_in_ms = 0.;
         tail.fade_out_ms = tail.fade_out_ms.min(tail.duration_ms());
@@ -215,7 +239,8 @@ impl Studio {
                 pos2(x, rect.center().y),
                 e::Align2::LEFT_CENTER,
                 format!(
-                    "{name}  {:.2}s  {}×",
+                    "{name}  {}{:.2}s  {}×",
+                    if c.reverse { "倒放 " } else { "" },
                     c.duration_ms() / 1000.,
                     c.playback_rate
                 ),
@@ -233,6 +258,7 @@ impl Studio {
                 st(a, "url"),
                 (c.source_out_ms - c.source_in_ms) / 1000.,
                 c.source_in_ms / 1000.,
+                c.reverse,
             );
         }
         let select = response.clicked() || response.drag_started();
@@ -301,6 +327,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reverse_trim_preserves_source_at_stationary_edge() {
+        let o = json!({"videoClip":{"reverse":true,"startMs":500,"sourceInMs":200,"sourceOutMs":2200,"playbackRate":2}});
+        let mut c = VideoClip::read(&o, &json!({"durationMs":3000}));
+        edit(&mut c, Handle::Left, 100., 3000., 1500.);
+        assert_eq!(
+            (c.start_ms, c.source_out_ms, c.source_in_ms),
+            (600., 2000., 200.)
+        );
+        edit(&mut c, Handle::Right, -100., 3000., 1500.);
+        assert_eq!((c.source_in_ms, c.source_out_ms), (400., 2000.));
+        edit(&mut c, Handle::Left, -5000., 3000., 1500.);
+        assert_eq!((c.start_ms, c.source_out_ms), (100., 3000.));
+        edit(&mut c, Handle::Right, 5000., 3000., 1500.);
+        assert_eq!(c.source_in_ms, 0.);
+    }
+
+    #[test]
     fn rate_aware_trim_and_move() {
         let o = json!({"videoClip":{"startMs":500,"sourceInMs":200,"sourceOutMs":2200,"playbackRate":2}});
         let mut c = VideoClip::read(&o, &json!({"durationMs":3000}));
@@ -360,5 +403,16 @@ fn video_insert_roundtrip_split_and_undo() -> Result<()> {
             .len(),
         1
     );
+    app.doc.select(0, 1);
+    app.doc.scene_mut()["setup"]["objects"][0]["videoClip"]["reverse"] = json!(true);
+    app.doc.object = st(&app.doc.objs()[0], "id").to_owned();
+    app.time = 400.;
+    app.split_video(0)?;
+    let head = VideoClip::read(&app.doc.objs()[0], &asset);
+    let tail = VideoClip::read(&app.doc.objs()[1], &asset);
+    assert_eq!((head.source_in_ms, tail.source_out_ms), (600., 600.));
+    assert_eq!(head.source_time(399.), Some(600.));
+    assert_eq!(head.source_time(400.), None);
+    assert_eq!(tail.source_time(400.), Some(599.));
     Ok(())
 }

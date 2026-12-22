@@ -153,11 +153,35 @@ fn shader(s: &V) -> sk::Shader<'static> {
 }
 #[derive(Default)]
 pub(crate) struct BitmapCache {
-    pixmaps: std::collections::HashMap<String, sk::Pixmap>,
+    root: std::path::PathBuf,
+    pixmaps: std::collections::HashMap<String, (u64, sk::Pixmap)>,
+    clock: u64,
     bytes: usize,
 }
 impl BitmapCache {
+    fn trim(&mut self, budget: usize) {
+        while self.bytes > budget {
+            let Some(key) = self
+                .pixmaps
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some((_, pixmap)) = self.pixmaps.remove(&key) {
+                self.bytes -= pixmap.data().len();
+            }
+        }
+    }
     fn load(&mut self, root: &std::path::Path, url: &str) -> Option<&sk::Pixmap> {
+        if self.root != root {
+            *self = Self {
+                root: root.to_owned(),
+                ..Default::default()
+            };
+        }
+        self.clock = self.clock.wrapping_add(1);
         if !self.pixmaps.contains_key(url) {
             let mut img = image::open(super::resolve(root, url).ok()?)
                 .ok()?
@@ -169,14 +193,15 @@ impl BitmapCache {
                     *c = ((*c as u16 * a + 127) / 255) as u8;
                 }
             }
-            if self.bytes + img.len() > 128 * 1024 * 1024 {
-                *self = Self::default();
-            }
-            self.bytes += img.len();
-            self.pixmaps
-                .insert(url.to_owned(), sk::Pixmap::from_vec(img.into_raw(), dims)?);
+            let bitmap = sk::Pixmap::from_vec(img.into_raw(), dims)?;
+            let size = bitmap.data().len();
+            self.trim((128_usize * 1024 * 1024).saturating_sub(size));
+            self.bytes += size;
+            self.pixmaps.insert(url.to_owned(), (self.clock, bitmap));
         }
-        self.pixmaps.get(url)
+        let (tick, bitmap) = self.pixmaps.get_mut(url)?;
+        *tick = self.clock;
+        Some(bitmap)
     }
 }
 pub(crate) fn draw(
@@ -315,4 +340,26 @@ pub(crate) fn draw(
         }
     }
     RgbaImage::from_raw(width, height, bytes)
+}
+
+#[test]
+fn bitmap_pressure_keeps_recent_fills_and_separates_projects() {
+    let mut cache = BitmapCache::default();
+    for key in ["hot", "cold", "new"] {
+        cache
+            .pixmaps
+            .insert(key.into(), (0, sk::Pixmap::new(1, 1).unwrap()));
+        cache.bytes += 4;
+        assert!(cache.load(std::path::Path::new(""), key).is_some());
+    }
+    cache.load(std::path::Path::new(""), "hot").unwrap();
+    cache.trim(8);
+    assert_eq!(cache.bytes, 8);
+    assert!(!cache.pixmaps.contains_key("cold"));
+    assert!(
+        cache
+            .load(std::path::Path::new("another-project"), "hot")
+            .is_none()
+    );
+    assert_eq!(cache.bytes, 0);
 }

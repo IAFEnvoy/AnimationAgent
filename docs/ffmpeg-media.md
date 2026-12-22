@@ -18,3 +18,7 @@
 ## 视频原声构建
 
 8.1 media 追加 AAC/LATM、MP3、Opus、Vorbis、FLAC、ALAC、AC-3/E-AC-3 和多位宽 PCM 解码，以及 f32le/WAV 输出。`check-media.ps1` 检查音频模块并实解 AAC、Opus；`python -X utf8 tools/video-clip-smoke.py` 使用系统完整版生成和检查样片，隔离应用的 PATH 验证内置版插播导出。发布前运行 `python -X utf8 packaging/windows/check-sources.py <media-sources.zip>` 校验对应源码。
+
+## PK01 对应源码核验
+
+[云端核验 50984026188](https://github.com/IAFEnvoy/FFmpeg-Builds/actions/runs/50984026188) 对原构建 50962614897 的完整源码 ZIP（744291494 字节，SHA-256 `c0a878a95aa1f61006111330594785d3e6f369b356466d81f5dd5f1a1eb35b2c`）和 EXE（`2d8f4c580491f40599f96d851179af8b43dc2b492351efccaaaaf602ce4f51aa`）执行检查，七项依赖及构建配方的归档、提交和脚本均通过。Actions 附件会过期，公开分发前仍须提供长期可用的对应源码链接。

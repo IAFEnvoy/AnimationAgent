@@ -105,7 +105,10 @@ pub(crate) fn project_read(project: &V, name: &str, args: &V) -> Result<Option<V
 pub(crate) fn is_project_write(name: &str) -> bool {
     matches!(
         name,
-        "apply_shared_track_edits" | "apply_character_model" | "apply_video_clip"
+        "apply_shared_track_edits"
+            | "apply_character_model"
+            | "apply_video_clip"
+            | "import_library_item"
     )
 }
 
@@ -121,7 +124,7 @@ pub(crate) fn project_write(project: &mut V, name: &str, args: &V) -> Result<Opt
     }
 }
 
-fn project_revision(project: &V) -> String {
+pub(super) fn project_revision(project: &V) -> String {
     // Legacy screenplays mirror episodes; transactions regenerate the mirror after
     // mutation. Hash the canonical view so an edit response survives that sync.
     use std::hash::{Hash, Hasher};
@@ -137,7 +140,7 @@ fn project_revision(project: &V) -> String {
     format!("{:016x}", hash.finish())
 }
 
-fn check_project_revision(project: &V, revision: &str) -> Result<()> {
+pub(super) fn check_project_revision(project: &V, revision: &str) -> Result<()> {
     ensure!(
         revision == project_revision(project),
         "工程版本不匹配，请重新检查定义"

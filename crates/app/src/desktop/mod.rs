@@ -172,6 +172,7 @@ impl Drop for View {
 }
 #[derive(Default)]
 struct Studio {
+    personal: assets::personal::Panel,
     edit: edit_tools::EditTools,
     tools: assist::Tools,
     notices: notices::Notices,
@@ -620,6 +621,7 @@ impl Studio {
                                 {
                                     self.open_example()?;
                                 }
+                                if ui.button("从模板新建…").clicked(){self.personal.welcome=true;}
                                 ui.label(
                                     R::new("也可拖入 .aaproj / .aapack / .anime")
                                         .size(11.)
@@ -972,6 +974,7 @@ impl eframe::App for Studio {
             self.recovery.show(ui.ctx());
             return;
         }
+        if let Err(err)=self.personal_windows(ui){self.status=format!("素材库：{err:#}"); self.personal.error=self.status.clone();}
         let loading = self.poll_startup(ui);
         if !self.smoke && (!loading || self.startup.as_ref().is_some_and(|s| s.failed())) {
             self.recovery.show(ui.ctx());

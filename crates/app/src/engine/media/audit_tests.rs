@@ -257,6 +257,15 @@ fn video_audio_preview_export_trim_speed_fades_and_loop() -> Result<()> {
     let mix = Mix::episode(dir.path(), &p, &ep)?;
     assert!((mix.sample(0.5)[0] - 0.6).abs() < 0.002);
     assert_eq!(mix.sample(0.7), [0.; 2]);
+    ep["scenes"][1]["setup"]["objects"][0]["videoClip"]["reverse"] = json!(true);
+    let preview = Mix::prepare_preview(dir.path(), &p, &ep, |_| Ok(()))?.mix;
+    let export = Mix::episode(dir.path(), &p, &ep)?;
+    for (t, expected) in [(0.25, 0.75), (0.35, 0.45), (0.45, 0.75)] {
+        assert_eq!(preview.sample(t), export.sample(t));
+        assert!((export.sample(t)[0] - expected).abs() < 0.002);
+    }
+    ep["scenes"][1]["setup"]["objects"][0]["videoClip"]["audioEnabled"] = json!(false);
+    assert_eq!(Mix::episode(dir.path(), &p, &ep)?.sample(0.25), [0.; 2]);
     Ok(())
 }
 

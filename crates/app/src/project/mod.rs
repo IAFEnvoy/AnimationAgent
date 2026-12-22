@@ -9,3 +9,4 @@ pub(crate) mod share;
 pub(crate) mod xml;
 
 pub(crate) mod imports;
+pub(crate) mod personal;

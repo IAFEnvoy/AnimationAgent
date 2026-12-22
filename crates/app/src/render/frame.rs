@@ -510,7 +510,13 @@ impl Renderer {
                     video::Source::Static => None,
                     video::Source::Hidden => continue,
                     video::Source::Video(url, time, repeat, crop) => {
-                        match self.video_frame(url, time, repeat, crop) {
+                        match self.video_frame(
+                            url,
+                            time,
+                            repeat,
+                            o["videoClip"]["reverse"] == true,
+                            crop,
+                        ) {
                             Ok(frame) => Some(frame),
                             Err(e) => {
                                 self.warning = format!("{e:#}");
@@ -755,6 +761,12 @@ impl Renderer {
             // At the first frame shatter is the identity. Avoid tessellating
             // and resampling the intact image.
             stack.retain(|pass| pass["_fx"] != "shatter" || n(pass, "_progress", 0.) > 0.);
+            // Key the original source before grading, blur or plugins. Reuse the
+            // plugin input pass; without a stack this folds into the final draw.
+            let grade = grading::params(o);
+            if grade.is_some() {
+                stack.insert(0, &V::Null);
+            }
             // Pixel packages take a premultiplied intermediate, never a raw asset.
             if stack
                 .first()
@@ -804,7 +816,14 @@ impl Renderer {
             let mut sources = Vec::new();
             for (index, &(effect, pass, ref plan)) in stack.iter().enumerate() {
                 let plan = plan.as_deref();
-                filter_params(&mut item, effect, width, height);
+                if index == 0
+                    && let Some((fx, adjustments)) = grade
+                {
+                    item[5] = fx;
+                    item[7] = adjustments;
+                } else {
+                    filter_params(&mut item, effect, width, height);
+                }
                 if index + 1 == stack.len() {
                     break;
                 }

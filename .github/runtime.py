@@ -24,6 +24,14 @@ if platform != 'windows-x64' or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', vers
 wheel, pin = WHEELS[backend]
 dml = backend == 'directml'
 args = ['--locked', '-p', 'aa_infer'] + (['--features', 'directml'] if dml else [])
+# Build the standalone worker without resolving the editor's local-only dependencies.
+work = Path('target/runtime-workspace').resolve()
+work.mkdir(parents=True, exist_ok=True)
+shutil.copytree('crates/infer', work / 'infer', dirs_exist_ok=True)
+package = Path('Cargo.toml').read_text(encoding='utf8').split('[workspace.package]', 1)[1].split('\n[', 1)[0]
+(work / 'Cargo.toml').write_text('[workspace]\nmembers = ["infer"]\nresolver = "3"\n[workspace.package]' + package, encoding='utf8')
+shutil.copy('.github/runtime.lock', work / 'Cargo.lock')
+args.extend(['--manifest-path', str(work / 'Cargo.toml'), '--target-dir', str(Path('target').resolve())])
 subprocess.run(['cargo', 'test', *args], check=True)
 subprocess.run(['cargo', 'build', '--release', *args], check=True)
 root = Path('bundle')
@@ -68,7 +76,7 @@ manifest = dict(schemaVersion=1, id=backend, version=version, protocol=1, platfo
 (root / 'runtime.json').write_text(json.dumps(manifest), encoding='utf8')
 record = dict(wheel=wheel, sha256=pin, commit=os.environ['GITHUB_SHA'], devices=devices,
               rustc=subprocess.check_output(['rustc', '-Vv']).decode(), args=args,
-              lock=hashlib.sha256(Path('Cargo.lock').read_bytes()).hexdigest())
+              lock=hashlib.sha256((work / 'Cargo.lock').read_bytes()).hexdigest())
 (root / 'build.json').write_text(json.dumps(record), encoding='utf8')
 shutil.copy(root / 'build.json', dist)
 sums = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in root.iterdir()}

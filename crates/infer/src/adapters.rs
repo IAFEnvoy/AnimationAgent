@@ -86,7 +86,12 @@ pub fn run(req: &Value) -> Result<Value> {
         return matte(root, req);
     }
     ensure!(req["adapter"] == "vits-zh", "未知模型适配器");
+    let start = std::time::Instant::now();
     let mut session = builder(false)?.commit_from_file(root.join("vits-aishell3.int8.onnx"))?;
+    let load = start.elapsed();
+    let mut first = None;
+    let mut steady = None;
+    crate::progress(req, "infer");
     let mut stdout: Box<dyn Write> = if req.get("op").is_some() {
         Box::new(fs::File::create(
             req["output"].as_str().context("缺少输出")?,
@@ -102,26 +107,44 @@ pub fn run(req: &Value) -> Result<Value> {
         let speed = line["speed"].as_f64().unwrap_or(1.).clamp(0.25, 3.) as f32;
         let x = phonemes(root, text)?;
         let len = x.len();
-        let output = session.run(ort::inputs![
+        let inputs = ort::inputs![
             Tensor::from_array(([1, len], x))?,
             Tensor::from_array(([1], vec![len as i64]))?,
             Tensor::from_array(([1], vec![0.667f32]))?,
             Tensor::from_array(([1], vec![1f32 / speed]))?,
             Tensor::from_array(([1], vec![0.8f32]))?,
             Tensor::from_array(([1], vec![sid as i64]))?
-        ])?;
+        ];
+        let start = std::time::Instant::now();
+        let mut output = session.run(inputs.as_slice())?;
+        if first.is_none() {
+            first = Some(start.elapsed().as_micros());
+            if req["op"] == "benchmark" {
+                drop(output);
+                crate::progress(req, "steady");
+                let start = std::time::Instant::now();
+                output = session.run(inputs.as_slice())?;
+                steady = Some(start.elapsed().as_micros());
+            }
+        }
         let bytes = wav(output[0].try_extract_tensor::<f32>()?.1)?;
         stdout.write_all(&(bytes.len() as u32).to_le_bytes())?;
         stdout.write_all(&bytes)?;
         stdout.flush()?;
     }
-    Ok(serde_json::json!({"execution":"cpu"}))
+    ensure!(req["op"] != "benchmark" || first.is_some(), "缺少基准输入");
+    Ok(finish(
+        req,
+        session,
+        serde_json::json!({"execution":"cpu","loadUs":load.as_micros(),"firstUs":first,"steadyUs":steady}),
+    ))
 }
 fn matte(root: &Path, req: &Value) -> Result<Value> {
     use image::{
         GrayImage,
         imageops::{FilterType::Triangle, resize},
     };
+    crate::progress(req, "prepare");
     let mut reader = image::ImageReader::open(req["image"].as_str().context("缺少图片")?)?
         .with_guessed_format()?;
     let mut limits = image::Limits::default();
@@ -147,6 +170,7 @@ fn matte(root: &Path, req: &Value) -> Result<Value> {
     let profile = req["profileDir"]
         .as_str()
         .filter(|_| cfg!(feature = "directml"));
+    crate::progress(req, "compile");
     let mut options = builder(mixed)?;
     if let Some(dir) = profile {
         options = options
@@ -157,16 +181,28 @@ fn matte(root: &Path, req: &Value) -> Result<Value> {
     let mut session = options.commit_from_file(root.join("model.onnx"))?;
     let load = start.elapsed();
     let input = Tensor::from_array(([1, 3, y as usize, x as usize], data))?;
+    crate::progress(req, "infer");
     let start = std::time::Instant::now();
     let mut out = session.run(ort::inputs![&input])?;
     let first = start.elapsed();
     let mut steady = None;
     if req["op"] == "benchmark" {
         drop(out);
+        crate::progress(req, "steady");
+        let mut samples = [0; 3];
+        for sample in &mut samples[..2] {
+            let start = std::time::Instant::now();
+            let warm = session.run(ort::inputs![&input])?;
+            *sample = start.elapsed().as_micros();
+            drop(warm);
+        }
         let start = std::time::Instant::now();
         out = session.run(ort::inputs![&input])?;
-        steady = Some(start.elapsed().as_micros());
+        samples[2] = start.elapsed().as_micros();
+        samples.sort_unstable();
+        steady = Some(samples[1]);
     }
+    crate::progress(req, "output");
     let (_, alpha) = out[0].try_extract_tensor::<f32>()?;
     ensure!(
         alpha.len() == (x * y) as usize && alpha.iter().all(|a| a.is_finite()),
@@ -194,9 +230,22 @@ fn matte(root: &Path, req: &Value) -> Result<Value> {
     } else {
         "cpu"
     };
-    Ok(
+    Ok(finish(
+        req,
+        session,
         serde_json::json!({"execution":execution,"loadUs":load.as_micros(),"firstUs":first.as_micros(),"steadyUs":steady}),
-    )
+    ))
+}
+fn finish(req: &Value, session: Session, mut result: Value) -> Value {
+    if req["op"] == "benchmark" {
+        crate::progress(req, "release");
+        result["beforeRelease"] = crate::metrics::memory();
+        let start = std::time::Instant::now();
+        drop(session);
+        result["releaseUs"] = serde_json::json!(start.elapsed().as_micros());
+        result["afterRelease"] = crate::metrics::memory();
+    }
+    result
 }
 fn placement(events: &[Value]) -> &'static str {
     let providers: Vec<_> = events

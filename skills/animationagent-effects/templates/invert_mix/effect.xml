@@ -1,0 +1,4 @@
+<effect api="3" id="org.example.invertmix" version="1.0.0" name="反色混合" kind="graph" editable="true">
+  <pass id="invert" inputs="source" op="4" amount="1"/>
+  <pass id="blend" inputs="source,invert" op="1" amount="0.25"/>
+</effect>

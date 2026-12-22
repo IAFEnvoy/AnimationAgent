@@ -7,6 +7,7 @@ pub struct VideoClip {
     pub source_in_ms: f32,
     pub source_out_ms: f32,
     pub start_ms: f32,
+    pub reverse: bool,
     pub playback_rate: f32,
     pub end_mode: String,
     pub audio_enabled: bool,
@@ -20,14 +21,18 @@ impl VideoClip {
     pub fn read(o: &V, asset: &V) -> Self {
         let v = &o["videoClip"];
         let limit = n(asset, "durationMs", n(v, "sourceOutMs", 1.)).clamp(1., 86_400_000.);
-        let source_in_ms = n(v, "sourceInMs", 0.).clamp(0., limit - 1.);
-        let source_out_ms = n(v, "sourceOutMs", limit).max(source_in_ms + 1.).min(limit);
+        let source_in_ms = n(v, "sourceInMs", 0.).clamp(0., (limit - 1.).min(limit.next_down()));
+        let source_out_ms = n(v, "sourceOutMs", limit)
+            .max(source_in_ms + 1.)
+            .max(source_in_ms.next_up())
+            .min(limit);
         let edge = |key| n(&v["crop"], key, 0.).clamp(0., 0.99);
         let (l, t) = (edge("left"), edge("top"));
         let mut clip = Self {
             source_in_ms,
             source_out_ms,
             start_ms: n(v, "startMs", 0.).clamp(0., 86_400_000.),
+            reverse: v["reverse"] == true,
             playback_rate: n(v, "playbackRate", 1.).clamp(0.25, 4.),
             end_mode: match st(v, "endMode") {
                 "loop" => "loop",
@@ -67,11 +72,22 @@ impl VideoClip {
         } else {
             match self.end_mode.as_str() {
                 "loop" => elapsed.rem_euclid(duration),
+                "hold" if self.reverse => return Some(self.source_in_ms),
                 "hold" => return Some((self.source_out_ms - 1.).max(self.source_in_ms)),
                 _ => return None,
             }
         };
-        Some((self.source_in_ms + local * self.playback_rate).min(self.source_out_ms.next_down()))
+        let distance = local * self.playback_rate;
+        // The out point is exclusive. Match the millisecond convention of hold.
+        let time = if self.reverse {
+            self.source_out_ms - 1. - distance
+        } else {
+            self.source_in_ms + distance
+        };
+        Some(
+            time.min(self.source_out_ms.next_down())
+                .max(self.source_in_ms),
+        )
     }
     // A freeze replaces frames in the source window without moving sound or later clips.
     pub fn picture_time(&self, o: &V, scene_ms: f32) -> Option<f32> {
@@ -79,9 +95,14 @@ impl VideoClip {
         let freeze = &o["aaVideoFreeze"];
         let start = n(freeze, "sourceMs", -1.);
         let span = n(freeze, "durationMs", 0.).clamp(0., 86_400_000.) * self.playback_rate;
+        let elapsed = if self.reverse {
+            start - time
+        } else {
+            time - start
+        };
         Some(
             // Splitting during a freeze must keep the held frame on the right half.
-            if start >= 0. && time >= start && time < start + span {
+            if start >= 0. && elapsed >= 0. && elapsed < span {
                 start
             } else {
                 time
@@ -91,7 +112,7 @@ impl VideoClip {
     pub fn write(&self, o: &mut V) {
         let [left, top, right, bottom] = self.crop;
         o["videoClip"] = json!({"sourceInMs":self.source_in_ms,"sourceOutMs":self.source_out_ms,
-            "startMs":self.start_ms,"playbackRate":self.playback_rate,"endMode":self.end_mode,
+            "startMs":self.start_ms,"reverse":self.reverse,"playbackRate":self.playback_rate,"endMode":self.end_mode,
             "audioEnabled":self.audio_enabled,"volume":self.volume,"fadeInMs":self.fade_in_ms,
             "fadeOutMs":self.fade_out_ms,"crop":{"left":left,"top":top,"right":right,"bottom":bottom}});
     }
@@ -100,6 +121,31 @@ impl VideoClip {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reverse_window_freeze_and_tail() {
+        let a = json!({"durationMs":5000});
+        let mut o = json!({"videoClip":{"reverse":true,"sourceInMs":200,"sourceOutMs":2200,"startMs":500,"playbackRate":2},
+            "aaVideoFreeze":{"sourceMs":1799,"durationMs":300}});
+        let mut c = VideoClip::read(&o, &a);
+        assert!(!VideoClip::read(&V::Null, &a).reverse);
+        assert_eq!(c.source_time(499.), None);
+        assert_eq!(c.source_time(500.), Some(2199.));
+        assert_eq!(c.picture_time(&o, 999.), Some(1799.));
+        assert_eq!(c.picture_time(&o, 1000.), Some(1199.));
+        assert_eq!(c.source_time(1499.9), Some(200.));
+        assert_eq!(c.source_time(1500.), None);
+        c.end_mode = "hold".into();
+        assert_eq!(c.source_time(1500.), Some(200.));
+        c.end_mode = "loop".into();
+        assert_eq!(c.source_time(1500.), Some(2199.));
+        assert_eq!(c.picture_time(&o, 1800.), Some(1799.));
+        c.write(&mut o);
+        assert_eq!(VideoClip::read(&o, &a), c);
+        c.source_out_ms = 1600.;
+        c.start_ms = 800.;
+        assert_eq!(c.picture_time(&o, 800.), Some(1799.));
+    }
+
     #[test]
     fn video_clip_source_boundaries_and_scene_tail() {
         let asset = json!({"durationMs":8000});

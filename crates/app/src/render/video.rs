@@ -22,6 +22,52 @@ pub(super) struct Videos {
     clips: VecDeque<(String, OpenClip)>,
     streams: VecDeque<(String, Stream)>,
     frames: Cache<FrameTexture>,
+    reverse: ReverseWindow,
+}
+
+// Decode a small forward run once, then serve descending indices. Never retain
+// more than one 48 MiB window, even if multiple reversed clips share the stage.
+#[derive(Default)]
+struct ReverseWindow {
+    key: String,
+    first: u64,
+    frames: Vec<image::RgbaImage>,
+}
+impl ReverseWindow {
+    fn take(&mut self, key: &str, index: u64) -> Option<image::RgbaImage> {
+        if self.key != key || index < self.first || index - self.first >= self.frames.len() as u64 {
+            return None;
+        }
+        self.frames.truncate((index - self.first) as usize + 1);
+        self.frames.pop()
+    }
+    fn read(&mut self, key: &str, index: u64, clip: &Clip) -> Result<image::RgbaImage> {
+        if let Some(frame) = self.take(key, index) {
+            return Ok(frame);
+        }
+        self.frames.clear();
+        self.key = key.to_owned();
+        let count = (48 * 1024 * 1024 / clip.frame_bytes()).clamp(1, 24) as u64;
+        self.first = index.saturating_sub(count - 1);
+        let mut stream = clip.stream(self.first)?;
+        for frame in self.first..index {
+            self.frames.push(stream.read(frame)?);
+        }
+        stream.read(index)
+    }
+}
+#[test]
+fn reverse_window_respects_replacement_and_skipped_frames() {
+    let mut w = ReverseWindow {
+        key: "a".into(),
+        first: 7,
+        frames: (7..11).map(|x| image::RgbaImage::new(x, 1)).collect(),
+    };
+    assert!(w.take("b", 9).is_none());
+    assert_eq!(w.take("a", 9).unwrap().width(), 9);
+    assert!(w.take("a", 10).is_none());
+    assert_eq!(w.take("a", 7).unwrap().width(), 7);
+    assert!(w.take("a", 6).is_none());
 }
 
 enum OpenClip {
@@ -124,7 +170,8 @@ pub(super) fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> Source<'a> {
     if a["type"] == "video" && o["videoClip"].is_object() {
         let clip = crate::timeline::VideoClip::read(o, a);
         let time = if f.setup {
-            clip.source_in_ms
+            clip.picture_time(o, clip.start_ms)
+                .unwrap_or(clip.source_in_ms)
         } else if let Some(t) = clip.picture_time(o, f.time) {
             t
         } else {
@@ -182,6 +229,7 @@ impl Renderer {
         url: &str,
         time: f64,
         repeat: bool,
+        reverse: bool,
         crop: [f32; 4],
     ) -> Result<FrameTexture> {
         let path = resolve(&self.root, url)?;
@@ -265,6 +313,12 @@ impl Renderer {
         } else {
             let img = match first.filter(|_| index == 0) {
                 Some(first) => first,
+                None if reverse => {
+                    if self.videos.streams.len() == MAX_STREAMS {
+                        self.videos.streams.pop_front();
+                    }
+                    self.videos.reverse.read(url, index, &clip)?
+                }
                 None => {
                     let streams = &mut self.videos.streams;
                     let stream = streams

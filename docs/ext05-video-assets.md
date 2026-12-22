@@ -47,3 +47,9 @@ $env:AA_EXT05_BUNDLED = (Resolve-Path packaging/windows/ffmpeg/ffmpeg.exe).Path
 cargo test -p animation-agent --lib actual_alpha_and_seeking_with_ffmpeg -- --ignored
 cargo test -p animation-agent --lib video_renderer_composes_transparency_and_rewinds -- --ignored
 ```
+
+## 倒放、实例调色与绿蓝幕
+
+- 选中视频，勾选「倒放」反向播放选取区间。勾选「倒放原声」同步反转音频，否则静音。旧工程默认正放。反向预读窗口最多 24 帧、预算 48 MiB，长 GOP 视频仍可能需要重新解码。
+- 选中图片或视频，在「绿蓝幕抠图」选择幕布，先调整阈值去背景，再用柔边和溢色抑制处理边缘。关闭即可恢复背景。
+- 「实例调色」可选原色、黑白、鲜艳、暖阳、冷调、褪色，并调整亮度、对比度、饱和度和色温。先抠图再调色，仅影响当前实例，不改写源文件。

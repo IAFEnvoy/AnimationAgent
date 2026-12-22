@@ -36,6 +36,7 @@ struct Clip {
     gain: f32,
     repeat: bool,
     video_period: Option<f64>,
+    reverse_frames: Option<usize>,
     fade_in: f64,
     fade_out: f64,
 }
@@ -230,6 +231,7 @@ impl Mix {
             gain: n(o, "volume", 1.),
             repeat: o["loop"] == true,
             video_period: None,
+            reverse_frames: None,
             fade_in: n(o, "fadeIn", 0.) as f64 / 1000.,
             fade_out: n(o, "fadeOut", 0.) as f64 / 1000.,
         });
@@ -250,7 +252,17 @@ impl Mix {
             let x = t - clip.start + clip.offset;
             // Video loops follow the picture even if the audio track ends early.
             let position = clip.video_period.map_or(x, |period| x.rem_euclid(period));
-            let mut idx = (position * clip.rate) as usize * 2;
+            // Mirror stereo frame indices, not samples. A short audio track leaves
+            // silence at the front of each reversed picture window, without padding PCM.
+            let frame = (position * clip.rate) as usize;
+            let frame = match clip.reverse_frames {
+                Some(len) if frame < len => len - 1 - frame,
+                Some(_) => continue,
+                None => frame,
+            };
+            let Some(mut idx) = frame.checked_mul(2) else {
+                continue;
+            };
             if clip.repeat {
                 idx %= clip.samples.len()
             } else if idx >= clip.samples.len() {

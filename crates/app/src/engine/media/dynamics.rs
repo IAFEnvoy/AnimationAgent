@@ -85,6 +85,7 @@ fn gated_voice_gain_and_ducking_are_seekable() {
         gain: 0.5,
         repeat: false,
         video_period: None,
+        reverse_frames: None,
         fade_in: 0.,
         fade_out: 0.,
     };

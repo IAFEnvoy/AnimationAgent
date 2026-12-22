@@ -1,6 +1,6 @@
 # AI 推理运行时：独立构建与分发设计
 
-状态：设计稿，尚未实施 RT01–RT13。现有 `infer.exe` 仅做本地 CPU 推理，模型下载和 API 服务见[模型中心](local-ai-design.md)。本设计不要求先建云端目录服务。
+状态：标准包使用 CPU，可选 DirectML 包已跑通 MODNet 混合推理，模型下载和 API 服务见[模型中心](local-ai-design.md)。本设计不要求先建云端目录服务。
 
 ## 分发边界
 
@@ -55,7 +55,7 @@
 
 - AI 模型中心新增「推理运行时」页：设备列表、默认策略、模型覆盖、目录、测试、本地导入、切换、修复和卸载。首期即使没有云端 JSON 也能从本地包完成安装与使用。
 - 可执行包先验证可信发布来源及摘要，再在临时目录解压，限制大小和路径，拒绝越界、链接和异常入口；验证后探测，再原子切换。包内自带哈希不能自证来源。信任方式未落地前不自动执行外部包。
-- 拟设 `build-runtime.yml`（仅 `workflow_dispatch`）调用可复用的 `runtime-build-core.yml`。输入为后端或全部已启用后端、平台（首期 Windows x64）、版本及可选调试符号。锁定依赖和哈希，分矩阵独立构建，检查 DLL、许可证、协议、缺设备行为，产出 ZIP、SHA-256 和构建记录。默认只上传 Actions Artifacts，不创建 Release。
+- `build-runtime.yml`（仅 `workflow_dispatch`）调用可复用的 `runtime-build-core.yml`。输入为后端或全部已启用后端、平台（首期 Windows x64）、版本及可选调试符号。锁定依赖和哈希，分矩阵独立构建，检查 DLL、许可证、协议、缺设备行为，产出 ZIP、SHA-256 和构建记录。默认只上传 Actions Artifacts，不创建 Release。
 - 后续 `release.yml` 复用相同构建流程，将验收通过的运行时作为独立附件随软件发布。未变化的包可复用已验证版本，不因 UI 更新强制用户重下。保存可追溯的构建输入，不依赖临时 Artifact 永久可用。普通 CI 构建成功不代表 GPU/NPU 验收通过。
 
 ## 待决：云端 JSON 分发
@@ -67,6 +67,17 @@
 标准安装只带 CPU `infer.exe` 和同目录 CPU 版 ORT，不含模型。DirectML 属于可选包，不能只替换标准包里的 DLL。到模型中心的「推理运行时」页面，填入通过可信渠道独立获取的 **运行时 ZIP 本身** 的 SHA-256，选择内层 `directml-windows-x64-版本.zip`。不要填 GitHub 自动生成的外层 artifact 摘要。安装过程会运行包内程序进行探测，摘要不是作者签名。只导入已核实来源的包。
 
 - 安装后支持测试、修复同版、切换到已装旧版、卸载；目录中有未知文件时拒绝自动清理。设置位于 `%LOCALAPPDATA%/AnimationAgent/runtimes.json`，不跟随工程分享。
-- VITS 中文配音仍用 CPU。MODNet 可逐模型覆盖默认策略。要在允许混合执行的环境试用 DirectML，选「自动」并允许 CPU 回退。首版逐次生成 CPU 参考蒙版并对照，最大 Alpha 差大于 3 或加速路径失败时使用 CPU 结果，不能把单次加速内核耗时当作应用整体提速。
+- VITS 中文配音仍用 CPU。MODNet 可逐模型覆盖默认策略。要在允许混合执行的环境试用 DirectML，选「自动」并允许 CPU 回退。首次生成 CPU 参考蒙版并对照，验证通过后按模型摘要、包版本与摘要、设备和驱动在进程内缓存最多 32 项；身份未知时逐次对照，重启后重新验证。若，最大 Alpha 差大于 3 或加速路径失败时使用 CPU 结果，不能把单次加速内核耗时当作应用整体提速。
 - 严格 DirectML 不允许算子回落。Intel Arc 140T 上 MODNet 严格模式被 ORT 拒绝；混合运行成功，384×512 合成输入与 CPU 蒙版的最大 Alpha 差为 1（0–255）。探测到设备不代表能纯 GPU 运行所有模型。
 - `.github/workflows/build-runtime.yml` 手动触发，调用 `runtime-build-core.yml`。本地脚本 `.github/runtime.py` 在独立干净目录中构建，输出目录为 `dist`，不自动发布。离线模型测试见 `.github/check-runtime.py`。云端运行时目录和发布签名仍未接入。
+
+## 构建与实机验证
+
+[Windows x64 云构建 50984313720](https://github.com/IAFEnvoy/AnimationAgent/actions/runs/50984313720)（`4e36560`）已核对内层 ZIP、逐文件摘要、构建记录及许可证文件。脚本隔离 infer 工作区，避免依赖未入库的 `vendor/langchain_rs`；修改 infer 依赖时同步更新独立工作区锁 `.github/runtime.lock`。以下为测试产物，尚未发布。
+
+| 0.1.0 | 字节 | 内层 ZIP SHA-256 |
+| --- | ---: | --- |
+| CPU | 7070920 | `08a0195a3cb17dc837493914dba115c3036b2c968fcc8eda3c2caf71e0e21516` |
+| DirectML | 16907819 | `39a39cd42db2f156743d266feb97949046fa5d3d36f6bc49e67f4023f265189d` |
+
+云端无可用 DirectML 适配器，只验证缺设备路径。本机 MODNet 复测（CPU / 混合 DirectML）：首次 242 / 4378 ms，热运行 214 / 103 ms，释放 18 / 54 ms，工作集分别从 373 降至 42 MiB、843 降至 684 MiB，本次蒙版最大差 0。单任务内复用进程并报告进度，任务结束回收进程，不跨任务常驻；短任务不能只看热运行时间。

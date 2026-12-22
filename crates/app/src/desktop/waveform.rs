@@ -1174,6 +1174,7 @@ fn paint_waveform(
     duration_secs: f32,
     offset_secs: f32,
     detail: Option<&DetailSnapshot>,
+    reverse: bool,
 ) {
     let width = rect.width();
     if width <= 1.0 || data.sample_rate == 0 {
@@ -1192,13 +1193,18 @@ fn paint_waveform(
     let center = rect.center().y;
     let half_height = (rect.height() * 0.5 - 2.0).max(1.0);
     for column in first_column..last_column {
+        let (left, right) = if reverse {
+            (width - (column + 1) as f32, width - column as f32)
+        } else {
+            (column as f32, (column + 1) as f32)
+        };
         let (from, to) = frame_span(
             data.sample_rate,
             duration_secs,
             offset_secs,
             width,
-            column as f32,
-            (column + 1) as f32,
+            left.max(0.),
+            right.min(width),
             data.frames,
         );
         if to <= from {
@@ -1318,7 +1324,7 @@ pub(super) fn paint(
     } else {
         0.0
     };
-    paint_source(ui, rect, root, url, duration_secs, offset_secs);
+    paint_source(ui, rect, root, url, duration_secs, offset_secs, false);
 }
 
 pub(super) fn paint_source(
@@ -1328,6 +1334,7 @@ pub(super) fn paint_source(
     url: &str,
     duration_secs: f32,
     offset_secs: f32,
+    reverse: bool,
 ) {
     if url.is_empty() {
         return;
@@ -1366,6 +1373,12 @@ pub(super) fn paint_source(
         state.lookup(&request)
     };
     if let Some(data) = data {
+        // Request detail for the same mirrored region that will be painted.
+        let mut clip = ui.clip_rect();
+        if reverse {
+            let sum = rect.left() + rect.right();
+            (clip.min.x, clip.max.x) = (sum - clip.max.x, sum - clip.min.x);
+        }
         let detail = detail_snapshot(
             store,
             &ctx,
@@ -1373,11 +1386,19 @@ pub(super) fn paint_source(
             &request,
             &path,
             rect,
-            ui.clip_rect(),
+            clip,
             duration_secs,
             offset_secs,
         );
-        paint_waveform(ui, rect, &data, duration_secs, offset_secs, detail.as_ref());
+        paint_waveform(
+            ui,
+            rect,
+            &data,
+            duration_secs,
+            offset_secs,
+            detail.as_ref(),
+            reverse,
+        );
         return;
     }
     let view = ensure_peak_job(store, &ctx, &request, &path, duration_secs, Instant::now());

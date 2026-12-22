@@ -31,6 +31,7 @@ pub(super) fn spec(preview: bool) -> V {
             "op":{"type":"string","enum":["edit","insert_scene"]},"object":string_schema(),"asset":string_schema(),
             "videoClip":{"type":"object","additionalProperties":false,"properties":{
                 "sourceInMs":ms,"sourceOutMs":ms,"startMs":ms,"fadeInMs":ms,"fadeOutMs":ms,
+                "reverse":{"type":"boolean"},
                 "playbackRate":{"type":"number","minimum":0.25,"maximum":4},
                 "audioEnabled":{"type":"boolean"},"volume":{"type":"number","minimum":0,"maximum":2},
                 "endMode":{"type":"string","enum":["hide","hold","loop"]},
