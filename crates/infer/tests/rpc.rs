@@ -79,9 +79,7 @@ fn benchmark_reports_progress_and_releases_session() {
             stages.push(s.to_owned());
             continue;
         }
-        if next != 1 {
-            assert!(f.get("result").is_some());
-        }
+        assert!(f.get("result").is_some());
         if next == 2 {
             assert_eq!(
                 stages,

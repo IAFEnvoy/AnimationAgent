@@ -29,7 +29,11 @@ fn dispatch(r: &Value) -> Result<Value> {
         "hello" | "capabilities" => Ok(
             json!({"persistent":true,"provider":provider,"adapters":adapters,"format":"onnx","version":option_env!("AA_RUNTIME_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))}),
         ),
-        "identity" if DML => metrics::identity(),
+        "identity" => Ok(if DML {
+            metrics::identity().unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        }),
         "devices" => {
             init()?;
             drop(adapters::builder(false)?);
@@ -42,7 +46,7 @@ fn dispatch(r: &Value) -> Result<Value> {
             );
             let start = Instant::now();
             progress(r, "initialize");
-            let baseline = metrics::memory();
+            let baseline = (op == "benchmark").then(metrics::memory);
             init()?;
             let init_us = start.elapsed().as_micros();
             progress(r, "load");
@@ -60,7 +64,7 @@ fn dispatch(r: &Value) -> Result<Value> {
                 adapters::run(r)?
             };
             if op == "benchmark" {
-                result["baseline"] = baseline;
+                result["baseline"] = json!(baseline);
                 result["initUs"] = json!(init_us);
             }
             result["elapsedMs"] = json!(start.elapsed().as_millis());
