@@ -1,4 +1,4 @@
-//! Local, silent video sprites. FFmpeg is a CLI dependency, not a linked library.
+//! Local video sprites and source audio. FFmpeg is a CLI dependency, not a linked library.
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use std::{
@@ -236,6 +236,97 @@ fn log_pipe(mut pipe: impl Read + Send + 'static) -> Receiver<Vec<u8>> {
         let _ = tx.send(log);
     });
     rx
+}
+
+/// Decode a bounded local source window without routing video through the audio DLL.
+/// Keep stdout bounded even when the consumer cancels or stalls.
+pub(crate) fn audio_window(
+    exe: &Path,
+    path: &Path,
+    start_ms: f32,
+    duration_ms: Option<f32>,
+    mut consume: impl FnMut(&[f32], u32) -> Result<()>,
+) -> Result<()> {
+    let kind = format(path).context("不支持的视频容器")?;
+    let path = path.canonicalize()?;
+    ensure!(path.is_file(), "视频素材不是普通文件");
+    let mut cmd = command(exe, &path, kind, false);
+    cmd.arg("-ss")
+        .arg((f64::from(start_ms) / 1000.).to_string())
+        .arg("-i")
+        .arg(&path);
+    if let Some(ms) = duration_ms {
+        cmd.arg("-t").arg((f64::from(ms) / 1000.).to_string());
+    }
+    cmd.args([
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-af",
+        // Match the audio DLL: duplicate mono at unity gain. Downmix surround before pan.
+        "aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC",
+        "-ac",
+        "2",
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]);
+    let mut process = Process(cmd.stdout(Stdio::piped()).spawn()?);
+    let log = log_pipe(process.0.stderr.take().unwrap());
+    let mut pipe = process.0.stdout.take().unwrap();
+    let (tx, rx) = mpsc::sync_channel(3);
+    thread::spawn(move || {
+        loop {
+            let mut bytes = vec![0u8; 32768];
+            let count = pipe.read(&mut bytes);
+            if matches!(count, Ok(0)) {
+                break;
+            }
+            let failed = count.is_err();
+            if tx
+                .send(count.map(|n| {
+                    bytes.truncate(n);
+                    bytes
+                }))
+                .is_err()
+                || failed
+            {
+                break;
+            }
+        }
+    });
+    let mut pending = Vec::with_capacity(32776);
+    let mut pcm = Vec::with_capacity(8192);
+    loop {
+        match rx.recv_timeout(TIMEOUT) {
+            Ok(chunk) => pending.extend(chunk?),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) => bail!("读取视频原声超时"),
+        }
+        let end = pending.len() / 8 * 8;
+        if end == 0 {
+            continue;
+        }
+        pcm.clear();
+        pcm.extend(
+            pending[..end]
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap())),
+        );
+        consume(&pcm, 48000)?;
+        pending.drain(..end);
+    }
+    let bytes = log.recv_timeout(TIMEOUT).context("读取视频原声日志超时")?;
+    let message = String::from_utf8_lossy(&bytes);
+    let status = process.0.wait()?;
+    if !status.success() && message.contains("matches no streams") {
+        return Ok(());
+    }
+    ensure!(status.success(), "FFmpeg 原声解码失败：{message}");
+    ensure!(pending.is_empty(), "视频原声采样不完整");
+    Ok(())
 }
 
 pub(crate) struct Clip {

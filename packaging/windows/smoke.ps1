@@ -19,14 +19,19 @@ try {
         $path=Join-Path $dest $item.path
         if ((Get-FileHash -LiteralPath $path).Hash -ne $item.sha256) { throw "文件校验失败 $path" }
     }
-    if (@(Get-ChildItem -LiteralPath "$dest/fonts" -File).Count -ne 3) { throw '字体数量异常' }
-    foreach ($font in 'LXGWWenKai','MaShanZheng','ZCOOLQingKeHuangYou') {
-        foreach ($rel in "fonts/$font-Regular.ttf","licenses/$font-LICENSE-OFL-1.1.txt") {
-            $src = Join-Path "$PSScriptRoot/../../fonts" (Split-Path $rel -Leaf)
-            if ((Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath "$dest/$rel").Hash) { throw "字体或授权不匹配 $rel" }
+    if ([IO.Path]::GetFileName($Installer) -match '-x64-lite-') {
+        if ((Test-Path -LiteralPath "$dest/fonts") -or (Get-ChildItem -LiteralPath "$dest/licenses" -Filter '*-LICENSE-OFL-1.1.txt')) {
+            throw '精简版不应携带字体或字体许可'
+        }
+    } else {
+        if (@(Get-ChildItem -LiteralPath "$dest/fonts" -File).Count -ne 3) { throw '字体数量异常' }
+        foreach ($font in 'LXGWWenKai','MaShanZheng','ZCOOLQingKeHuangYou') {
+            foreach ($rel in "fonts/$font-Regular.ttf","licenses/$font-LICENSE-OFL-1.1.txt") {
+                $src = Join-Path "$PSScriptRoot/../../fonts" (Split-Path $rel -Leaf)
+                if ((Get-FileHash -LiteralPath $src).Hash -ne (Get-FileHash -LiteralPath "$dest/$rel").Hash) { throw "字体或授权不匹配 $rel" }
+            }
         }
     }
-    $bundled = [IO.Path]::GetFileName($Installer) -notmatch '-no-ffmpeg(?:-|\.)'
     if (Test-Path -LiteralPath "$dest/packaging") { throw '安装目录包含构建文件夹' }
     foreach ($link in [regex]::Matches((Get-Content -Raw -LiteralPath "$dest/README.md"), '\]\(([^)]+)\)')) {
         if (!(Test-Path -LiteralPath (Join-Path $dest $link.Groups[1].Value))) { throw "帮助链接失效 $link" }
@@ -49,23 +54,19 @@ try {
         if (!(Test-Path -LiteralPath "$dest/licenses/$name.txt" -PathType Leaf)) { throw "许可缺失 $name" }
     }
     foreach ($rel in 'tools\ffmpeg.exe','licenses\ffmpeg-build.txt') {
-        if ((Test-Path -LiteralPath (Join-Path $dest $rel)) -ne $bundled) { throw "安装包与预期不符 $rel" }
+        if (!(Test-Path -LiteralPath (Join-Path $dest $rel))) { throw "安装包与预期不符 $rel" }
     }
     $ffLicenses = @(Get-ChildItem -LiteralPath "$dest/licenses" -Filter 'FFmpeg-LICENSE*.txt')
-    if ($ffLicenses.Count -ne [int]$bundled) { throw 'FFmpeg 许可数量错误' }
+    if ($ffLicenses.Count -ne 1) { throw 'FFmpeg 许可数量错误' }
     if ($ffLicenses.Name -contains 'FFmpeg-LICENSE-GPL-3.0-or-later.txt') {
         if (!(Select-String -LiteralPath $ffLicenses[0].FullName -SimpleMatch 'END OF TERMS AND CONDITIONS' -Quiet)) { throw '缺少 GPL 正文' }
     }
-    if ($bundled) {
-        $decoder = Join-Path $dest 'tools\ffmpeg.exe'
-        # Exclude external FFmpeg even when installed in System32.
-        $env:Path = (($originalPath -split ';' | Where-Object {
-            $_ -and !(Test-Path -LiteralPath (Join-Path $_ 'ffmpeg.exe') -PathType Leaf)
-        }) -join ';')
-        if (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue) { throw '外部 FFmpeg 未隔离' }
-    } else {
-        $decoder = (Get-Command ffmpeg.exe -CommandType Application).Source
-    }
+    $decoder = Join-Path $dest 'tools\ffmpeg.exe'
+    # Exclude external FFmpeg even when installed in System32.
+    $env:Path = (($originalPath -split ';' | Where-Object {
+        $_ -and !(Test-Path -LiteralPath (Join-Path $_ 'ffmpeg.exe') -PathType Leaf)
+    }) -join ';')
+    if (Get-Command ffmpeg.exe -CommandType Application -ErrorAction SilentlyContinue) { throw '外部 FFmpeg 未隔离' }
     Write-Host "验证编码器 $decoder"
     Write-Host "文件一致 $($manifest.Count)"
     $env:LOCALAPPDATA=Join-Path $work 'user'
@@ -97,14 +98,12 @@ try {
         $hash=(Get-FileHash -LiteralPath $doc).Hash
         & "$PSScriptRoot/test-workbench.ps1" -Folder $dest -Document $doc
     }
-    if ($bundled) {
-        foreach ($name in 'alpha.webm','alpha.mov','rotated.mp4') {
-            $video = Join-Path $PSScriptRoot "../../crates/app/src/engine/media/video-fixtures/$name"
-            $info = & $app import-info $video | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0 -or $info.items -ne 1) { throw "内置视频解码失败 $name" }
-        }
-        Write-Host '随包视频解码通过：透明 WebM、MOV 和旋转 MP4'
+    foreach ($name in 'alpha.webm','alpha.mov','rotated.mp4') {
+        $video = Join-Path $PSScriptRoot "../../crates/app/src/engine/media/video-fixtures/$name"
+        $info = & $app import-info $video | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or $info.items -ne 1) { throw "内置视频解码失败 $name" }
     }
+    Write-Host '随包视频解码通过：透明 WebM、MOV 和旋转 MP4'
     $fixture=(Resolve-Path -LiteralPath "$PSScriptRoot/../../examples/animate-advanced").Path
     $report=& $app import-info $fixture | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0 -or $report.scenes -ne 1 -or $report.items -ne 1) { throw 'XFL 导入失败' }

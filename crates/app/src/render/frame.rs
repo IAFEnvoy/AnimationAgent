@@ -505,15 +505,18 @@ impl Renderer {
             let mut extent = [0.; 2];
             let mut mask = [0.; 4];
             let mut mask_y = [0.; 4];
-            let video = if composite.is_none()
-                && kind != "screen_effect"
-                && let Some((url, time, repeat)) = video::source(p, o, f)
-            {
-                match self.video_frame(url, time, repeat) {
-                    Ok(frame) => Some(frame),
-                    Err(e) => {
-                        self.warning = format!("{e:#}");
-                        continue;
+            let video = if composite.is_none() && kind != "screen_effect" {
+                match video::source(p, o, f) {
+                    video::Source::Static => None,
+                    video::Source::Hidden => continue,
+                    video::Source::Video(url, time, repeat, crop) => {
+                        match self.video_frame(url, time, repeat, crop) {
+                            Ok(frame) => Some(frame),
+                            Err(e) => {
+                                self.warning = format!("{e:#}");
+                                continue;
+                            }
+                        }
                     }
                 }
             } else {
@@ -585,6 +588,18 @@ impl Renderer {
                 tint = rgb(st(o, "_ghost"));
             }
             tint[3] = n(o, "alpha", 1.) * alpha;
+            if video.is_some() && !f.setup && o["videoClip"].is_object() {
+                let clip = crate::timeline::VideoClip::read(o, material(p, o));
+                let elapsed = f.time - clip.start_ms;
+                let fade_in = n(o, "aaVideoFadeIn", 0.);
+                let fade_out = n(o, "aaVideoFadeOut", 0.);
+                if fade_in > 0. {
+                    tint[3] *= (elapsed / fade_in).clamp(0., 1.);
+                }
+                if fade_out > 0. && clip.end_mode == "hide" {
+                    tint[3] *= ((clip.duration_ms() - elapsed) / fade_out).clamp(0., 1.);
+                }
+            }
             let start = masks.len();
             let mut groups = std::collections::BTreeMap::<&str, Vec<&V>>::new();
             for (a, targets) in &active_masks {

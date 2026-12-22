@@ -5,7 +5,7 @@ param(
     [string]$FFmpeg,
     [string]$OrtRoot = $env:AA_ORT_ROOT,
     [ValidatePattern('^[a-zA-Z0-9-]*$')][string]$Suffix = '',
-    [ValidateSet('Both','WithFFmpeg','NoFFmpeg')]
+    [ValidateSet('Both','Full','Lite')]
     [string]$Variant = 'Both',
     [switch]$Offline
 )
@@ -24,17 +24,15 @@ try {
         }
     }
     if (!$MakeNSIS) { throw '找不到 NSIS 3，请通过 -MakeNSIS 指定 makensis.exe。' }
-    if ($Variant -ne 'NoFFmpeg') {
-        $pinned = !$FFmpeg
-        if ($pinned) {
-            $FFmpeg = "$PSScriptRoot\ffmpeg\ffmpeg.exe"
-            if ((Get-FileHash -LiteralPath $FFmpeg).Hash -ne '8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb') { throw '内置 FFmpeg 校验失败' }
-        }
-        $FFmpeg = (Resolve-Path -LiteralPath $FFmpeg).Path
-        $encoders = & $FFmpeg -hide_banner -encoders
-        if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibx264\b') -or !($encoders -match '\baac\b')) {
-            throw 'FFmpeg 需要支持 libx264 和 AAC。'
-        }
+    $pinned = !$FFmpeg
+    if ($pinned) {
+        $FFmpeg = "$PSScriptRoot\ffmpeg\ffmpeg.exe"
+        if ((Get-FileHash -LiteralPath $FFmpeg).Hash -ne '2d8f4c580491f40599f96d851179af8b43dc2b492351efccaaaaf602ce4f51aa') { throw '内置 FFmpeg 校验失败' }
+    }
+    $FFmpeg = (Resolve-Path -LiteralPath $FFmpeg).Path
+    $encoders = & $FFmpeg -hide_banner -encoders
+    if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibx264\b') -or !($encoders -match '\baac\b')) {
+        throw 'FFmpeg 需要支持 libx264 和 AAC。'
     }
     $flags = @('--locked')
     if ($Offline) { $flags += '--offline' }
@@ -73,11 +71,6 @@ try {
     foreach ($shader in 'abi2','pixel','mesh','graph') {
         Copy-Item -LiteralPath "crates\app\src\render\$shader.wgsl" -Destination "$stage\skills\animationagent-effects\references\$shader.wgsl"
     }
-    New-Item -ItemType Directory -Path "$stage/fonts" | Out-Null
-    foreach ($font in 'LXGWWenKai','MaShanZheng','ZCOOLQingKeHuangYou') {
-        Copy-Item -LiteralPath "fonts/$font-Regular.ttf" -Destination "$stage/fonts"
-        Copy-Item -LiteralPath "fonts/$font-LICENSE-OFL-1.1.txt" -Destination "$stage/licenses"
-    }
     $notices = @{
         'RasterLottie-LICENSE-MIT.txt' = "$PSScriptRoot/RasterLottie-LICENSE-MIT.txt"
         'ORT-LICENSE-MIT.txt' = "$OrtRoot/LICENSE"
@@ -101,30 +94,35 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path $dest) | Out-Null
         Copy-Item -LiteralPath $file.FullName -Destination $dest
     }
-    # Snapshot the common payload before adding any encoder files.
-    foreach ($edition in 'NoFFmpeg','WithFFmpeg') {
+    New-Item -ItemType Directory -Path "$stage\tools" | Out-Null
+    $licenseName = if ($pinned) { 'FFmpeg-LICENSE-GPL-3.0-or-later.txt' } else { 'FFmpeg-LICENSE.txt' }
+    $license = Join-Path "$stage/licenses" $licenseName
+    Copy-Item -LiteralPath $FFmpeg -Destination "$stage\tools\ffmpeg.exe"
+    & $FFmpeg -version | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
+    if ($pinned) {
+        Copy-Item -LiteralPath "$PSScriptRoot/ffmpeg/libvpx-LICENSE.txt" -Destination "$stage/licenses/libvpx-LICENSE-BSD-3-Clause.txt"
+        foreach ($notice in 'libvpx-PATENTS.txt','hardware-notices.txt') {
+            Copy-Item -LiteralPath "$PSScriptRoot\ffmpeg\$notice" -Destination "$stage\licenses"
+        }
+        Get-Content -LiteralPath "$PSScriptRoot\ffmpeg\versions.txt" | Add-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
+    }
+    & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 $license
+    if ($LASTEXITCODE -ne 0) { throw 'FFmpeg 许可读取失败' }
+    if ($pinned) {
+        Get-Content -Raw -LiteralPath "$PSScriptRoot/COPYING.GPLv3" | Add-Content -Encoding utf8 $license
+    } else {
+        Copy-Item -LiteralPath "$PSScriptRoot/COPYING.GPLv3" -Destination "$stage/licenses/GNU-LICENSE-GPL-3.0.txt"
+    }
+    # Build Lite first, then add the optional fonts to the same payload.
+    foreach ($edition in 'Lite','Full') {
         if ($Variant -ne 'Both' -and $Variant -ne $edition) { continue }
-        $editionSuffix = '-no-ffmpeg'
-        if ($edition -eq 'WithFFmpeg') {
-            $editionSuffix = '' # Keep existing release links valid.
-            New-Item -ItemType Directory -Path "$stage\tools" | Out-Null
-            $licenseName = if ($pinned) { 'FFmpeg-LICENSE-GPL-3.0-or-later.txt' } else { 'FFmpeg-LICENSE.txt' }
-            $license = Join-Path "$stage/licenses" $licenseName
-            Copy-Item -LiteralPath $FFmpeg -Destination "$stage\tools\ffmpeg.exe"
-            & $FFmpeg -version | Set-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
-            if ($pinned) {
-                Copy-Item -LiteralPath "$PSScriptRoot/ffmpeg/libvpx-LICENSE.txt" -Destination "$stage/licenses/libvpx-LICENSE-BSD-3-Clause.txt"
-                foreach ($notice in 'libvpx-PATENTS.txt','hardware-notices.txt') {
-                    Copy-Item -LiteralPath "$PSScriptRoot\ffmpeg\$notice" -Destination "$stage\licenses"
-                }
-                Get-Content -LiteralPath "$PSScriptRoot\ffmpeg\versions.txt" | Add-Content -Encoding utf8 "$stage\licenses\ffmpeg-build.txt"
-            }
-            & $FFmpeg -hide_banner -L | Set-Content -Encoding utf8 $license
-            if ($LASTEXITCODE -ne 0) { throw 'FFmpeg 许可读取失败' }
-            if ($pinned) {
-                Get-Content -Raw -LiteralPath "$PSScriptRoot/COPYING.GPLv3" | Add-Content -Encoding utf8 $license
-            } else {
-                Copy-Item -LiteralPath "$PSScriptRoot/COPYING.GPLv3" -Destination "$stage/licenses/GNU-LICENSE-GPL-3.0.txt"
+        $editionSuffix = '-lite'
+        if ($edition -eq 'Full') {
+            $editionSuffix = ''
+            New-Item -ItemType Directory -Path "$stage/fonts" | Out-Null
+            foreach ($font in 'LXGWWenKai','MaShanZheng','ZCOOLQingKeHuangYou') {
+                Copy-Item -LiteralPath "fonts/$font-Regular.ttf" -Destination "$stage/fonts"
+                Copy-Item -LiteralPath "fonts/$font-LICENSE-OFL-1.1.txt" -Destination "$stage/licenses"
             }
         }
         $remove = Join-Path $build 'remove.nsh'

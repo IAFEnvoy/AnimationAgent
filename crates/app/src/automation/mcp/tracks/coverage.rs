@@ -41,7 +41,10 @@ fn project_dispatch_catalog_is_separate_and_scene_inspection_keeps_definition_or
             "inspect_animation",
             "apply_shared_track_edits",
             "inspect_character_model",
-            "apply_character_model"
+            "apply_character_model",
+            "inspect_video_clips",
+            "preview_video_clip",
+            "apply_video_clip"
         ]
     );
     assert!(!is_project_write("inspect_animation"));
@@ -328,5 +331,52 @@ fn legacy_variant_wrap_preserves_actor_instance_and_edited_children() -> Result<
     let preserved = layers.iter().find(|o| o["id"] == "existing").unwrap();
     assert_eq!(preserved["x"], 55);
     assert_eq!(preserved["parentId"], model["id"]);
+    Ok(())
+}
+
+#[test]
+fn video_commands_are_revision_bound_and_preview_is_detached() -> Result<()> {
+    let mut p = fixture();
+    p["assets"]["props"] = json!([{"id":"prop","type":"video","durationMs":5000,"name":"Movie"}]);
+    p["assets"]["backgrounds"] = json!([]);
+    let before = p.clone();
+    let info = read(&p, "inspect_video_clips", json!({"scene":"a"}))?;
+    assert_eq!(info["objects"][0]["object"], "local");
+    let mut args = json!({"scene":"a","revision":info["revision"],"scene_revision":info["scene_revision"],"op":"edit","object":"local","videoClip":{"sourceInMs":1000,"playbackRate":2,"crop":{"left":0.25}}});
+    let preview = read(&p, "preview_video_clip", args.clone())?;
+    assert_eq!(preview["durationMs"].as_f64(), Some(2000.));
+    assert_eq!(p, before);
+    assert!(is_project_write("apply_video_clip"));
+    assert!(!is_project_write("preview_video_clip"));
+    for invalid in [
+        json!({"volume":3}),
+        json!({"crop":{"left":0.6,"right":0.5}}),
+        json!({"sourceOutMs":6000}),
+        json!({"audioEnabled":"yes"}),
+        json!({"unknown":{}}),
+    ] {
+        let mut bad = args.clone();
+        bad["videoClip"] = invalid;
+        assert!(write(&mut p, "apply_video_clip", &bad).is_err());
+        assert_eq!(p, before);
+    }
+    let applied = write(&mut p, "apply_video_clip", &args)?;
+    assert_eq!(preview["videoClip"], applied["videoClip"]);
+    assert!(write(&mut p, "apply_video_clip", &args).is_err());
+    args.as_object_mut().unwrap().remove("object");
+    args["asset"] = json!("prop");
+    args["op"] = json!("insert_scene");
+    args["revision"] = applied["revision"].clone();
+    args["scene_revision"] = applied["scene_revision"].clone();
+    let edited = p.clone();
+    read(&p, "preview_video_clip", args.clone())?;
+    assert_eq!(p, edited);
+    let inserted = write(&mut p, "apply_video_clip", &args)?;
+    assert_eq!(p["episodes"][0]["scenes"][1]["id"], inserted["scene"]);
+    assert_eq!(
+        p["episodes"][0]["scenes"][0],
+        edited["episodes"][0]["scenes"][0]
+    );
+    assert_eq!(p["episodes"][1], before["episodes"][1]);
     Ok(())
 }

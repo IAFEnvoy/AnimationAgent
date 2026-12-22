@@ -1,5 +1,5 @@
 mod appearance;
-mod assets;
+pub(crate) mod assets;
 mod assist;
 mod canvas;
 mod chat;

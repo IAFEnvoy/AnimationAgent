@@ -13,10 +13,10 @@ RequestExecutionLevel user
 !else
 !define UNKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\AnimationAgent"
 !endif
-!if "${EDITION}" == "WithFFmpeg"
-  !define FLAVOR "with FFmpeg"
-!else if "${EDITION}" == "NoFFmpeg"
-  !define FLAVOR "without FFmpeg"
+!if "${EDITION}" == "Full"
+  !define FLAVOR "Full"
+!else if "${EDITION}" == "Lite"
+  !define FLAVOR "Lite"
 !else
   !error "Unknown installer edition"
 !endif

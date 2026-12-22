@@ -1,4 +1,5 @@
 use super::*;
+mod video;
 pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
     use crate::desktop::appearance;
     let Some(i) = d.selected() else {
@@ -22,6 +23,11 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
     let layer = &d.objs()[i];
     let kind = st(layer, "type").to_owned();
     let name = st(layer, "name").to_owned();
+    if layer["aaVideoAudioOnly"] == true {
+        ui.strong(name);
+        video::panel(ui, d, i);
+        return Ok(());
+    }
     let type_name = match kind.as_str() {
         "text" => "文字",
         "composite" => "组合",
@@ -316,10 +322,18 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                     .map(|a| (st(a, "id"), st(a, "name")))
                     .collect::<Vec<_>>();
                 if !opts.is_empty() {
-                    choice(ui, o, "refId", "替换素材", &opts)
+                    let old = o["refId"].clone();
+                    choice(ui, o, "refId", "替换素材", &opts);
+                    if o["refId"] != old {
+                        o.as_object_mut().unwrap().remove("videoClip");
+                        if let Some(new) = entries.iter().find(|a| a["id"] == o["refId"] && a["type"] == "video") {
+                            VideoClip::read(o, new).write(o);
+                        }
+                    }
                 }
             }
         });
+        video::panel(ui, d, i);
         crate::library::selected_media(ui, d, i)?;
     } else {
         let o = &mut d.scene_mut()["setup"]["objects"][i];

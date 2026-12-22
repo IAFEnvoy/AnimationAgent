@@ -23,11 +23,15 @@ pub fn reserve(p: &V) -> f32 {
 pub struct Clock {
     pub ms: f32,
     pub progress: f32,
+    show_watermark: bool,
+    show_progress: bool,
 }
 impl Clock {
     pub fn sample(ms: f32, frames: u64, fps: f32) -> Self {
         let end = frames.saturating_sub(1) as f32 * 1000. / fps;
         Self {
+            show_watermark: true,
+            show_progress: true,
             ms: ms.clamp(0., end),
             progress: if end == 0. {
                 0.
@@ -36,11 +40,19 @@ impl Clock {
             },
         }
     }
+    pub fn for_scene(mut self, scene: &V) -> Self {
+        if scene["aaVideoInsert"] == true {
+            self.show_watermark = scene["aaShowWatermark"] != false;
+            self.show_progress = scene["aaShowProgress"] != false;
+        }
+        self
+    }
     pub fn preview(ep: &V, scene: usize, local: f32, fps: f32) -> Self {
         let scenes = arr(ep, "scenes");
         let total: f32 = scenes.iter().map(length).sum();
         let ms = scenes.iter().take(scene).map(length).sum::<f32>() + local.max(0.);
         Self::sample(ms, (total * fps / 1000.).ceil() as u64, fps)
+            .for_scene(scenes.get(scene).unwrap_or(&V::Null))
     }
 }
 
@@ -372,7 +384,7 @@ pub fn layout(p: &V, art: &Art, (w, h): (f32, f32), time: &Clock) -> Vec<Paint> 
     let cfg = config(p);
     let mut out = Vec::with_capacity(5);
     let band = h * reserve(p);
-    if let Some(id) = art.watermark {
+    if let Some(id) = art.watermark.filter(|_| time.show_watermark) {
         let v = &cfg["watermark"];
         let (dw, dh) = size(
             &art.sprites[id],
@@ -400,7 +412,7 @@ pub fn layout(p: &V, art: &Art, (w, h): (f32, f32), time: &Clock) -> Vec<Paint> 
             sprite: Some(id),
         });
     }
-    if band > 0. {
+    if time.show_progress && band > 0. {
         let v = &cfg["progress"];
         let thickness = (h * n(v, "thickness", 0.8).clamp(0.2, 5.) / 100.)
             .max(1.)

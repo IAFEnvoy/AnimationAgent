@@ -286,43 +286,72 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
         )
         .collect();
 
-    ui.label("快捷动作 · 应用到当前对象");
+    ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        for item in library::quick() {
-            let name = st(item, "name");
-            let mode = if item["loop"] == true {
-                "循环"
-            } else {
-                "单次"
-            };
-            if ui
-                .small_button(name)
-                .on_hover_text(format!(
-                    "{mode} · {} ms · 添加到草稿并设为初始动画",
-                    item["duration"]
-                ))
-                .clicked()
-            {
-                if !presets::collisions(&s.draft.data.owner, "animations", name).is_empty() {
-                    s.pending = Some(Pending::Map {
-                        preset: item.clone(),
-                        overrides: HashMap::new(),
-                    });
-                    continue;
-                }
-                match bind(&objects, &root, item)
-                    .and_then(|a| presets::install(&mut s.draft.data.owner, a, false))
-                {
-                    Ok(key) => {
-                        s.select_animation(key);
-                        s.pending = None;
-                        s.notice = format!("已添加「{name}」到草稿");
+        ui.strong("快捷动作");
+        ui.weak("应用到当前对象");
+    });
+    ui.add_space(3.0);
+    ui.scope(|ui| {
+        const GAP: f32 = 6.0;
+        let width = ui.available_width();
+        // Keep complete rows of four or two as the inspector is resized.
+        let columns = if width >= 4.0 * 52.0 + 3.0 * GAP {
+            4
+        } else if width >= 2.0 * 52.0 + GAP {
+            2
+        } else {
+            1
+        };
+        let button_width = ((width + GAP) / columns as f32 - GAP).floor();
+        ui.spacing_mut().item_spacing = e::vec2(GAP, GAP);
+        ui.spacing_mut().button_padding = e::vec2(8.0, 5.0);
+        for row in library::quick().chunks(columns) {
+            ui.horizontal(|ui| {
+                for item in row {
+                    let name = st(item, "name");
+                    let mode = if item["loop"] == true {
+                        "循环"
+                    } else {
+                        "单次"
+                    };
+                    if ui
+                        .add_sized(
+                            [button_width, 34.0],
+                            e::Button::new(name).corner_radius(5.0),
+                        )
+                        .on_hover_text(format!(
+                            "{mode} · {} ms · 添加到草稿并设为初始动画",
+                            item["duration"]
+                        ))
+                        .clicked()
+                    {
+                        if !presets::collisions(&s.draft.data.owner, "animations", name).is_empty()
+                        {
+                            s.pending = Some(Pending::Map {
+                                preset: item.clone(),
+                                overrides: HashMap::new(),
+                            });
+                            continue;
+                        }
+                        match bind(&objects, &root, item)
+                            .and_then(|a| presets::install(&mut s.draft.data.owner, a, false))
+                        {
+                            Ok(key) => {
+                                s.select_animation(key);
+                                s.pending = None;
+                                s.notice = format!("已添加「{name}」到草稿");
+                            }
+                            Err(err) => s.notice = err.to_string(),
+                        }
                     }
-                    Err(err) => s.notice = err.to_string(),
                 }
-            }
+            });
         }
     });
+    ui.add_space(5.0);
+    ui.separator();
+    ui.add_space(3.0);
     ui.collapsing("套用预制动作", |ui| {
         ui.horizontal_wrapped(|ui| {
             for (label, apply) in [("应用 JSON…", true), ("导入工程预设…", false)] {
@@ -472,6 +501,13 @@ pub(in crate::desktop) fn draft_active(ctx: &e::Context, d: &Document) -> bool {
             .is_some_and(|s| s.draft.index(d).is_some())
     })
 }
+fn timeline_spacing(ui: &mut Ui) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = e::vec2(10.0, 5.0);
+    spacing.interact_size.y = 28.0;
+    spacing.item_spacing = e::vec2(8.0, 5.0);
+}
+
 pub(in crate::desktop) fn timeline(
     ui: &mut Ui,
     d: &mut Document,
@@ -481,8 +517,17 @@ pub(in crate::desktop) fn timeline(
         return false;
     };
     ui.horizontal_wrapped(|ui| {
-        ui.strong("动画时间轴");
-        ui.label(st(&s.draft.data.owner["animations"][&s.animation], "name"));
+        timeline_spacing(ui);
+        // Keep the title atomic: an empty inline label can reset a wrapped row's cursor.
+        ui.add(e::Label::new(e::RichText::new("动画时间轴").strong()).extend());
+        let name = st(&s.draft.data.owner["animations"][&s.animation], "name").trim();
+        if !name.is_empty() {
+            ui.allocate_ui_with_layout(
+                e::vec2(150.0_f32.min(ui.max_rect().width()), 28.0),
+                e::Layout::left_to_right(e::Align::Center),
+                |ui| ui.add(e::Label::new(name).truncate()).on_hover_text(name),
+            );
+        }
         if !s.closing {
             for (label, redo, enabled) in [
                 ("撤销", false, s.draft.undoable()),
@@ -494,7 +539,7 @@ pub(in crate::desktop) fn timeline(
                 }
             }
         }
-        if !s.closing && ui.small_button("保存并退出").clicked() {
+        if !s.closing && ui.button("保存并退出").clicked() {
             match save_draft(&s.draft, d) {
                 Ok(()) => {
                     exit(ui.ctx(), path);
@@ -531,8 +576,9 @@ pub(in crate::desktop) fn timeline(
         .collect();
     let mut action = None;
     ui.horizontal_wrapped(|ui|{
+        timeline_spacing(ui);
         for (label,cmd) in [("插入姿态",Action::Insert),("复制主选帧",Action::Copy),("粘贴帧",Action::Paste),("批量删除选中帧",Action::Delete)]{
-            if ui.small_button(label).clicked(){action=Some(cmd);}
+            if ui.button(label).clicked(){action=Some(cmd);}
         }
         ui.label(format!("选中 {} 帧",s.ruler.keys.len()));
         ui.weak("快捷键 ?").on_hover_text("实心圆：参与预览。点击标尺后：Ctrl/Cmd+C、V、Z，Insert / Delete，← / →，空格。Ctrl/Cmd 或 Shift 点选多帧；Shift 拖时吸附项目帧。");
@@ -1112,6 +1158,26 @@ fn pointer_create_then_discard_motion_does_not_edit_scene() {
             }
             panel(ui, &mut d, &mut path).unwrap();
         });
+        let header = output
+            .shapes
+            .iter()
+            .filter_map(|item| {
+                let egui::Shape::Text(t) = &item.shape else {
+                    return None;
+                };
+                matches!(
+                    t.galley.text(),
+                    "动画时间轴" | "撤销" | "重做" | "保存并退出"
+                )
+                .then(|| egui::Rect::from_min_size(t.pos, t.galley.size()))
+            })
+            .collect::<Vec<_>>();
+        for (i, rect) in header.iter().enumerate() {
+            assert!(
+                header[..i].iter().all(|prev| !prev.intersects(*rect)),
+                "{header:?}"
+            );
+        }
         let labels = output
             .shapes
             .iter()

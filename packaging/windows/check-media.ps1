@@ -11,6 +11,10 @@ function Check-List($option, $names) {
 }
 Check-List '-encoders' @('libx264','libx265','prores_ks','h264_qsv','h264_amf','h264_nvenc','aac','rawvideo')
 Check-List '-decoders' @('libvpx','libvpx-vp9','prores','h264','hevc','mpeg4','mjpeg','rawvideo','pcm_f32le')
+Check-List '-decoders' @('aac','aac_latm','mp3float','opus','vorbis','flac','alac','ac3','eac3','pcm_s16le','pcm_s24le','pcm_s32le')
+Check-List '-encoders' @('pcm_f32le','pcm_s16le')
+Check-List '-muxers' @('f32le','wav')
+Check-List '-filters' @('aresample','aformat','pan','atempo','afade','volume','asetpts')
 Check-List '-filters' @('fps','tpad','scale','transpose','hflip','vflip')
 $protocols = (& $Exe -hide_banner -protocols | Where-Object { $_ -match '^\s+\S' } | ForEach-Object { $_.Trim() } | Sort-Object -Unique) -join ','
 if ($protocols -ne 'file,pipe') {throw "Unexpected protocols: $protocols"}
@@ -28,6 +32,12 @@ try {
         & $Exe -nostdin -v error -i $out -c:v rawvideo -pix_fmt rgba -f rawvideo "$out.raw"
         if ($LASTEXITCODE -or (Get-Item "$out.raw").Length -ne 131072) {throw "$codec decode failed"}
         Write-Host "$codec round-trip OK"
+    }
+    foreach ($fixture in @('tone.mp4','opus.webm')) {
+        $source = "$PSScriptRoot/../../crates/app/src/audio/fixtures/$fixture"
+        & $Exe -nostdin -v error -i $source -vn -af 'aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC' -f f32le "$dir/$fixture.pcm"
+        if ($LASTEXITCODE -or (Get-Item "$dir/$fixture.pcm").Length -lt 3840) {throw "$fixture audio decode failed"}
+        Write-Host "$fixture stereo PCM OK"
     }
     if ($CoreTests) {
         $prevExe, $prevBundle = $env:AA_EXT05_FFMPEG, $env:AA_EXT05_BUNDLED

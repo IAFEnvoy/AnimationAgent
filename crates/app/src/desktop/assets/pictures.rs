@@ -209,7 +209,7 @@ pub(super) fn editor(
             item["loop"] = json!(repeat);
         }
         ui.weak(format!(
-            "无声视频 · {:.2} 秒",
+            "视频 · {:.2} 秒 · 在对象属性中设置原声",
             item["durationMs"].as_f64().unwrap_or_default() / 1000.
         ));
         return Ok(());

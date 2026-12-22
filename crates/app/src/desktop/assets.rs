@@ -5,8 +5,17 @@ mod inventory;
 mod pictures;
 mod relink;
 mod templates;
+mod video;
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn insert_video_scene(
+    d: &mut Document,
+    asset: &V,
+    clip: &crate::timeline::VideoClip,
+) -> anyhow::Result<()> {
+    video::insert_scene(d, asset, clip)
+}
 
 const FIELDS: [(&str, &str, &str); 7] = [
     ("props", "道具", "prop"),
@@ -346,6 +355,7 @@ impl Studio {
                                                 self.insert_asset(kind, &item);
                                             }
                                         }
+                                        video::menu(ui, self, &item);
                                         let mut mark = selected.contains(key);
                                         if ui.checkbox(&mut mark, "选择").changed() {
                                             if mark {
@@ -379,6 +389,7 @@ impl Studio {
                             templates::open_preview(ui, self, &item);
                         } else { self.insert_asset(kind, &item); }
                     }
+                    video::menu(ui, self, &item);
                     if kind == "character" && ui.small_button("建人物").clicked() {
                         crate::library::add_actor(&mut self.doc.p, &item);
                         self.workspace.request(PanelId::Actors);
@@ -432,6 +443,9 @@ impl Studio {
                 o["height"] = json!(819);
             }
             crate::project::imports::fit(&mut o, item);
+            if item["type"] == "video" {
+                crate::timeline::VideoClip::read(&o, item).write(&mut o);
+            }
             self.doc.insert(o);
         }
         self.setup = true;

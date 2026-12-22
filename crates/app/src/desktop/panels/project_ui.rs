@@ -204,6 +204,35 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
     });
     if let Some(scene) = episode["scenes"].get_mut(index) {
         rename(ui, "场景名称", scene, "title");
+        if scene["aaVideoInsert"] == true {
+            ui.group(|ui| {
+                ui.strong("插播设置");
+                ui.horizontal_wrapped(|ui| {
+                    for (key, label) in [
+                        ("aaShowWatermark", "水印"),
+                        ("aaShowProgress", "进度条"),
+                        ("aaShowSubtitles", "字幕"),
+                    ] {
+                        let mut show = scene[key] != false;
+                        if ui.checkbox(&mut show, label).changed() {
+                            scene[key] = json!(show);
+                        }
+                    }
+                });
+                let mut gain = n(scene, "aaBgmGain", 0.) * 100.;
+                if ui
+                    .add(
+                        e::Slider::new(&mut gain, 0.0..=100.)
+                            .suffix("%")
+                            .text("配乐"),
+                    )
+                    .changed()
+                {
+                    scene["aaBgmGain"] = json!(gain / 100.);
+                }
+                ui.weak("仅影响本场，默认静音分集配乐。视频原声在对象属性中调整。");
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(index > 0, e::Button::new("上移")).clicked() {
                 offset = Some(index - 1);

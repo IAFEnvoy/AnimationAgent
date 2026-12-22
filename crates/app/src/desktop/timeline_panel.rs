@@ -1,4 +1,5 @@
 use super::*;
+mod video;
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) -> Result<()> {
         self.timeline_tools(ui)?;
@@ -20,9 +21,36 @@ impl Studio {
             }
             return Ok(());
         }
+        let videos = video::tracks(&self.doc);
+        if videos.is_empty() {
+            return self.timeline_body(ui, &videos);
+        }
+        e::ScrollArea::vertical()
+            .id_salt("video-timeline")
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.timeline_body(ui, &videos))
+            .inner
+    }
+
+    fn timeline_body(&mut self, ui: &mut Ui, videos: &[usize]) -> Result<()> {
+        let height = |o: &V| {
+            if o["videoClip"]["audioEnabled"] == true {
+                45.0
+            } else {
+                28.0
+            }
+        };
+        let offset: f32 = videos.iter().map(|&i| height(&self.doc.objs()[i])).sum();
         let total = length(self.doc.scene());
         self.time = self.time.clamp(0., total);
-        let size = vec2(ui.available_width(), ui.available_height().max(76.));
+        let size = vec2(
+            ui.available_width(),
+            ui.available_height().max(if videos.is_empty() {
+                76.
+            } else {
+                152. + offset
+            }),
+        );
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect(
@@ -34,8 +62,8 @@ impl Studio {
         );
         for row in [19., 74.] {
             let lane = Rect::from_min_max(
-                pos2(rect.left() + 1., rect.top() + row),
-                pos2(rect.right() - 1., rect.top() + row + 27.),
+                pos2(rect.left() + 1., rect.top() + offset + row),
+                pos2(rect.right() - 1., rect.top() + offset + row + 27.),
             );
             painter.rect_filled(lane, 0., appearance::SURFACE);
         }
@@ -77,7 +105,15 @@ impl Studio {
                 appearance::MUTED,
             );
         }
-        let lips = rect.height() >= 126.
+        let ruler_y = y;
+        let mut top = y + 20.;
+        for &index in videos {
+            let lane = Rect::from_min_size(pos2(left, top), vec2(w, 25.));
+            top += height(&self.doc.objs()[index]);
+            self.video_track(ui, index, lane, total)?;
+        }
+        let y = y + offset;
+        let lips = rect.height() - offset >= 126.
             && arr(self.doc.scene(), "script")
                 .iter()
                 .any(|b| b["type"] == "dialogue" && !arr(&b["ttsConfig"], "aaLipKeys").is_empty());
@@ -125,6 +161,11 @@ impl Studio {
                         });
                 if let Some(nearest) = std::iter::once(0.)
                     .chain(boundaries)
+                    .chain(videos.iter().flat_map(|&i| {
+                        let object = &self.doc.objs()[i];
+                        let clip = VideoClip::read(object, asset(&self.doc.p, object));
+                        [clip.start_ms, clip.start_ms + clip.duration_ms()]
+                    }))
                     .min_by(|a, b| (*a - target).abs().total_cmp(&(*b - target).abs()))
                     .filter(|boundary| (*boundary - target).abs() / total * w <= 7.)
                 {
@@ -135,7 +176,14 @@ impl Studio {
             if resp.dragged() && self.scrub.enabled {
                 self.scrub_to(target);
             }
-            if resp.clicked() {
+            if resp.clicked() && pos.y >= y + 20. {
+                if self
+                    .doc
+                    .selected()
+                    .is_some_and(|i| video::is_video(&self.doc, i))
+                {
+                    self.doc.object.clear();
+                }
                 self.workspace.request(PanelId::Script);
             }
         }
@@ -296,7 +344,7 @@ impl Studio {
             }
             start += d;
         }
-        if start == 0. {
+        if start == 0. && videos.is_empty() {
             painter.text(
                 rect.center(),
                 e::Align2::CENTER_CENTER,
@@ -309,7 +357,7 @@ impl Studio {
         let rate = n(&self.doc.p["meta"], "fps", 25.).clamp(1., 120.);
         if let Some((start, end)) = self.region() {
             painter.rect_filled(
-                Rect::from_min_max(pos2(x(start), y + 16.), pos2(x(end), y + 20.)),
+                Rect::from_min_max(pos2(x(start), ruler_y + 16.), pos2(x(end), ruler_y + 20.)),
                 0.,
                 appearance::ACCENT,
             );
@@ -323,9 +371,9 @@ impl Studio {
                 } else {
                     appearance::MUTED
                 };
-                painter.vline(px, y + 16.0..=rect.bottom(), Stroke::new(1., color));
+                painter.vline(px, ruler_y + 16.0..=rect.bottom(), Stroke::new(1., color));
                 painter.text(
-                    pos2(px, y + 20.),
+                    pos2(px, ruler_y + 20.),
                     if label == "I" {
                         e::Align2::LEFT_TOP
                     } else {
@@ -340,14 +388,14 @@ impl Studio {
         let px = x(self.time);
         let playhead = C::from_rgb(248, 92, 106);
         painter.line_segment(
-            [pos2(px, y + 15.), pos2(px, rect.bottom())],
+            [pos2(px, ruler_y + 15.), pos2(px, rect.bottom())],
             Stroke::new(1.5, playhead),
         );
         painter.add(e::Shape::convex_polygon(
             vec![
-                pos2(px - 4., y + 15.),
-                pos2(px + 4., y + 15.),
-                pos2(px, y + 21.),
+                pos2(px - 4., ruler_y + 15.),
+                pos2(px + 4., ruler_y + 15.),
+                pos2(px, ruler_y + 21.),
             ],
             playhead,
             Stroke::NONE,
@@ -399,6 +447,28 @@ impl Studio {
                     self.timeline_grid = !self.timeline_grid;
                 }
                 ui.separator();
+                let selected_video = self
+                    .doc
+                    .selected()
+                    .filter(|&i| video::is_video(&self.doc, i));
+                if let Some(index) = selected_video {
+                    let enabled = self.video_cut(index).is_some();
+                    let audio_only = self.doc.objs()[index]["aaVideoAudioOnly"] == true;
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            e::Button::new(if audio_only {
+                                "分割原声"
+                            } else {
+                                "分割视频"
+                            }),
+                        )
+                        .on_hover_text("在播放头处分割选中的视频")
+                        .clicked()
+                    {
+                        self.split_video(index)?;
+                    }
+                }
                 let index = self.doc.block;
                 let blocks = arr(self.doc.scene(), "script");
                 let split_at = self.time - blocks.iter().take(index).map(duration).sum::<f32>();
@@ -408,18 +478,19 @@ impl Studio {
                         && split_at >= 1.
                         && duration(block) - split_at >= 1.
                 });
-                if ui
-                    .add_enabled_ui(can_split, |ui| {
-                        icon(
-                            ui,
-                            Icon::Scissors,
-                            "在播放头处切分无动作的演出片段",
-                            false,
-                            false,
-                        )
-                    })
-                    .inner
-                    .clicked()
+                if selected_video.is_none()
+                    && ui
+                        .add_enabled_ui(can_split, |ui| {
+                            icon(
+                                ui,
+                                Icon::Scissors,
+                                "在播放头处切分无动作的演出片段",
+                                false,
+                                false,
+                            )
+                        })
+                        .inner
+                        .clicked()
                 {
                     self.stop();
                     if let Some(blocks) = self.doc.scene_mut()["script"].as_array_mut() {
@@ -432,7 +503,14 @@ impl Studio {
                         self.doc.block = index + 1;
                     }
                 }
-                if ui
+                if let Some(video_index) = selected_video {
+                    if icon(ui, Icon::Trash, "删除选中的视频或原声片段", false, false).clicked()
+                    {
+                        self.stop();
+                        self.doc.save()?;
+                        self.doc.remove_object(video_index)?;
+                    }
+                } else if ui
                     .add_enabled_ui(index < blocks_len(&self.doc), |ui| {
                         icon(ui, Icon::Trash, "删除所选剧本片段", false, false)
                     })

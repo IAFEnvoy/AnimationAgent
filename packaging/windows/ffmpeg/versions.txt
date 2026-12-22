@@ -5,6 +5,6 @@ x265 217c4f9b88a06513afb7ea44d55b832d6618f80c
 vpx 7e000a41a7727d5b9477dbbe5727431560d6a16c
 FFmpeg fc652537fd46691a7f29c9dcd2de4aaca45cec6f
 x264 0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee
-Build recipe https://github.com/IAFEnvoy/FFmpeg-Builds/tree/35bdb71 (8.1 media, run 50831504803)
-FFmpeg EXE sha256 8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb
-media-sources artifact sha256 558e0a9083be1d92d5c67785752140a73bf4a05c123603d6e258db8b5a7c9d35
+Build recipe https://github.com/IAFEnvoy/FFmpeg-Builds/tree/5f84742 (8.1 media, run 50962614897)
+FFmpeg EXE sha256 2d8f4c580491f40599f96d851179af8b43dc2b492351efccaaaaf602ce4f51aa
+media-sources artifact sha256 c0a878a95aa1f61006111330594785d3e6f369b356466d81f5dd5f1a1eb35b2c

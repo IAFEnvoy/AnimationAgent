@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / 'target/release'
 ENCODER = ROOT / 'packaging/windows/ffmpeg/ffmpeg.exe'
-SHA = '8283688228479a4af1721268354664582ef77e2cba91c91bd9a3a879dd6378fb'
+SHA = '2d8f4c580491f40599f96d851179af8b43dc2b492351efccaaaaf602ce4f51aa'
 
 
 def verify_install(installer, install, bundled):

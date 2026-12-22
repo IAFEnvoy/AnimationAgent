@@ -10,8 +10,8 @@ pub(super) fn advanced(path: &Path) -> bool {
         .to_lowercase()
         .as_str()
     {
-        "zip" | "swf" | "psd" | "fla" | "xfl" | "apng" | "gif" | "json" | "lottie" | "svg" | "mp4"
-        | "mov" | "webm" | "mkv" | "m4v" => true,
+        "zip" | "swf" | "psd" | "fla" | "xfl" | "apng" | "gif" | "json" | "lottie" | "svg"
+        | "mp4" | "mov" | "webm" | "mkv" | "m4v" => true,
         "xml" => path
             .file_name()
             .is_some_and(|f| f.eq_ignore_ascii_case("DOMDocument.xml")),
@@ -64,6 +64,7 @@ pub(super) struct Dialog {
     scenes: bool,
     settings: bool,
     place: bool,
+    insert: bool,
     fps: f32,
     query: String,
     thumbs: Vec<Option<e::TextureHandle>>,
@@ -74,6 +75,7 @@ impl Dialog {
         Self {
             scenes: !batch.stages.is_empty(),
             settings: false,
+            insert: false,
             place: layers || batch.items.len() == 1,
             source: if layers { 0 } else { source },
             thumbs: vec![None; batch.items.len()],
@@ -332,20 +334,35 @@ impl Studio {
                 if d.batch.items.iter().any(|i| i.origin == "SWF") {
                     ui.weak("SWF 按单层位图切换导入，仅保留整像素填充位移，忽略舞台裁切和背景。");
                 }
-                ui.horizontal(|ui| {
-                    for (i, title) in ["道具", "背景", "表情"].iter().enumerate() {
-                        ui.selectable_value(&mut d.source, i, *title);
+                let single_video = d.batch.items.len() == 1
+                    && matches!(d.batch.items[0].origin.as_str(), "视频" | "透明视频");
+                if single_video {
+                    ui.checkbox(&mut d.insert, "独立插播 · 插在当前场景之后，保留原声");
+                    if d.source == 2 {
+                        d.source = 0;
                     }
-                    ui.checkbox(&mut d.place, "同时放入当前场景");
-                    if !d.batch.zip_directories.is_empty()
-                        || d.batch.items.iter().any(|i| i.origin == "PNG 序列")
-                    {
-                        ui.add(
-                            e::DragValue::new(&mut d.fps)
-                                .range(1.0..=120.)
-                                .suffix(" fps"),
-                        );
-                    }
+                }
+                if d.insert {
+                    ui.weak("后续场景自动顺延。插入后可在视频属性中调整入点、出点和音量。");
+                }
+                ui.add_enabled_ui(!d.insert, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, title) in ["道具", "背景", "表情"].iter().enumerate() {
+                            ui.add_enabled_ui(!single_video || i != 2, |ui| {
+                                ui.selectable_value(&mut d.source, i, *title);
+                            });
+                        }
+                        ui.checkbox(&mut d.place, "同时放入当前场景");
+                        if !d.batch.zip_directories.is_empty()
+                            || d.batch.items.iter().any(|i| i.origin == "PNG 序列")
+                        {
+                            ui.add(
+                                e::DragValue::new(&mut d.fps)
+                                    .range(1.0..=120.)
+                                    .suffix(" fps"),
+                            );
+                        }
+                    })
                 });
                 if d.source == 2 {
                     ui.weak("表情默认显示首帧，说话时播放。要持续播放请选择道具。");
@@ -423,6 +440,20 @@ impl Studio {
             self.workspace.request(PanelId::Layers);
             self.workspace.request(PanelId::Properties);
             self.setup = true;
+            self.invalidate_stage();
+        } else if apply && d.insert {
+            self.doc.save()?;
+            d.batch.commit(&mut self.doc, "prop", false, d.fps)?;
+            let asset = arr(&self.doc.p["assets"], "props")
+                .last()
+                .context("视频导入失败")?
+                .clone();
+            let mut clip = VideoClip::read(&V::Null, &asset);
+            clip.audio_enabled = true;
+            assets::insert_video_scene(&mut self.doc, &asset, &clip)?;
+            self.reset();
+            self.status = "已插入独立视频场景".into();
+            self.workspace.request(PanelId::Properties);
             self.invalidate_stage();
         } else if apply {
             let count = d.batch.commit(

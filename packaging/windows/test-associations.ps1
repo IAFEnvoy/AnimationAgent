@@ -19,7 +19,7 @@ try {
     New-Item -ItemType Directory "$work\payload" | Out-Null
     Copy-Item "$PSScriptRoot\..\..\LICENSE" "$work\payload"
     Set-Content "$work\remove.nsh" 'Delete "$INSTDIR\LICENSE"'
-    & $MakeNSIS /V2 /INPUTCHARSET UTF8 /DVERSION=0.1 /DEDITION=NoFFmpeg "/DOUTPUT=$installer" "/DPAYLOAD=$work\payload" "/DREMOVE_LIST=$work\remove.nsh" "/DAA_TEST_ROOT=$key" "$PSScriptRoot\AnimationAgent.nsi"
+    & $MakeNSIS /V2 /INPUTCHARSET UTF8 /DVERSION=0.1 /DEDITION=Lite "/DOUTPUT=$installer" "/DPAYLOAD=$work\payload" "/DREMOVE_LIST=$work\remove.nsh" "/DAA_TEST_ROOT=$key" "$PSScriptRoot\AnimationAgent.nsi"
     if ($LASTEXITCODE) { throw 'NSIS failed' }
     Run $installer "/S /NOINTEGRATION /D=$dest"
     if ($hk.OpenSubKey($key)) { throw 'Unexpected shell integration' }

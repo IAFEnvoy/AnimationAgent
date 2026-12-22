@@ -243,7 +243,8 @@ pub(super) fn render(project: &V, root: &Path, name: &str, args: &V) -> Result<V
             let mut rgba = RgbaImage::from_raw(grid.tile_w, grid.tile_h, renderer.pixels()?)
                 .context("场景画面尺寸无效")?;
             if let Some((art, start, frames)) = &art {
-                let clock = video::Clock::sample(*start + time, *frames, fps);
+                let clock =
+                    video::Clock::sample(*start + time, *frames, fps).for_scene(request.scene);
                 let layers = video::layout(
                     project,
                     art,

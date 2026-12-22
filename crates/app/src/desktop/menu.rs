@@ -147,7 +147,6 @@ impl Studio {
             .ui(ui, |ui| -> Result<()> {
                 if ui.available_width() > 810. {
                     appearance::logo(ui, 23.);
-                    ui.label(R::new("AnimationAgent").strong().size(15.));
                     ui.add_space(5.);
                     ui.separator();
                 }
@@ -668,7 +667,7 @@ impl Studio {
         };
         if menu {
             Command::Import.menu(self, ui)?;
-        } else if pick(ui, "导入动画 / 分层素材") {
+        } else if pick(ui, "导入动画 / 视频 / 分层素材") {
             Command::Import.run(self)?;
         }
         if pick(ui, "导入 PNG 序列")

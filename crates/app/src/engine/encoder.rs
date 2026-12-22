@@ -438,7 +438,7 @@ pub(super) fn candidates() -> impl Iterator<Item = std::path::PathBuf> {
 
 pub(super) fn executable() -> Result<std::path::PathBuf> {
     candidates().next()
-        .context("未找到 FFmpeg。请安装完整版，或将支持所选编码器及 AAC 的 ffmpeg.exe 放入程序旁的 tools 目录，或加入 PATH 后重新打开软件。")
+        .context("未找到 FFmpeg。请修复安装，或将支持所选编码器及 AAC 的 ffmpeg.exe 放入程序旁的 tools 目录，或加入 PATH 后重新打开软件。")
 }
 
 pub(super) fn command(w: u32, h: u32, fps: f32) -> Result<Command> {

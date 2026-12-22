@@ -266,7 +266,7 @@ impl Batch {
                 .into(),
             });
             self.notices
-                .push("视频按无声素材导入，仅支持道具和背景；播放依赖 FFmpeg。".into());
+                .push("视频可作为道具或背景。选中视频后，在属性 → 内容中剪辑并开启原声。".into());
             return Ok(());
         }
         let bytes = read_file(p)?;
@@ -429,6 +429,9 @@ impl Batch {
             let mut o = doc.make(kind, item.name);
             o["refId"] = a["id"].clone();
             fit(&mut o, &a);
+            if a["type"] == "video" {
+                crate::timeline::VideoClip::read(&o, &a).write(&mut o);
+            }
             match kind {
                 "expression" => {
                     let id = st(&a, "id").to_owned();

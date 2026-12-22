@@ -3,6 +3,7 @@ mod characters;
 #[cfg(test)]
 mod coverage;
 mod definitions;
+mod video;
 use super::*;
 use serde::Deserialize;
 
@@ -79,17 +80,22 @@ fn edit_schema() -> V {
 }
 
 /// Add these to the trusted editor MCP catalog only, not the one-scene Agent catalog.
-pub(crate) fn project_specs() -> [V; 4] {
+pub(crate) fn project_specs() -> [V; 7] {
     [
         definitions::inspect_spec(),
         definitions::edit_spec(),
         characters::inspect_spec(),
         characters::edit_spec(),
+        video::inspect_spec(),
+        video::spec(true),
+        video::spec(false),
     ]
 }
 
 pub(crate) fn project_read(project: &V, name: &str, args: &V) -> Result<Option<V>> {
     match name {
+        "inspect_video_clips" => Ok(Some(video::inspect(project, args)?)),
+        "preview_video_clip" => Ok(Some(video::run(&mut project.clone(), args, true)?)),
         "inspect_animation" => Ok(Some(definitions::inspect(project, args)?)),
         "inspect_character_model" => Ok(Some(characters::inspect(project, args)?)),
         _ => Ok(None),
@@ -97,7 +103,10 @@ pub(crate) fn project_read(project: &V, name: &str, args: &V) -> Result<Option<V
 }
 
 pub(crate) fn is_project_write(name: &str) -> bool {
-    matches!(name, "apply_shared_track_edits" | "apply_character_model")
+    matches!(
+        name,
+        "apply_shared_track_edits" | "apply_character_model" | "apply_video_clip"
+    )
 }
 
 /// Must run against the live project inside editor::transact, or on a detached
@@ -106,6 +115,7 @@ pub(crate) fn is_project_write(name: &str) -> bool {
 pub(crate) fn project_write(project: &mut V, name: &str, args: &V) -> Result<Option<V>> {
     match name {
         "apply_shared_track_edits" => Ok(Some(definitions::apply(project, args)?)),
+        "apply_video_clip" => Ok(Some(video::run(project, args, false)?)),
         "apply_character_model" => Ok(Some(characters::apply(project, args)?)),
         _ => Ok(None),
     }

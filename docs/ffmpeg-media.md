@@ -10,7 +10,11 @@
 
 ## 发布操作
 
-1. 从 `IAFEnvoy/FFmpeg-Builds` 的 `codex/media-decode` 分支使用 `workflow_dispatch`，选择 `media`、`8.1`。分支未合入默认分支时使用 `gh workflow run build.yml -R IAFEnvoy/FFmpeg-Builds --ref codex/media-decode -f version=8.1 -f profile=media`。
+1. 从 `IAFEnvoy/FFmpeg-Builds` 的 `codex/video-clip-audio` 分支使用 `workflow_dispatch`，选择 `media`、`8.1`。分支未合入默认分支时使用 `gh workflow run build.yml -R IAFEnvoy/FFmpeg-Builds --ref codex/video-clip-audio -f version=8.1 -f profile=media`。
 2. 下载同一 run 的二进制和 `media-sources`，核对各自 SHA256SUMS、依赖提交和配方。配方包含 oneVPL 的构建时补丁。检查 FFmpeg、x264、x265、vpx、nv、amf、vpl 与构建脚本齐全，并复核可重建性。不要只给上游首页或会过期的 Actions artifact。
 3. 从仓库根目录运行 `pwsh -File packaging/windows/check-media.ps1 -Exe <候选exe> -CoreTests <Release版aa_core测试exe>`。验证网络禁用、file/pipe 白名单、许可、硬件编码注册、三种软件编码回读及透明视频样本。硬件注册不代表当前设备能编码。
 4. 更新二进制、固定哈希、版本、许可文本及关联文档。正式发布时在下载页同时提供对应源码包、校验值和明确获取链接，确保与安装包同等可达；按 [GPLv3 第 6 条](https://www.gnu.org/licenses/gpl-3.0.html#section6) 核实具体分发方式。未完成前 PK01 不关闭。
+
+## 视频原声构建
+
+8.1 media 追加 AAC/LATM、MP3、Opus、Vorbis、FLAC、ALAC、AC-3/E-AC-3 和多位宽 PCM 解码，以及 f32le/WAV 输出。`check-media.ps1` 检查音频模块并实解 AAC、Opus；`python -X utf8 tools/video-clip-smoke.py` 使用系统完整版生成和检查样片，隔离应用的 PATH 验证内置版插播导出。发布前运行 `python -X utf8 packaging/windows/check-sources.py <media-sources.zip>` 校验对应源码。

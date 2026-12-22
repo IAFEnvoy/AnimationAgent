@@ -71,9 +71,20 @@ fn decode(file: &Path, mut emit: impl FnMut(&[f32], u32) -> Result<()>) -> Resul
     let mut input = symphonia::default::get_probe()
         .format(&hint, stream, &Default::default(), &Default::default())?
         .format;
-    let track = input.default_track().context("没有音频轨道")?;
-    let mut decoder =
-        symphonia::default::get_codecs().make(&track.codec_params, &Default::default())?;
+    // Video tracks in Symphonia 0.5 have neither audio parameters nor an audio codec.
+    // A recognized audio stream with an unavailable decoder must not look like silence.
+    let Some(track) = input.tracks().iter().find(|track| {
+        let params = &track.codec_params;
+        params.sample_rate.is_some()
+            || params.channels.is_some()
+            || params.codec != symphonia::core::codecs::CODEC_TYPE_NULL
+    }) else {
+        // A video-only container is valid: successful decode with zero PCM blocks.
+        return Ok(());
+    };
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &Default::default())
+        .context("内置解码器不支持此音轨编码，请将音轨转为 AAC-LC 后重试")?;
     let tid = track.id;
     let mut samples = Vec::new();
     let mut emitted = false;
@@ -148,4 +159,35 @@ fn rejects_null_buffers_and_stops_on_callback_error() {
     assert_eq!(rc, 1);
     assert_eq!(calls, 1);
     assert_eq!(error[7], 0);
+}
+
+#[test]
+fn video_tracks_use_builtin_audio_decoder() -> Result<()> {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .map(|base| base.join("app/src/audio/fixtures"))
+        .find(|dir| dir.is_dir())
+        .context("缺少音频测试素材")?;
+    let mut peak = 0f32;
+    decode(&fixtures.join("tone.mp4"), |pcm, rate| {
+        assert_eq!(rate, 48000);
+        for &sample in pcm {
+            peak = peak.max(sample.abs());
+        }
+        Ok(())
+    })?;
+    assert!(peak > 0.05);
+    decode(&fixtures.join("silent.mp4"), |_, _| {
+        panic!("unexpected audio")
+    })?;
+    let err = decode(&fixtures.join("opus.webm"), |_, _| Ok(())).unwrap_err();
+    assert!(err.to_string().contains("不支持"), "{err:#}");
+    let mut samples = Vec::new();
+    decode(&fixtures.join("ramp.mov"), |pcm, hz| {
+        assert_eq!(hz, 8000);
+        samples.extend_from_slice(pcm);
+        Ok(())
+    })?;
+    assert!((samples[6400] - 0.4).abs() < 0.001);
+    Ok(())
 }

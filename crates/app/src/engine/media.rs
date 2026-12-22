@@ -22,6 +22,8 @@ use std::{
 mod audit_tests;
 #[path = "decoder.rs"]
 mod decoder;
+#[path = "media/video_audio.rs"]
+mod video_audio;
 pub(crate) use decoder::{decode, stream_decode};
 struct Clip {
     samples: Arc<[f32]>,
@@ -31,6 +33,7 @@ struct Clip {
     end: f64,
     gain: f32,
     repeat: bool,
+    video_period: Option<f64>,
     fade_in: f64,
     fade_out: f64,
 }
@@ -159,9 +162,15 @@ fn audio_events(block: &V) -> Vec<(f32, &V)> {
 }
 
 #[derive(Default)]
+struct BgmEnvelope {
+    first_track: usize,
+    inserts: Vec<(f64, f64, f32)>,
+}
+#[derive(Default)]
 pub struct Mix(
     Vec<Clip>,
     std::collections::HashMap<PathBuf, (Arc<[f32]>, f64)>,
+    BgmEnvelope,
 );
 impl Mix {
     fn add(
@@ -208,6 +217,7 @@ impl Mix {
             end: end as f64 / 1000.,
             gain: n(o, "volume", 1.),
             repeat: o["loop"] == true,
+            video_period: None,
             fade_in: n(o, "fadeIn", 0.) as f64 / 1000.,
             fade_out: n(o, "fadeOut", 0.) as f64 / 1000.,
         });
@@ -215,18 +225,28 @@ impl Mix {
     }
     fn sample(&self, t: f64) -> [f32; 2] {
         let mut out = [0f32; 2];
-        for clip in &self.0 {
+        let inserts = &self.2.inserts;
+        let bgm_gain = inserts
+            .get(inserts.partition_point(|&(_, end, _)| end <= t))
+            .filter(|&&(start, _, _)| start <= t)
+            .map_or(1., |&(_, _, gain)| gain);
+        for (index, clip) in self.0.iter().enumerate() {
             if t < clip.start || t >= clip.end {
                 continue;
             }
             let x = t - clip.start + clip.offset;
-            let mut idx = (x * clip.rate) as usize * 2;
+            // Video loops follow the picture even if the audio track ends early.
+            let position = clip.video_period.map_or(x, |period| x.rem_euclid(period));
+            let mut idx = (position * clip.rate) as usize * 2;
             if clip.repeat {
                 idx %= clip.samples.len()
             } else if idx >= clip.samples.len() {
                 continue;
             }
             let mut gain = clip.gain;
+            if index >= self.2.first_track {
+                gain *= bgm_gain;
+            }
             if clip.fade_in > 0. {
                 gain *= (x / clip.fade_in).min(1.) as f32
             }
@@ -376,10 +396,21 @@ impl Mix {
                 progress.done += 1;
             }
             update(progress)?;
-            mix.effects(root, p, s, t, at, || update(progress))?;
+            mix.video_audio(root, p, s, t, || update(progress))?;
+            mix.effects(root, p, s, t, t + length(s), || update(progress))?;
             progress.done += 1;
-            t += length(s);
+            let end = t + length(s);
+            if s["aaVideoInsert"] == true {
+                mix.2.inserts.push((
+                    f64::from(t) / 1000.,
+                    f64::from(end) / 1000.,
+                    n(s, "aaBgmGain", 0.).clamp(0., 1.),
+                ));
+            }
+            t = end;
         }
+        // All subsequent clips are BGM. Attenuate without restarting the track or its fades.
+        mix.2.first_track = mix.0.len();
         progress.scene = None;
         for track in arr(e, "bgmTracks") {
             update(progress)?;
@@ -546,6 +577,9 @@ impl Drop for Scratch {
 use super::video_overlay;
 #[path = "encoder.rs"]
 mod encoder;
+pub(crate) fn video_audio_executable() -> Result<PathBuf> {
+    encoder::executable()
+}
 pub(crate) mod video;
 pub use encoder::{Detection, Encoder, Fit, Preset, Quality, Settings, Speed};
 #[path = "media/export_control.rs"]
@@ -716,7 +750,7 @@ pub(crate) fn export_controlled(
                 ensure!(r.warning.is_empty(), "{}", r.warning);
                 let pixels = fit_frame(r.pixels()?, source, pipe, settings.fit)?;
                 let caption = r.deferred_subtitle.as_ref().filter(|s| !s.0.is_empty());
-                let clock = video_overlay::Clock::sample(ms, frames, fps);
+                let clock = video_overlay::Clock::sample(ms, frames, fps).for_scene(&scenes[index]);
                 let layers = video_overlay::layout(p, &art, (pipe.0 as f32, pipe.1 as f32), &clock);
                 if caption.is_none() && layers.is_empty() {
                     input.write_all(&pixels)?;

@@ -27,8 +27,20 @@ pub fn duration(b: &V) -> f32 {
 #[path = "action_rules.rs"]
 mod action_rules;
 pub(crate) use action_rules::*;
+#[path = "video_clip.rs"]
+mod video_clip;
+pub use video_clip::VideoClip;
+
 pub fn length(s: &V) -> f32 {
-    arr(s, "script").iter().map(duration).sum::<f32>().max(1.)
+    let mut end = arr(s, "script").iter().map(duration).sum::<f32>().max(1.);
+    // A video may outlast the last line of dialogue, or be the entire scene.
+    for o in arr(&s["setup"], "objects") {
+        if o["videoClip"].is_object() {
+            let clip = VideoClip::read(o, &V::Null);
+            end = end.max(clip.start_ms + clip.duration_ms());
+        }
+    }
+    end
 }
 pub fn slots(b: &V) -> Vec<(f32, String)> {
     let d = duration(b);
@@ -1004,7 +1016,14 @@ fn evaluate_inner(
     if !sampling {
         order_layers(&mut objects, &s["setup"]);
     }
-    let reserve = super::video_overlay::reserve(p);
+    if s["aaVideoInsert"] == true && s["aaShowSubtitles"] == false {
+        subtitle.clear();
+    }
+    let reserve = if s["aaVideoInsert"] == true && s["aaShowProgress"] == false {
+        0.
+    } else {
+        super::video_overlay::reserve(p)
+    };
     if reserve > 0. && !subtitle.is_empty() {
         subtitle_style["_bottomReserve"] = json!(reserve);
     }

@@ -202,3 +202,83 @@ fn cancellation_unblocks_frame_write_and_reaps_encoder() -> Result<()> {
     writer.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn insert_gain_only_affects_bgm_and_legacy_videos_are_silent() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    test_wav(dir.path())?;
+    let p = json!({"assets":{"sounds":[{"id":"snd","url":"test.wav"}],
+        "props":[{"id":"v","type":"video","url":"missing.mp4","durationMs":100}]}});
+    let ep = json!({"scenes":[
+        {"id":"before","script":[{"type":"action","duration":100}]},
+        {"id":"silent","aaVideoInsert":true,"script":[],"setup":{"objects":[
+            {"type":"prop","refId":"v"},
+            {"type":"prop","refId":"v","videoClip":{"sourceOutMs":100}}]}},
+        {"id":"duck","aaVideoInsert":true,"aaBgmGain":0.5,"script":[
+            {"type":"action","duration":100,"ttsConfig":{"audioPath":"test.wav"}}]},
+        {"id":"after","script":[{"type":"action","duration":100}]}
+    ],"bgmTracks":[{"assetId":"snd","loop":true,"start":{"sceneId":"before"},"end":{"sceneId":"after"}}]});
+    let mix = Mix::episode(dir.path(), &p, &ep)?;
+    assert_eq!(mix.sample(0.05), [0.25; 2]);
+    assert_eq!(mix.sample(0.1), [0.; 2]);
+    assert_eq!(mix.sample(0.25), [0.375; 2]);
+    assert_eq!(mix.sample(0.3), [0.25; 2]);
+    Ok(())
+}
+
+#[test]
+fn video_audio_preview_export_trim_speed_fades_and_loop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("ramp.mov"),
+        include_bytes!("../../audio/fixtures/ramp.mov"),
+    )?;
+    let p =
+        json!({"assets":{"props":[{"type":"video","id":"v","url":"ramp.mov","durationMs":1000}]}});
+    let mut ep = json!({"scenes":[{"script":[{"type":"action","duration":100}]},
+        {"aaVideoInsert":true,"script":[],"setup":{"objects":[{"type":"prop","refId":"v","videoClip":{
+            "audioEnabled":true,"sourceInMs":200,"sourceOutMs":600,"startMs":100,"playbackRate":2,
+            "volume":1.5,"fadeInMs":50,"fadeOutMs":50,"endMode":"hold"}}]}}]});
+    let preview = Mix::prepare_preview(dir.path(), &p, &ep, |_| Ok(()))?.mix;
+    let export = Mix::episode(dir.path(), &p, &ep)?;
+    for (t, expected) in [
+        (0.19, 0.),
+        (0.225, 0.1875),
+        (0.3, 0.6),
+        (0.375, 0.4125),
+        (0.4, 0.),
+    ] {
+        assert_eq!(preview.sample(t), export.sample(t));
+        assert!((export.sample(t)[0] - expected).abs() < 0.002);
+    }
+    ep["scenes"][1]["script"] = json!([{"type":"action","duration":600}]);
+    assert_eq!(Mix::episode(dir.path(), &p, &ep)?.sample(0.5), [0.; 2]);
+    ep["scenes"][1]["setup"]["objects"][0]["videoClip"]["endMode"] = json!("loop");
+    let mix = Mix::episode(dir.path(), &p, &ep)?;
+    assert!((mix.sample(0.5)[0] - 0.6).abs() < 0.002);
+    assert_eq!(mix.sample(0.7), [0.; 2]);
+    Ok(())
+}
+
+#[test]
+fn video_insert_aac_and_missing_track_through_audio_abi() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("tone.mp4"),
+        include_bytes!("../../audio/fixtures/tone.mp4"),
+    )?;
+    fs::write(
+        dir.path().join("silent.mp4"),
+        include_bytes!("../../audio/fixtures/silent.mp4"),
+    )?;
+    let ep = json!({"scenes":[{"script":[],"aaVideoInsert":true,"setup":{"objects":[
+        {"type":"prop","refId":"v","videoClip":{"sourceInMs":100,"sourceOutMs":300,"audioEnabled":true,"playbackRate":0.25}}
+    ]}}]});
+    let project = |url: &str| json!({"assets":{"props":[{"type":"video","id":"v","url":url,"durationMs":1000}]}});
+    let mix = Mix::episode(dir.path(), &project("tone.mp4"), &ep)?;
+    assert!((0..100).any(|i| mix.sample(0.7 + i as f64 / 48000.)[0].abs() > 0.02));
+    assert_eq!(mix.sample(0.8), [0.; 2]);
+    let silent = Mix::episode(dir.path(), &project("silent.mp4"), &ep)?;
+    assert!(silent.0.is_empty());
+    Ok(())
+}

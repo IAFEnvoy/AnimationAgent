@@ -333,7 +333,7 @@
 | AA10 | PNG 单帧输出 | 已实现 | 从桌面保存当前帧，验证与预览的相机和时间一致。[菜单](../crates/app/src/desktop/panels.rs) |
 | AA11 | 特效插件 v1 / v2 / v3 | 已实现 | [接口和示例](effects/README.md)，支持节点分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、草稿与单节点实时预览、跨帧反馈异步预热、GPU 与磁盘检查点、独立节点尺寸、图前与图后对象采样、同帧循环检测、多输入无环图、插件 PNG、静态有界循环、1–8 遍滤镜、网格顶点位移与透明度、XML 变换、安装、停用、扫描、参数和依赖核对。保留旧轨道入口。 |
 | AA12 | Windows 安装包 | 已实现 | [NSIS 构建与隔离验证](../packaging/windows/README.md)，标准 Release，SP06 两版安装包均已验证双进程、离线重开和卸载保留；关联仅在隔离注册表验证。SP07 尚未重打包。 |
-| AA13 | 外部素材导入 | 部分实现 | 新增单动画 Lottie 栅格化与 PSD 分组、像素蒙版，[首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。复杂工程还原见 IM02b–d，不执行脚本。 |
+| AA13 | 外部素材导入 | 部分实现 | 新增单动画 Lottie 栅格化与 PSD 分组、像素蒙版，[首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。视频支持[插播、裁剪、变速、分轨与原声混音](ext05-video-assets.md)。复杂工程还原见 IM02b–d，不执行脚本。 |
 | AA14 | 独立剧本工作台与工程导入 | 已实现 | [SP01–04](screenplay-workbench.md) 支持独立编辑、聊天、结构化创作、逐场采纳和导入 `.aaproj`。单向交接不代表工程已成功应用。 |
 | AA15 | 长篇小说取材与证据 | 已实现 | [SP05-R1](SP05.md#sp05-r1-验收记录) 已验证分章、局部检索、资料卡与分层摘要；真实 DLL 使用本机模拟服务。 |
 | AA16 | 章节编排与连载 | 已实现 | [SP07](screenplay-workbench.md#sp07-章节编排与连载) 支持五种模式、分集索引、摘要承接、进度与版本。时长按字数估算；[索引测试](../crates/screenplay/src/index_store/serial_tests.rs)和[工作台测试](../crates/screenplay/src/app/serial_view.rs)不代替跨集生成验收。 |

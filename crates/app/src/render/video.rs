@@ -36,6 +36,7 @@ pub(super) struct FrameTexture {
 struct Slot<T> {
     url: String,
     index: u64,
+    crop: [f32; 4],
     value: T,
     weight: usize,
     used_this_draw: bool,
@@ -54,11 +55,11 @@ impl<T> Default for Cache<T> {
     }
 }
 impl<T: Clone> Cache<T> {
-    fn get(&mut self, url: &str, index: u64) -> Option<T> {
+    fn get(&mut self, url: &str, index: u64, crop: [f32; 4]) -> Option<T> {
         let i = self
             .slots
             .iter()
-            .position(|s| s.url == url && s.index == index)?;
+            .position(|s| s.url == url && s.index == index && s.crop == crop)?;
         let mut slot = self.slots.remove(i).unwrap();
         slot.used_this_draw = true;
         let value = slot.value.clone();
@@ -78,11 +79,12 @@ impl<T: Clone> Cache<T> {
         Ok(())
     }
 
-    fn insert(&mut self, url: &str, index: u64, value: T, weight: usize) {
+    fn insert(&mut self, url: &str, index: u64, crop: [f32; 4], value: T, weight: usize) {
         self.weight += weight;
         self.slots.push_back(Slot {
             url: url.into(),
             index,
+            crop,
             value,
             weight,
             used_this_draw: true,
@@ -106,7 +108,52 @@ pub(super) fn project_has_video(p: &V) -> bool {
     })
 }
 
-pub(super) fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> Option<(&'a str, f64, bool)> {
+pub(super) enum Source<'a> {
+    Static,
+    Hidden,
+    Video(&'a str, f64, bool, [f32; 4]),
+}
+
+pub(super) fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> Source<'a> {
+    let a = material(p, o);
+    if o["aaVideoAudioOnly"] == true {
+        return Source::Hidden;
+    }
+    if a["type"] == "video" && o["videoClip"].is_object() {
+        let clip = crate::timeline::VideoClip::read(o, a);
+        let time = if f.setup {
+            clip.source_in_ms
+        } else if let Some(t) = clip.source_time(f.time) {
+            t
+        } else {
+            return Source::Hidden;
+        };
+        // Instance timing already accounts for looping.
+        return Source::Video(st(a, "url"), time.into(), false, clip.crop);
+    }
+    match legacy_source(p, o, f) {
+        Some((url, t, repeat)) => Source::Video(url, t, repeat, [0.; 4]),
+        None => Source::Static,
+    }
+}
+
+fn crop_image(img: image::RgbaImage, [left, top, right, bottom]: [f32; 4]) -> image::RgbaImage {
+    let (w, h) = img.dimensions();
+    let span = |size: u32, start: f32, end: f32| {
+        let edge = |v: f32| (v * size as f32).round() as u32;
+        let first = edge(start).min(size - 1);
+        (first, edge(1. - end).clamp(first + 1, size) - first)
+    };
+    let (x, width) = span(w, left, right);
+    let (y, height) = span(h, top, bottom);
+    if (width, height) == (w, h) {
+        img
+    } else {
+        image::imageops::crop_imm(&img, x, y, width, height).to_image()
+    }
+}
+
+fn legacy_source<'a>(p: &'a V, o: &'a V, f: &Frame) -> Option<(&'a str, f64, bool)> {
     let a = material(p, o);
     if a["type"] != "video"
         || (f.setup
@@ -133,6 +180,7 @@ impl Renderer {
         url: &str,
         time: f64,
         repeat: bool,
+        crop: [f32; 4],
     ) -> Result<FrameTexture> {
         let clips = &mut self.videos.clips;
         let existing = clips
@@ -183,7 +231,7 @@ impl Renderer {
             }
         };
         let index = clip.index(time, repeat);
-        if let Some(cached) = self.videos.frames.get(url, index) {
+        if let Some(cached) = self.videos.frames.get(url, index, crop) {
             return Ok(cached);
         }
         let weight = clip.frame_bytes() + clip.frame_bytes().div_ceil(32);
@@ -212,6 +260,7 @@ impl Renderer {
                 frame
             }
         };
+        let img = crop_image(img, crop);
         let limit = self.device.limits().max_texture_dimension_2d;
         ensure!(
             img.width() <= limit && img.height() <= limit,
@@ -220,7 +269,9 @@ impl Renderer {
         let alpha = AlphaMap::from_image(&img);
         let group = self.upload_sprite(&img);
         let frame = FrameTexture { group, alpha };
-        self.videos.frames.insert(url, index, frame.clone(), weight);
+        self.videos
+            .frames
+            .insert(url, index, crop, frame.clone(), weight);
         Ok(frame)
     }
 }
@@ -235,17 +286,17 @@ mod tests {
         let weight = MAX_BYTES / 2;
         for index in 0..2 {
             c.make_room(weight)?;
-            c.insert("a", index, index, weight);
+            c.insert("a", index, [0.; 4], index, weight);
         }
         assert!(c.make_room(1).is_err());
         for slot in &mut c.slots {
             slot.used_this_draw = false;
         }
-        assert_eq!(c.get("a", 0), Some(0));
+        assert_eq!(c.get("a", 0, [0.; 4]), Some(0));
         c.make_room(weight)?;
-        assert_eq!(c.get("a", 1), None);
-        c.insert("b", 1, 3, weight);
-        assert_eq!(c.get("b", 1), Some(3));
+        assert_eq!(c.get("a", 1, [0.; 4]), None);
+        c.insert("b", 1, [0.; 4], 3, weight);
+        assert_eq!(c.get("b", 1, [0.; 4]), Some(3));
         assert_eq!(c.weight, MAX_BYTES);
         Ok(())
     }
@@ -265,17 +316,57 @@ mod tests {
         };
         assert!(project_has_video(&project));
         assert_eq!(
-            source(&project, &object, &frame),
+            legacy_source(&project, &object, &frame),
             Some(("assets/v.webm", 250., true))
         );
         frame.setup = true;
         assert_eq!(
-            source(&project, &object, &frame),
+            legacy_source(&project, &object, &frame),
             Some(("assets/v.webm", 0., true))
         );
         project["assets"]["props"][0]["stillFrameSource"] = "custom".into();
         project["assets"]["props"][0]["stillFrameCustomUrl"] = "assets/still.png".into();
-        assert!(source(&project, &object, &frame).is_none());
+        assert!(legacy_source(&project, &object, &frame).is_none());
+        let mut instance = object;
+        instance["videoClip"] = serde_json::json!({"startMs":200,"sourceInMs":1000,"sourceOutMs":2000,"playbackRate":2,"endMode":"hide","crop":{"left":0.25}});
+        let check = |frame: &Frame, expected: Option<f64>| match (
+            expected,
+            source(&project, &instance, frame),
+        ) {
+            (None, Source::Hidden) => (),
+            (Some(t), Source::Video("assets/v.webm", actual, false, crop)) => {
+                assert_eq!(actual, t);
+                assert_eq!(crop, [0.25, 0., 0., 0.]);
+            }
+            _ => panic!("unexpected video visibility at {}", frame.time),
+        };
+        check(&frame, Some(1000.));
+        frame.setup = false;
+        for (time, expected) in [
+            (199., None),
+            (200., Some(1000.)),
+            (400., Some(1400.)),
+            (700., None),
+        ] {
+            frame.time = time;
+            check(&frame, expected);
+        }
+    }
+
+    #[test]
+    fn crop_is_instance_specific_and_preserves_alpha() {
+        let crop = [0.25, 0.5, 0.125, 0.25];
+        let img = image::RgbaImage::from_fn(8, 8, |x, y| {
+            image::Rgba([x as u8, y as u8, 0, (x + y) as u8])
+        });
+        let out = crop_image(img, crop);
+        assert_eq!(out.dimensions(), (5, 2));
+        assert_eq!(out.get_pixel(0, 0).0, [2, 4, 0, 6]);
+        assert_eq!(out.get_pixel(4, 1).0, [6, 5, 0, 11]);
+        let mut cache = Cache::default();
+        cache.insert("a", 0, crop, 42, 1);
+        assert_eq!(cache.get("a", 0, [0.; 4]), None);
+        assert_eq!(cache.get("a", 0, crop), Some(42));
     }
 
     #[test]

@@ -1033,6 +1033,17 @@ fn decode_audio(
     progress: Arc<AtomicU32>,
 ) -> Result<Decoded> {
     let mut accumulator = Accumulator::new(mode, channels, expected_secs, progress);
+    if crate::media::video::is_supported_path(path)
+        && let Ok(exe) = crate::media::video_audio_executable()
+    {
+        let result = crate::media::video::audio_window(&exe, path, 0., None, |data, rate| {
+            accumulator.push(data, rate)
+        });
+        if result.is_ok() || accumulator.frames > 0 {
+            result?;
+            return accumulator.finish();
+        }
+    }
     crate::media::stream_decode(path, &mut |data, rate| accumulator.push(data, rate))?;
     accumulator.finish()
 }
@@ -1298,6 +1309,26 @@ pub(super) fn paint(
         return;
     }
     let url = block["ttsConfig"]["audioPath"].as_str().unwrap_or_default();
+    let offset_ms = block["ttsConfig"]["_offsetMs"]
+        .as_f64()
+        .or_else(|| block["_offsetMs"].as_f64())
+        .unwrap_or(0.0);
+    let offset_secs = if offset_ms.is_finite() {
+        (offset_ms / 1000.0) as f32
+    } else {
+        0.0
+    };
+    paint_source(ui, rect, root, url, duration_secs, offset_secs);
+}
+
+pub(super) fn paint_source(
+    ui: &Ui,
+    rect: Rect,
+    root: &Path,
+    url: &str,
+    duration_secs: f32,
+    offset_secs: f32,
+) {
     if url.is_empty() {
         return;
     }
@@ -1319,15 +1350,6 @@ pub(super) fn paint(
         );
         ui.ctx().request_repaint_after(Duration::from_millis(250));
         return;
-    };
-    let offset_ms = block["ttsConfig"]["_offsetMs"]
-        .as_f64()
-        .or_else(|| block["_offsetMs"].as_f64())
-        .unwrap_or(0.0);
-    let offset_secs = if offset_ms.is_finite() {
-        (offset_ms / 1000.0) as f32
-    } else {
-        0.0
     };
     let request = RequestKey {
         source: source.clone(),
