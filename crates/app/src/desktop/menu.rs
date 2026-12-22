@@ -1,3 +1,7 @@
+#[path = "postflight.rs"]
+mod postflight;
+#[path = "final_cut.rs"]
+mod final_cut;
 use super::{commands::Command, tool_icons::ToolIcon as I, *};
 
 // Project name, license at the referenced revision, GitHub owner/repository.
@@ -133,6 +137,8 @@ fn submenu(
 
 impl Studio {
     pub(super) fn top(&mut self, ui: &mut Ui) -> Result<()> {
+        final_cut::show(ui);
+        postflight::show(ui);
         let mode = self
             .smoke
             .then(|| std::env::var("ANIMATION_AGENT_SMOKE").unwrap_or_default());
@@ -260,6 +266,8 @@ impl Studio {
         submenu(ui, "导入", has_scene, |ui| self.import_controls(ui, true))?;
         submenu(ui, "导出", has_scene, |ui| {
             Command::Export.menu(self, ui)?;
+            if action(ui, true, "检测已导出视频…", "") { postflight::open(ui)?; }
+            if action(ui,has_scene,"成片检查（当前场景）…", "") { final_cut::open(ui,self)?; }
             if action(ui, has_scene, "视频叠加层…", "") {
                 self.video_overlay_draft = Some(self.doc.p["meta"]["aaVideo"].clone());
             }

@@ -1,6 +1,6 @@
 use super::*;
 
-mod batch;
+pub(super) mod batch;
 mod inventory;
 mod pictures;
 mod relink;
@@ -185,7 +185,6 @@ impl Studio {
         })
         .inner
         .transpose()?;
-        batch::preview(ui, scope, &mut self.doc, &mut self.status);
         inventory::controls(ui, scope, &mut self.doc, &mut self.status);
         relink::controls(ui, scope, &mut self.doc, &mut self.status);
         ui.horizontal_wrapped(|ui| {

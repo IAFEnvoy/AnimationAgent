@@ -1,4 +1,7 @@
 use super::*;
+mod selection;
+pub(super) use selection::Drag;
+use selection::Selection;
 impl Studio {
     pub(super) fn fit_canvas(&mut self) {
         self.zoom = 1.;
@@ -43,10 +46,27 @@ impl Studio {
                     if ui.button("−").on_hover_text("缩小").clicked() {
                         self.zoom = (self.zoom / 1.2).max(0.25);
                     }
+                    ui.checkbox(&mut self.player.safe_area, "安全框").on_hover_text("动作安全区 90% · 标题安全区 80%");
+                    if self.group.len() >= 2 && self.setup && self.edit.record.is_none() && self.path_editor.is_none() {
+                        let mut arrange = None;
+                        ui.menu_button("对齐分布", |ui| {
+                            for (axis, labels) in [["左对齐","水平居中","右对齐","水平分布"],["顶对齐","垂直居中","底对齐","垂直分布"]].into_iter().enumerate() {
+                                for (mode,label) in labels.into_iter().enumerate() {
+                                    if ui.add_enabled(mode != 3 || self.group.len() >= 3, e::Button::new(label)).clicked() {
+                                        arrange = Some((axis,mode));
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                        if let Some((axis,mode)) = arrange {
+                            crate::workbench::arrange(&mut self.doc,&self.group,axis,mode)?;
+                        }
+                    }
                     ui.separator();
                     ui.add(e::Label::new(R::new("操作提示").small().weak()).sense(Sense::hover()))
                         .on_hover_text(
-                            "滚轮缩放 · 中键平移 · Alt 拖中心 · Shift 等比缩放或 15° 吸附",
+                            "滚轮缩放 · 中键平移 · Alt 拖中心或暂停吸附 · Shift 等比缩放或 15° 吸附\n边点单轴缩放 · Ctrl/Cmd 点击多选，拖成员联合变换",
                         );
                     ui.with_layout(e::Layout::left_to_right(e::Align::Center), |ui| {
                         appearance::eyebrow(ui, "画布");
@@ -242,8 +262,7 @@ impl Studio {
             }
         }
         if self.player.safe_area {
-            for margin in [0.05, 0.1] {
-                let guides = Rect::from_min_max(rect.min + size * margin, rect.max - size * margin);
+            for guides in selection::safe_rects(rect) {
                 paint.rect_stroke(
                     guides,
                     0.,
@@ -312,6 +331,11 @@ impl Studio {
             self.drag = None;
             return Ok(());
         }
+        if !ui.input(|i| i.pointer.primary_down())
+            || response.drag_started_by(e::PointerButton::Primary)
+        {
+            self.drag = None;
+        }
         if playing || pending || block_draft.is_some() || draft.is_some() {
             return Ok(());
         }
@@ -337,7 +361,31 @@ impl Studio {
         let origin = ui
             .input(|i| i.pointer.press_origin())
             .or(response.interact_pointer_pos());
-        if let Some(hit) = view.stage.hits().iter().find(|h| h.id == self.doc.object) {
+        let joint = (self.setup
+            && self.edit.record.is_none()
+            && !self.edit.grouping
+            && self.group.len() > 1
+            && !self.doc.objs().iter().any(|o| {
+                self.group.contains(st(o, "id"))
+                    && self
+                        .edit
+                        .locked
+                        .iter()
+                        .any(|id| within(self.doc.objs(), o, id))
+            }))
+        .then(|| {
+            Selection::capture(
+                self.doc.objs(),
+                &self.group,
+                view.stage.hits(),
+                rect,
+                self.player.safe_area,
+            )
+        })
+        .flatten();
+        if let Some(selection) = &joint {
+            handle = selection.handles(&paint, origin);
+        } else if let Some(hit) = view.stage.hits().iter().find(|h| h.id == self.doc.object) {
             let pts = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]
                 .map(|(x, y)| screen(hit.transform.xy(x, y)));
             if let Some(i) = self.doc.selected()
@@ -362,8 +410,15 @@ impl Studio {
             for i in 0..4 {
                 paint.line_segment([pts[i], pts[(i + 1) % 4]], Stroke::new(1.5, MINT));
                 paint.circle_filled(pts[i], 4., MINT);
+                let mid = pts[i].lerp(pts[(i + 1) % 4], 0.5);
+                paint.circle_filled(mid, 3.5, MINT);
+                if handle.is_none() && origin.is_some_and(|p| p.distance(mid) < 8.) {
+                    handle = Some(if i % 2 == 0 { 5 } else { 4 });
+                }
             }
-            if let Some(pos) = origin {
+            if let Some(pos) = origin
+                && handle != Some(3)
+            {
                 if pos.distance(rotate) < 10. {
                     handle = Some(2)
                 } else if pts.iter().any(|p| p.distance(pos) < 10.) {
@@ -375,7 +430,12 @@ impl Studio {
             && let Some(pos) = origin
         {
             let d = normalized(pos);
-            let hit = if handle.is_some() {
+            if response.clicked() && ui.input(|i| i.modifiers.command) {
+                handle = None;
+            }
+            let hit = if handle.is_some() && joint.is_some() {
+                None
+            } else if handle.is_some() {
                 view.stage.hits().iter().find(|h| h.id == self.doc.object)
             } else {
                 view.stage.hits().iter().rev().find(|hit| {
@@ -425,26 +485,70 @@ impl Studio {
                 self.workspace.request(PanelId::Layers);
                 return Ok(());
             }
-            self.doc.object = hit.map(|h| h.id.clone()).unwrap_or_default();
-            self.workspace.request(PanelId::Properties);
-            if let Some(hit) = hit
-                && let Some(i) = self.doc.selected()
+            if let Some(selection) = joint
+                && (handle.is_some()
+                    || hit.is_some_and(|h| {
+                        self.doc.objs().iter().any(|o| {
+                            o["id"] == h.id
+                                && self.group.iter().any(|id| within(self.doc.objs(), o, id))
+                        })
+                    }))
             {
-                let pose = self.edit.record.as_ref().map(|r| r.pose(&self.doc, i));
-                let o = pose.as_ref().unwrap_or(&self.doc.objs()[i]);
-                self.drag = Some((
-                    handle.unwrap_or(0),
-                    hit.transform.inv(),
-                    n(o, "scaleX", 1.),
-                    n(o, "scaleY", 1.),
-                    n(o, "rotation", 0.),
-                ));
+                if response.clicked() {
+                    return Ok(());
+                }
+                self.drag = Some(Drag::Joint(selection, handle.unwrap_or(0), pos));
+            } else {
+                self.doc.object = hit.map(|h| h.id.clone()).unwrap_or_default();
+                self.workspace.request(PanelId::Properties);
+                if let Some(hit) = hit
+                    && let Some(i) = self.doc.selected()
+                {
+                    let pose = self.edit.record.as_ref().map(|r| r.pose(&self.doc, i));
+                    let o = pose.as_ref().unwrap_or(&self.doc.objs()[i]);
+                    if handle.is_none()
+                        && self.setup
+                        && self.edit.record.is_none()
+                        && let Some(selection) = Selection::capture(
+                            self.doc.objs(),
+                            &BTreeSet::from([hit.id.clone()]),
+                            view.stage.hits(),
+                            rect,
+                            self.player.safe_area,
+                        )
+                    {
+                        self.drag = Some(Drag::Joint(selection, 0, pos));
+                    } else {
+                        self.drag = Some(Drag::Single(
+                            handle.unwrap_or(0),
+                            hit.transform.inv(),
+                            n(o, "scaleX", 1.),
+                            n(o, "scaleY", 1.),
+                            n(o, "rotation", 0.),
+                        ));
+                    }
+                }
             }
+        }
+        if response.dragged_by(e::PointerButton::Primary)
+            && let Some(Drag::Joint(selection, op, start)) = &self.drag
+            && let Some(end) = response.interact_pointer_pos()
+            && self.setup
+            && self.edit.record.is_none()
+        {
+            selection.apply(
+                &mut self.doc,
+                *op,
+                *start,
+                end,
+                ui.input(|i| i.modifiers),
+                &paint,
+            );
         }
         if response.dragged_by(e::PointerButton::Primary)
             && let Some(i) = self.doc.selected()
             && let Some(hit) = view.stage.hits().iter().find(|h| h.id == self.doc.object)
-            && let Some((op, start, sx, sy, rotation)) = self.drag
+            && let Some(Drag::Single(op, start, sx, sy, rotation)) = self.drag
             && let Some(pos) = response.interact_pointer_pos()
         {
             self.setup = self.edit.record.is_none();
@@ -466,7 +570,7 @@ impl Studio {
                     let [px, py] = crate::render::Aff::local(o).inv().xy(x, y);
                     crate::render::Aff::move_pivot(o, px, py);
                 }
-                1 => {
+                1 | 4 | 5 => {
                     let [x, y] = start.xy(d.x, d.y);
                     let p = origin.map(normalized).unwrap_or(d);
                     let [x0, y0] = start.xy(p.x, p.y);
@@ -480,13 +584,17 @@ impl Studio {
                         }
                     };
                     let a = factor(x, x0, pivot_x);
-                    let b = if ui.input(|i| i.modifiers.shift) {
+                    let b = if op == 1 && ui.input(|i| i.modifiers.shift) {
                         a
                     } else {
                         factor(y, y0, pivot_y)
                     };
-                    o["scaleX"] = json!(sx * a);
-                    o["scaleY"] = json!(sy * b);
+                    if op != 5 {
+                        o["scaleX"] = json!(sx * a);
+                    }
+                    if op != 4 {
+                        o["scaleY"] = json!(sy * b);
+                    }
                 }
                 2 => {
                     if let Some(initial) = origin {

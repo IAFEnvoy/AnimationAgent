@@ -4,6 +4,8 @@ pub(crate) mod curve;
 mod object;
 pub(crate) mod vector;
 pub use object::object_panel;
+mod still;
+pub(super) use still::poll_still;
 pub(in crate::desktop) use script::actions_panel;
 mod script;
 use crate::{

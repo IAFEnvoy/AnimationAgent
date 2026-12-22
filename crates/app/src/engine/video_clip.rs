@@ -73,6 +73,21 @@ impl VideoClip {
         };
         Some((self.source_in_ms + local * self.playback_rate).min(self.source_out_ms.next_down()))
     }
+    // A freeze replaces frames in the source window without moving sound or later clips.
+    pub fn picture_time(&self, o: &V, scene_ms: f32) -> Option<f32> {
+        let time = self.source_time(scene_ms)?;
+        let freeze = &o["aaVideoFreeze"];
+        let start = n(freeze, "sourceMs", -1.);
+        let span = n(freeze, "durationMs", 0.).clamp(0., 86_400_000.) * self.playback_rate;
+        Some(
+            // Splitting during a freeze must keep the held frame on the right half.
+            if start >= 0. && time >= start && time < start + span {
+                start
+            } else {
+                time
+            },
+        )
+    }
     pub fn write(&self, o: &mut V) {
         let [left, top, right, bottom] = self.crop;
         o["videoClip"] = json!({"sourceInMs":self.source_in_ms,"sourceOutMs":self.source_out_ms,

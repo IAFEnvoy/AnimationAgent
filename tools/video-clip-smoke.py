@@ -43,6 +43,30 @@ def verify(app, folder, ext, codec, sound):
     assert peaks[0]<0.001 and peaks[1]>0.03 and peaks[2]<0.001,peaks
     print(ext, '30 frames, ad frames 10..19, audio peaks:',peaks)
 
+    if ext != 'mp4':
+        return
+    # 2x source spans the red/blue boundary at local 200 ms. Freeze red
+    # through 320 ms, then resume at the original clock. No audio overlap.
+    clip.update(sourceInMs=600,sourceOutMs=1400)
+    obj.update(aaVideoFreeze=dict(sourceMs=760,durationMs=240),aaPreservePitch=True)
+    data['episodes'][0]['scenes'][1]['aaTransition']=dict(type='fadeIn',durationMs=120)
+    project.write_text(json.dumps(data),encoding='utf8')
+    result=folder/'freeze.mp4'
+    run([app,'export',project,result,'1','cpu'],env=dict(os.environ,PATH='',LOCALAPPDATA=str(folder)),timeout=90)
+    video=run(['ffmpeg','-v','error','-i',result,'-an','-pix_fmt','rgb24','-f','rawvideo','-'])
+    assert len(video)==320*180*3*30
+    def pixel(frame):
+        offset=((frame*180+90)*320+160)*3
+        return tuple(video[offset:offset+3])
+    colors=[pixel(i) for i in range(10,20)]
+    assert pixel(10)[0]<40 and pixel(13)[0]>180,colors
+    assert pixel(16)[0]>180 and pixel(19)[2]>180,colors
+    audio=array.array('f',run(['ffmpeg','-v','error','-i',result,'-vn','-ac','1','-ar','48000','-f','f32le','-']))
+    body=audio[24000:33600]
+    hz=sum(a<=0<b for a,b in zip(body,body[1:]))*5
+    assert 425<=hz<=455,hz
+    print('fade, timed freeze, resume, pitch:', colors, hz, 'Hz')
+
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)

@@ -6,6 +6,7 @@ pub(super) fn menu(ui: &mut Ui, app: &mut Studio, asset: &V) {
         return;
     }
     ui.menu_button("插入视频", |ui| {
+        ui.weak("高分辨率视频播放预览自动使用低清代理，导出使用原片。");
         for (label, role) in [
             ("独立场景（当前场景后，含原声）", "scene"),
             ("画中画（右下角）", "pip"),

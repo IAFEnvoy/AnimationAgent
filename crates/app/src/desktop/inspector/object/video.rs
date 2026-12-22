@@ -77,11 +77,13 @@ pub(super) fn panel(ui: &mut Ui, d: &mut Document, i: usize) {
             clip.fade_out_ms = clip.fade_out_ms.min(duration.max(0.));
         }
     });
+    let mut preserve = o["aaPreservePitch"] == true;
     let audio_only = o["aaVideoAudioOnly"] == true;
     let mut detach = false;
     section(ui, "视频原声", true, |ui| {
         changed |= ui.checkbox(&mut clip.audio_enabled, "播放原声").changed();
         ui.add_enabled_ui(clip.audio_enabled, |ui| {
+            changed |= ui.checkbox(&mut preserve, "变速不变调（atempo）").changed();
             let mut volume = clip.volume * 100.;
             if ui
                 .add(
@@ -107,12 +109,13 @@ pub(super) fn panel(ui: &mut Ui, d: &mut Document, i: usize) {
                 .clicked();
         }
     });
-    if detach {
-        detach_audio(d, i, clip);
-        return;
-    }
-    if audio_only {
-        if changed {
+    if detach || audio_only {
+        if preserve != (o["aaPreservePitch"] == true) {
+            d.scene_mut()["setup"]["objects"][i]["aaPreservePitch"] = json!(preserve);
+        }
+        if detach {
+            detach_audio(d, i, clip);
+        } else if changed {
             clip.write(&mut d.scene_mut()["setup"]["objects"][i]);
         }
         return;
@@ -129,6 +132,9 @@ pub(super) fn panel(ui: &mut Ui, d: &mut Document, i: usize) {
         .map(|j| world_transform(d.objs(), j).inv())
         .unwrap_or(Aff(1., 0., 0., 0., 1., 0.));
     let o = &mut d.scene_mut()["setup"]["objects"][i];
+    if preserve != (o["aaPreservePitch"] == true) {
+        o["aaPreservePitch"] = json!(preserve);
+    }
     section(ui, "视频裁切与构图", true, |ui| {
         ui.horizontal_wrapped(|ui| {
             num(
@@ -239,8 +245,12 @@ fn detach_audio(d: &mut Document, i: usize, mut clip: VideoClip) {
     let name = format!("原声 · {}", st(src, "name"));
     let kind = st(src, "type").to_owned();
     let reference = src["refId"].clone();
+    let pitch = src.get("aaPreservePitch").cloned();
     let mut audio = d.make(&kind, &name);
     audio["refId"] = reference;
+    if let Some(value) = pitch {
+        audio["aaPreservePitch"] = value;
+    }
     audio["aaVideoAudioOnly"] = json!(true);
     clip.audio_enabled = true;
     clip.write(&mut audio);
@@ -258,8 +268,10 @@ fn video_detach_preserves_clip_without_duplicate_picture() {
     let mut clip = VideoClip::read(&V::Null, &asset);
     clip.source_in_ms = 500.;
     clip.audio_enabled = true;
+    d.scene_mut()["setup"]["objects"][0]["aaPreservePitch"] = json!(true);
     detach_audio(&mut d, 0, clip.clone());
     assert_eq!(d.objs().len(), 2);
+    assert_eq!(d.objs()[1]["aaPreservePitch"], true);
     assert_eq!(d.objs()[0]["videoClip"]["audioEnabled"], false);
     assert_eq!(d.objs()[1]["aaVideoAudioOnly"], true);
     assert_eq!(VideoClip::read(&d.objs()[1], &asset), clip);

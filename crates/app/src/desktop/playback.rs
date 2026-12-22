@@ -7,6 +7,7 @@ use media::{Detection, Encoder, Quality, Speed};
 #[derive(Default)]
 pub(super) struct ExportOptions {
     open: bool,
+    marked_only: bool,
     tools: tools::Tools,
     monitor: tools::Monitor,
     settings: media::Settings,
@@ -114,6 +115,7 @@ impl Studio {
     pub(super) fn export(&mut self) -> Result<()> {
         self.doc.save()?;
         self.export_options.open = true;
+        self.export_options.marked_only = false;
         self.export_options
             .tools
             .open(self.view.as_ref().map(|v| &v.stage));
@@ -156,6 +158,16 @@ impl Studio {
             return Ok(false);
         }
         self.detect_encoders();
+        let scenes = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
+        let base = scenes.iter().take(self.doc.sc).map(length).sum::<f32>();
+        let marked = self
+            .tools
+            .range
+            .bounds(
+                n(&self.doc.p["meta"], "fps", 25.).clamp(1., 120.),
+                length(self.doc.scene()),
+            )
+            .map(|(a, b)| (base + a, base + b));
         let opts = &mut self.export_options;
         if let Some(rx) = &opts.pending {
             match rx.try_recv() {
@@ -373,19 +385,28 @@ impl Studio {
                                     });
                             });
                         ui.separator();
-                        let ms = arr(&self.doc.p["episodes"][self.doc.ep], "scenes")
-                            .iter()
-                            .map(length)
-                            .sum::<f32>();
+                        ui.add_enabled_ui(marked.is_some(), |ui| {
+                            ui.checkbox(
+                                &mut opts.marked_only,
+                                "仅导出 I–O 区间（含出点，仅单次导出）",
+                            );
+                        })
+                        .response
+                        .on_hover_text("在时间轴按 I 和 O 标记当前场景的入点与出点");
+                        let ms = if opts.marked_only {
+                            marked.map_or(0., |(a, b)| b - a)
+                        } else {
+                            scenes.iter().map(length).sum::<f32>()
+                        };
                         if prores {
                             ui.weak(format!(
-                                "本集 {:.1} 秒 · HQ 母版，文件较大，大小随内容变化",
+                                "输出 {:.3} 秒 · HQ 母版，文件较大，大小随内容变化",
                                 ms / 1000.
                             ));
                         } else if matches!(opts.settings.quality, Quality::Cq(_)) {
                             ui.colored_label(
                                 appearance::ACCENT,
-                                format!("本集 {:.1} 秒   ·   恒定质量，大小随内容变化", ms / 1000.),
+                                format!("输出 {:.3} 秒   ·   恒定质量，大小随内容变化", ms / 1000.),
                             );
                         } else {
                             let mib = opts.settings.mib(opts.format, ms);
@@ -396,15 +417,18 @@ impl Studio {
                             };
                             ui.colored_label(
                                 appearance::ACCENT,
-                                format!("本集 {:.1} 秒   ·   预计大小 {size}", ms / 1000.),
+                                format!("输出 {:.3} 秒   ·   预计大小 {size}", ms / 1000.),
                             );
                             ui.weak("按目标码率估算，实际大小取决于画面和声音复杂度。");
                         }
                         ui.add_space(6.);
                         ui.horizontal(|ui| {
-                            can_queue = ready && !changed;
+                            can_queue = ready && !changed && !opts.marked_only;
                             start = ui
-                                .add_enabled(ready && !changed, e::Button::new("选择保存位置…"))
+                                .add_enabled(
+                                    ready && !changed && (!opts.marked_only || marked.is_some()),
+                                    e::Button::new("选择保存位置…"),
+                                )
                                 .clicked();
                             cancel = ui.button("取消").clicked();
                         });
@@ -454,9 +478,16 @@ impl Studio {
             .set_file_name(format!("动画.{}", settings.extension()))
             .save_file()
         {
-            self.export_options.open = false;
-            let request =
-                tools::Request::single(self.doc.ep, dest, settings, &self.doc.p, self.doc.root());
+            let window = if opts.marked_only { marked } else { None };
+            opts.open = false;
+            let request = tools::Request::single(
+                self.doc.ep,
+                dest,
+                settings,
+                &self.doc.p,
+                self.doc.root(),
+                window,
+            );
             self.start_export_request(request);
         }
         Ok(true)
@@ -521,26 +552,27 @@ impl Studio {
         if let Some((start, offset)) = self.playing {
             let mut t = start.elapsed().as_secs_f32() * 1000. * self.player.speed + offset;
             let list = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
-            if let Some((a, b)) = self.region() {
+            if let Some(bounds) = self.region() {
                 let base = list.iter().take(self.doc.sc).map(length).sum::<f32>();
-                t = base + a + (t - base - a).max(0.).rem_euclid(b - a);
-            }
-            let mut i = 0;
-            while i + 1 < list.len() && t >= length(&list[i]) {
-                t -= length(&list[i]);
-                i += 1;
-            }
-            if i != self.doc.sc {
-                self.doc.select(self.doc.ep, i);
-            }
-            let end = length(self.doc.scene());
-            self.time = t.min(end);
-            if t >= end {
-                self.stop();
-                if self.player.looping {
-                    self.doc.select(self.doc.ep, 0);
-                    self.time = 0.;
-                    self.begin_playback(false)?;
+                self.time = loop_position(t - base, bounds);
+            } else {
+                let mut i = 0;
+                while i + 1 < list.len() && t >= length(&list[i]) {
+                    t -= length(&list[i]);
+                    i += 1;
+                }
+                if i != self.doc.sc {
+                    self.doc.select(self.doc.ep, i);
+                }
+                let end = length(self.doc.scene());
+                self.time = t.min(end);
+                if t >= end {
+                    self.stop();
+                    if self.player.looping {
+                        self.doc.select(self.doc.ep, 0);
+                        self.time = 0.;
+                        self.begin_playback(false)?;
+                    }
                 }
             }
             ui.ctx().request_repaint();
@@ -578,4 +610,17 @@ impl Studio {
         }
         Ok(())
     }
+}
+
+fn loop_position(local: f32, (start, end): (f32, f32)) -> f32 {
+    start + (local - start).max(0.).rem_euclid(end - start)
+}
+
+#[test]
+fn loop_stays_in_scene_and_preserves_overshoot() {
+    let bounds = (120., 160.);
+    assert_eq!(loop_position(0., bounds), 120.);
+    assert_eq!(loop_position(159., bounds), 159.);
+    assert_eq!(loop_position(160., bounds), 120.);
+    assert_eq!(loop_position(247., bounds), 127.);
 }

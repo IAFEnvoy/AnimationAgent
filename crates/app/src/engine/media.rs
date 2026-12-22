@@ -24,6 +24,8 @@ mod audit_tests;
 mod decoder;
 #[path = "media/video_audio.rs"]
 mod video_audio;
+#[path = "media/dynamics.rs"]
+mod dynamics;
 pub(crate) use decoder::{decode, stream_decode};
 struct Clip {
     samples: Arc<[f32]>,
@@ -164,6 +166,7 @@ fn audio_events(block: &V) -> Vec<(f32, &V)> {
 #[derive(Default)]
 struct BgmEnvelope {
     first_track: usize,
+    duck: dynamics::Ducking,
     inserts: Vec<(f64, f64, f32)>,
 }
 #[derive(Default)]
@@ -209,12 +212,21 @@ impl Mix {
             self.1.insert(file, pair.clone());
             pair
         };
+        let offset = f64::from(n(o, "_offsetMs", 0.)) / 1000.;
+        let start = f64::from(start) / 1000.;
+        let mut end = f64::from(end) / 1000.;
+        if o["loop"] != true {
+            end = end.min(start + samples.len() as f64 / (2. * rate) - offset);
+        }
+        if end <= start {
+            return Ok(());
+        }
         self.0.push(Clip {
             samples,
-            offset: n(o, "_offsetMs", 0.) as f64 / 1000.,
+            offset,
             rate,
-            start: start as f64 / 1000.,
-            end: end as f64 / 1000.,
+            start,
+            end,
             gain: n(o, "volume", 1.),
             repeat: o["loop"] == true,
             video_period: None,
@@ -229,7 +241,8 @@ impl Mix {
         let bgm_gain = inserts
             .get(inserts.partition_point(|&(_, end, _)| end <= t))
             .filter(|&&(start, _, _)| start <= t)
-            .map_or(1., |&(_, _, gain)| gain);
+            .map_or(1., |&(_, _, gain)| gain)
+            * self.2.duck.gain(t);
         for (index, clip) in self.0.iter().enumerate() {
             if t < clip.start || t >= clip.end {
                 continue;
@@ -299,6 +312,9 @@ impl Mix {
                     continue;
                 }
                 if let Some(prev) = start.take() {
+                    if matches!(action, "stop" | "pause") && a["params"]["fadeOut"].is_number() {
+                        config["fadeOut"] = a["params"]["fadeOut"].clone();
+                    }
                     config["_offsetMs"] = json!(cursor);
                     self.add(root, url, prev, when, &config, &mut check)?;
                     cursor += when - prev;
@@ -372,8 +388,12 @@ impl Mix {
                 let cfg = &b["ttsConfig"];
                 let url = st(cfg, "audioPath");
                 let end = at + duration(b);
+                let before = mix.0.len();
                 let audio = mix.add(root, url, at, end, cfg, || update(progress));
                 update(progress)?;
+                if let Some(voice) = mix.0.get_mut(before) {
+                    mix.2.duck.analyze(voice, e);
+                }
                 let expects_voice = matches!(st(b, "type"), "dialogue" | "narration")
                     && !st(b, "text").trim().is_empty();
                 if preview && (expects_voice || !url.is_empty()) {
@@ -604,8 +624,25 @@ pub fn export(
         dest,
         Arc::new(ExportControl::new(progress)),
         settings,
+        None,
     )?
     .codec)
+}
+
+// Episode-relative milliseconds, with an exclusive end for both audio and video.
+fn export_span(full: f32, window: Option<(f32, f32)>) -> Result<(f32, f32)> {
+    let (start, end) = window.unwrap_or((0., full));
+    ensure!(full.is_finite() && start >= 0. && start < end && end <= full, "导出区间无效");
+    Ok((start, end - start))
+}
+
+#[test]
+fn export_span_validates_episode_bounds() {
+    assert_eq!(export_span(900., None).unwrap(), (0., 900.));
+    assert_eq!(export_span(900., Some((860., 900.))).unwrap(), (860., 40.));
+    for bad in [(-1., 40.), (40., 40.), (30., 20.), (0., 901.), (f32::NAN, 10.)] {
+        assert!(export_span(900., Some(bad)).is_err());
+    }
 }
 
 pub(crate) fn export_controlled(
@@ -615,6 +652,7 @@ pub(crate) fn export_controlled(
     dest: &Path,
     control: Arc<ExportControl>,
     settings: Settings,
+    window: Option<(f32, f32)>,
 ) -> Result<ExportReport> {
     use std::time::Instant;
     let started = Instant::now();
@@ -645,8 +683,9 @@ pub(crate) fn export_controlled(
     let scenes = arr(ep, "scenes");
     ensure!(!scenes.is_empty(), "没有场景");
     let lengths = scenes.iter().map(length).collect::<Vec<_>>();
-    let total = lengths.iter().sum::<f32>();
-    ensure!(total.is_finite(), "视频时长无效");
+    let full = lengths.iter().sum::<f32>();
+    let (origin, total) = export_span(full, window)?;
+    let full_frames = (full * fps / 1000.).ceil() as u64;
     let frames = (total * fps / 1000.).ceil() as u64;
     control.totals(scenes.len(), frames);
     let ffmpeg = encoder::executable()?;
@@ -681,7 +720,7 @@ pub(crate) fn export_controlled(
         if i % 4096 == 0 {
             control.check()?;
         }
-        file.write_all(bytemuck::bytes_of(&mix.sample(i as f64 / 48000.)))?;
+        file.write_all(bytemuck::bytes_of(&mix.sample(f64::from(origin) / 1000. + i as f64 / 48000.)))?;
     }
     file.flush()?;
     drop(file);
@@ -740,7 +779,7 @@ pub(crate) fn export_controlled(
             let mut start = 0.;
             for i in 0..frames {
                 control.check()?;
-                let ms = i as f32 * 1000. / fps;
+                let ms = origin + i as f32 * 1000. / fps;
                 while index + 1 < scenes.len() && ms - start >= lengths[index] {
                     start += lengths[index];
                     index += 1;
@@ -750,7 +789,7 @@ pub(crate) fn export_controlled(
                 ensure!(r.warning.is_empty(), "{}", r.warning);
                 let pixels = fit_frame(r.pixels()?, source, pipe, settings.fit)?;
                 let caption = r.deferred_subtitle.as_ref().filter(|s| !s.0.is_empty());
-                let clock = video_overlay::Clock::sample(ms, frames, fps).for_scene(&scenes[index]);
+                let clock = video_overlay::Clock::sample(ms, full_frames, fps).for_scene(&scenes[index]);
                 let layers = video_overlay::layout(p, &art, (pipe.0 as f32, pipe.1 as f32), &clock);
                 if caption.is_none() && layers.is_empty() {
                     input.write_all(&pixels)?;

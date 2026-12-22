@@ -23,7 +23,7 @@ fn fps(p: &V) -> f32 {
     n(&p["meta"], "fps", 25.).clamp(1., 120.)
 }
 impl Range {
-    fn bounds(&self, rate: f32, duration: f32) -> Option<(f32, f32)> {
+    pub(super) fn bounds(&self, rate: f32, duration: f32) -> Option<(f32, f32)> {
         let (a, b) = (self.start?, self.end?);
         let start = a as f32 * 1000. / rate;
         let end = ((b as f32 + 1.) * 1000. / rate).min(duration);

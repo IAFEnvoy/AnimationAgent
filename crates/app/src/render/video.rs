@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod proxy;
+
 const MAX_CLIPS: usize = 24;
 const MAX_STREAMS: usize = 2;
 const MAX_FRAMES: usize = 48;
@@ -23,7 +25,7 @@ pub(super) struct Videos {
 }
 
 enum OpenClip {
-    Open(Arc<Clip>),
+    Open(Arc<Clip>, Option<[u32; 2]>),
     Failed(Instant, String),
 }
 
@@ -123,7 +125,7 @@ pub(super) fn source<'a>(p: &'a V, o: &'a V, f: &Frame) -> Source<'a> {
         let clip = crate::timeline::VideoClip::read(o, a);
         let time = if f.setup {
             clip.source_in_ms
-        } else if let Some(t) = clip.source_time(f.time) {
+        } else if let Some(t) = clip.picture_time(o, f.time) {
             t
         } else {
             return Source::Hidden;
@@ -182,22 +184,37 @@ impl Renderer {
         repeat: bool,
         crop: [f32; 4],
     ) -> Result<FrameTexture> {
+        let path = resolve(&self.root, url)?;
+        let revision = proxy::revision(&path).ok();
+        let preview = proxy::enabled(self.playback.sequential, std::thread::current().name());
+        // Namespace all three LRUs, not just the on-disk samples. A replacement
+        // must never reuse the old decoder, frame or negative probe result.
+        let key = match &revision {
+            Some(stamp) => format!("{preview}:{stamp}:{url}"),
+            None => {
+                // Without a reliable timestamp, do not reuse even in-memory frames.
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                format!("unstamped:{}:{url}", NEXT.fetch_add(1, Ordering::Relaxed))
+            }
+        };
+        let url = key.as_str();
         let clips = &mut self.videos.clips;
         let existing = clips
             .iter()
             .position(|(u, _)| u == url)
             .and_then(|i| clips.remove(i));
-        let (clip, first) = match existing {
-            Some((url, OpenClip::Open(clip))) => {
-                clips.push_back((url, OpenClip::Open(clip.clone())));
-                (clip, None)
+        let (clip, size, first) = match existing {
+            Some((url, OpenClip::Open(clip, size))) => {
+                clips.push_back((url, OpenClip::Open(clip.clone(), size)));
+                (clip, size, None)
             }
             Some((url, OpenClip::Failed(at, e))) if at.elapsed() < Duration::from_secs(3) => {
                 clips.push_back((url, OpenClip::Failed(at, e.clone())));
                 bail!(e);
             }
             _ => {
-                let open = resolve(&self.root, url).and_then(|path| Clip::open(&path));
+                let open = Clip::open(&path);
                 if clips.len() == MAX_CLIPS {
                     if let Some((expired, _)) = clips.pop_front() {
                         self.videos.streams.retain(|(u, _)| u != &expired);
@@ -216,9 +233,14 @@ impl Renderer {
                 }
                 match open {
                     Ok((clip, first)) => {
+                        let size = if preview {
+                            proxy::dimensions(first.width(), first.height())
+                        } else {
+                            None
+                        };
                         let clip = Arc::new(clip);
-                        clips.push_back((url.into(), OpenClip::Open(clip.clone())));
-                        (clip, Some(first))
+                        clips.push_back((url.into(), OpenClip::Open(clip.clone(), size)));
+                        (clip, size, Some(first))
                     }
                     Err(e) => {
                         clips.push_back((
@@ -234,30 +256,40 @@ impl Renderer {
         if let Some(cached) = self.videos.frames.get(url, index, crop) {
             return Ok(cached);
         }
-        let weight = clip.frame_bytes() + clip.frame_bytes().div_ceil(32);
+        let bytes = size.map_or_else(|| clip.frame_bytes(), |[w, h]| (w * h * 4) as usize);
+        let weight = bytes + bytes.div_ceil(32);
         self.videos.frames.make_room(weight)?;
-        let img = match first.filter(|_| index == 0) {
-            Some(first) => first,
-            None => {
-                let streams = &mut self.videos.streams;
-                let stream = streams
-                    .iter()
-                    .position(|(u, _)| u == url)
-                    .and_then(|i| streams.remove(i))
-                    .map(|(_, s)| s);
-                let mut stream = match stream {
-                    Some(stream) if stream.can_read(index) => stream,
-                    other => {
-                        drop(other);
-                        if streams.len() == MAX_STREAMS {
-                            streams.pop_front();
+        let sample = size.map(|size| proxy::Sample::new(size, revision.as_deref(), index));
+        let img = if let Some(img) = sample.as_ref().and_then(proxy::Sample::load) {
+            img
+        } else {
+            let img = match first.filter(|_| index == 0) {
+                Some(first) => first,
+                None => {
+                    let streams = &mut self.videos.streams;
+                    let stream = streams
+                        .iter()
+                        .position(|(u, _)| u == url)
+                        .and_then(|i| streams.remove(i))
+                        .map(|(_, s)| s);
+                    let mut stream = match stream {
+                        Some(stream) if stream.can_read(index) => stream,
+                        other => {
+                            drop(other);
+                            if streams.len() == MAX_STREAMS {
+                                streams.pop_front();
+                            }
+                            clip.stream(index)?
                         }
-                        clip.stream(index)?
-                    }
-                };
-                let frame = stream.read(index)?;
-                streams.push_back((url.into(), stream));
-                frame
+                    };
+                    let frame = stream.read(index)?;
+                    streams.push_back((url.into(), stream));
+                    frame
+                }
+            };
+            match sample {
+                Some(sample) => sample.generate(&img),
+                None => img,
             }
         };
         let img = crop_image(img, crop);

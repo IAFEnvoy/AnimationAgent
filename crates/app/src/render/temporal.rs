@@ -29,6 +29,9 @@ impl Renderer {
         // The normal stage/export path is not subject to MCP request limits.
         let mut remaining = u64::MAX;
         let _ = self.draw_scene_checked(root, p, s, time, setup, &mut remaining, |_| Ok(()));
+        if !setup {
+            self.compose_transition(root, p, s, time);
+        }
     }
 
     /// Reuse the normal temporal compositor with a caller-owned draw budget and

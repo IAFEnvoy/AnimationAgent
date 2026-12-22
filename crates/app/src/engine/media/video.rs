@@ -1,4 +1,6 @@
 //! Local video sprites and source audio. FFmpeg is a CLI dependency, not a linked library.
+#[path = "postflight.rs"]
+pub(crate) mod postflight;
 use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use std::{
@@ -245,6 +247,34 @@ pub(crate) fn audio_window(
     path: &Path,
     start_ms: f32,
     duration_ms: Option<f32>,
+    consume: impl FnMut(&[f32], u32) -> Result<()>,
+) -> Result<()> {
+    audio_window_tempo(exe, path, start_ms, duration_ms, 1., consume)
+}
+
+fn tempo_filter(speed: f32) -> String {
+    match speed {
+        1. => String::new(),
+        s if s < 0.5 => format!(",atempo=0.5,atempo={}", s * 2.),
+        s if s > 2. => format!(",atempo=2,atempo={}", s / 2.),
+        s => format!(",atempo={s}"),
+    }
+}
+
+#[test]
+fn tempo_stages_stay_in_quality_range() {
+    assert_eq!(tempo_filter(1.), "");
+    assert_eq!(tempo_filter(0.25), ",atempo=0.5,atempo=0.5");
+    assert_eq!(tempo_filter(1.5), ",atempo=1.5");
+    assert_eq!(tempo_filter(4.), ",atempo=2,atempo=2");
+}
+
+pub(super) fn audio_window_tempo(
+    exe: &Path,
+    path: &Path,
+    start_ms: f32,
+    duration_ms: Option<f32>,
+    speed: f32,
     mut consume: impl FnMut(&[f32], u32) -> Result<()>,
 ) -> Result<()> {
     let kind = format(path).context("不支持的视频容器")?;
@@ -252,11 +282,16 @@ pub(crate) fn audio_window(
     ensure!(path.is_file(), "视频素材不是普通文件");
     let mut cmd = command(exe, &path, kind, false);
     cmd.arg("-ss")
-        .arg((f64::from(start_ms) / 1000.).to_string())
-        .arg("-i")
-        .arg(&path);
-    if let Some(ms) = duration_ms {
+        .arg((f64::from(start_ms) / 1000.).to_string());
+    // Bound the source before atempo so it cannot consume audio past the cut.
+    if let Some(ms) = duration_ms.filter(|_| speed != 1.) {
         cmd.arg("-t").arg((f64::from(ms) / 1000.).to_string());
+    }
+    cmd.arg("-i").arg(&path);
+    // Output -t is in timeline seconds, including the full slow-motion tail.
+    if let Some(ms) = duration_ms {
+        let seconds = f64::from(ms) / 1000. / f64::from(speed);
+        cmd.arg("-t").arg(seconds.to_string());
     }
     cmd.args([
         "-map",
@@ -264,7 +299,7 @@ pub(crate) fn audio_window(
         "-vn",
         "-af",
         // Match the audio DLL: duplicate mono at unity gain. Downmix surround before pan.
-        "aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC",
+        &format!("aresample=48000:async=1:first_pts=0,aformat=channel_layouts=mono|stereo,pan=stereo|FL=FL+FC|FR=FR+FC{}", tempo_filter(speed)),
         "-ac",
         "2",
         "-c:a",

@@ -3,7 +3,7 @@ mod characters;
 #[cfg(test)]
 mod coverage;
 mod definitions;
-mod video;
+pub(super) mod video;
 use super::*;
 use serde::Deserialize;
 

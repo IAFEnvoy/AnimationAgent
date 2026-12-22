@@ -42,7 +42,7 @@ fn name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn audio(path: &Path) -> bool {
+pub(in crate::desktop) fn audio(path: &Path) -> bool {
     AUDIO_EXTS.contains(&pictures::extension(path).as_str())
 }
 
@@ -292,24 +292,13 @@ pub(super) fn controls(ui: &mut Ui, scope: e::Id, source: usize, status: &mut St
             }
         }
         if ui.button("选择音频并分类").clicked()
-            && let Some(mut files) = rfd::FileDialog::new()
+            && let Some(files) = rfd::FileDialog::new()
                 .add_filter("音频", AUDIO_EXTS)
                 .pick_files()
         {
-            files.sort();
-            files.dedup();
-            files.retain(|p| audio(p));
-            if !files.is_empty() && files.len() <= LIMIT {
-                draft = Some(Draft::new(
-                    Kind::Audio,
-                    files
-                        .into_iter()
-                        .map(|p| Row::new(name(&p), vec![p]))
-                        .collect(),
-                    ui.ctx(),
-                ));
-            } else {
-                *status = format!("请选择 1–{LIMIT} 个支持的音频文件");
+            match audio_draft(files, ui.ctx()) {
+                Ok(audio) => draft = Some(audio),
+                Err(err) => *status = err.to_string(),
             }
         }
     });
@@ -318,7 +307,41 @@ pub(super) fn controls(ui: &mut Ui, scope: e::Id, source: usize, status: &mut St
         ui.close();
     }
 }
-pub(super) fn preview(ui: &mut Ui, scope: e::Id, doc: &mut Document, status: &mut String) {
+pub(in crate::desktop) fn dropped(ui: &Ui, scope: e::Id, files: Vec<PathBuf>) -> Result<()> {
+    let id = scope.with("import-draft");
+    ensure!(
+        ui.data(|d| d.get_temp::<Draft>(id)).is_none(),
+        "请先完成当前批量导入"
+    );
+    let draft = audio_draft(files, ui.ctx())?;
+    ui.data_mut(|d| d.insert_temp(id, draft));
+    Ok(())
+}
+
+fn audio_draft(mut files: Vec<PathBuf>, ctx: &e::Context) -> Result<Draft> {
+    files.sort();
+    files.dedup();
+    files.retain(|p| audio(p));
+    ensure!(
+        !files.is_empty() && files.len() <= LIMIT,
+        "请选择 1–{LIMIT} 个支持的音频文件"
+    );
+    Ok(Draft::new(
+        Kind::Audio,
+        files
+            .into_iter()
+            .map(|p| Row::new(name(&p), vec![p]))
+            .collect(),
+        ctx,
+    ))
+}
+
+pub(in crate::desktop) fn preview(
+    ui: &mut Ui,
+    scope: e::Id,
+    doc: &mut Document,
+    status: &mut String,
+) {
     let id = scope.with("import-draft");
     let draft = ui.data(|d| d.get_temp::<Draft>(id));
     let Some(mut draft) = draft else {
@@ -525,4 +548,16 @@ pub(super) fn poll_audio(ui: &mut Ui, project: &Path, status: &mut String) {
             d.insert_temp(id.with("feedback"), feedback);
         });
     }
+}
+
+#[test]
+fn dropped_audio_and_picker_share_the_same_draft() -> Result<()> {
+    let path = PathBuf::from("cue.MP3");
+    let ctx = e::Context::default();
+    let draft = audio_draft(vec![path.clone(), path.clone(), PathBuf::from("skip.jpg")], &ctx)?;
+    assert!(draft.kind == Kind::Audio);
+    assert_eq!(draft.rows.len(), 1);
+    assert_eq!(draft.rows[0].files, vec![path]);
+    assert!(audio_draft(vec![], &ctx).is_err());
+    Ok(())
 }

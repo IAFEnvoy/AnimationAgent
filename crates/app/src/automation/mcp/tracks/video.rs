@@ -70,7 +70,7 @@ pub(super) fn inspect(p: &V, args: &V) -> Result<V> {
 
 // Compare after the engine's normalization so invalid windows and crop combinations
 // cannot silently turn into a different edit. Preserve unspecified crop edges.
-fn patch(o: &V, a: &V, raw: &V) -> Result<VideoClip> {
+pub(crate) fn patch(o: &V, a: &V, raw: &V) -> Result<VideoClip> {
     ensure!(a["type"] == "video", "目标不是视频");
     let mut merged = encoded(&VideoClip::read(o, a));
     for (key, value) in raw.as_object().context("需要 videoClip 对象")? {
@@ -166,4 +166,68 @@ pub(super) fn run(p: &mut V, args: &V, preview: bool) -> Result<V> {
         result["scene_revision"] = json!(version(target));
     }
     Ok(result)
+}
+
+// Internal Agent has no access to the project library. Reuse the editor patch
+// schema and normalization, but never synthesize an asset duration beyond the
+// source window already visible to the Agent.
+pub(crate) fn batch_spec(preview: bool) -> V {
+    let clip = spec(preview)["inputSchema"]["properties"]["videoClip"].clone();
+    tool(
+        if preview {
+            "preview_video_edits"
+        } else {
+            "apply_video_edits"
+        },
+        if preview {
+            "Dry run apply_video_edits; returns diff and quality without writing."
+        } else {
+            "Atomically arrange 1-32 distinct existing scene video objects. Use scene revision and partial videoClip patches (ms); requires inline video durationMs or existing videoClip.sourceOutMs. Cannot extend past known source duration."
+        },
+        json!({"scene":string_schema(),"revision":string_schema(),"edits":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,"required":["object","videoClip"],"properties":{"object":string_schema(),"videoClip":clip}}}}),
+        &["scene", "revision", "edits"],
+    )
+}
+
+pub(crate) fn arrange(s: &V, args: &V) -> Result<V> {
+    check_revision(s, args)?;
+    ensure!(
+        args.as_object().is_some_and(|m| m.len() == 3),
+        "仅接受场景、版本与剪辑列表"
+    );
+    let edits = args["edits"].as_array().context("需要剪辑列表")?;
+    ensure!((1..=32).contains(&edits.len()), "每次编排 1–32 个视频对象");
+    let mut after = s.clone();
+    let mut seen = std::collections::HashSet::new();
+    for edit in edits {
+        let raw = &edit["videoClip"];
+        ensure!(
+            edit.as_object().is_some_and(|m| m.len() == 2)
+                && raw.as_object().is_some_and(|m| !m.is_empty()),
+            "每项仅接受对象 ID 和非空剪辑参数"
+        );
+        let i = unique_index(
+            &s["setup"]["objects"],
+            "id",
+            edit["object"].as_str().context("需要对象 ID")?,
+        )?;
+        ensure!(seen.insert(i), "请合并同一对象的剪辑");
+        let o = &s["setup"]["objects"][i];
+        let material = crate::render::material(&V::Null, o);
+        let fallback;
+        let asset = if material["type"] == "video"
+            && material["durationMs"].as_f64().is_some_and(|v| v >= 1.)
+        {
+            material
+        } else {
+            let limit = o["videoClip"]["sourceOutMs"]
+                .as_f64()
+                .filter(|v| *v >= 1.)
+                .context("当前场景未提供视频源区间，请用工程编辑器检查素材")?;
+            fallback = json!({"type":"video","durationMs":limit});
+            &fallback
+        };
+        patch(o, asset, raw)?.write(&mut after["setup"]["objects"][i]);
+    }
+    Ok(after)
 }

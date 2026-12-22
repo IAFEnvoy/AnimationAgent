@@ -178,9 +178,10 @@ impl Stage {
         }
         let view = self;
         let mut draw_time = None;
+        let previous = super::transition::previous(project, s);
         let revision = format!(
             "{}-{}-{}-{}-{}-{}-{:?}",
-            version(s),
+            version(s) + &previous.map(version).unwrap_or_default(),
             version(&project["actors"]),
             version(&project["assets"]),
             version(&project["meta"]),
@@ -259,6 +260,7 @@ impl Stage {
                         project: ["meta", "assets", "expressions", "backgrounds", "actors"]
                             .into_iter()
                             .map(|k| (k.to_owned(), project[k].clone()))
+                            .chain(previous.map(|v| ("_transitionPrevious".to_owned(), v.clone())))
                             .collect::<serde_json::Map<_, _>>()
                             .into(),
                         scene: draft.as_ref().map_or_else(|| s.clone(), |d| (d.1)(s)),

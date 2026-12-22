@@ -25,7 +25,9 @@ impl Mix {
             }
             check()?;
             let path = resolve(root, st(material, "url"))?;
-            let (pcm, rate) = extract(&path, &v, &mut check)
+            let preserve = object["aaPreservePitch"] == true && v.playback_rate != 1.;
+            let tempo = if preserve { v.playback_rate } else { 1. };
+            let (pcm, rate) = extract(&path, &v, tempo, &mut check)
                 .with_context(|| format!("无法读取视频原声：{}", path.display()))?;
             if pcm.is_empty() {
                 continue;
@@ -40,7 +42,7 @@ impl Mix {
             self.0.push(Clip {
                 samples: pcm.into(),
                 offset: 0.,
-                rate: f64::from(rate) * f64::from(v.playback_rate),
+                rate: f64::from(rate) * f64::from(v.playback_rate / tempo),
                 start: f64::from(start) / 1000.,
                 end: f64::from(end) / 1000.,
                 gain: v.volume,
@@ -59,16 +61,19 @@ impl Mix {
 fn extract(
     path: &Path,
     v: &VideoClip,
+    tempo: f32,
     check: &mut impl FnMut() -> Result<()>,
 ) -> Result<(Vec<f32>, u32)> {
     let mut pcm = Vec::new();
-    if let Ok(exe) = encoder::executable() {
+    let exe = encoder::executable();
+    if let Ok(exe) = &exe {
         let mut stopped = None;
-        let result = video::audio_window(
-            &exe,
+        let result = video::audio_window_tempo(
+            exe,
             path,
             v.source_in_ms,
             Some(v.source_out_ms - v.source_in_ms),
+            tempo,
             |samples, _| {
                 if let Err(err) = check() {
                     stopped = Some(err);
@@ -89,9 +94,12 @@ fn extract(
         if result.is_ok() {
             return Ok((pcm, 48000));
         }
-        if !pcm.is_empty() {
+        if tempo != 1. || !pcm.is_empty() {
             result?;
         }
+    }
+    if tempo != 1. {
+        exe.context("变速不变调需要支持 atempo 的 FFmpeg")?;
     }
     // Older custom FFmpeg builds do not have a PCM muxer.
     let mut rate = 0;

@@ -1,5 +1,7 @@
 use super::*;
 mod video;
+mod viewport;
+use viewport::ViewState;
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) -> Result<()> {
         self.timeline_tools(ui)?;
@@ -21,18 +23,38 @@ impl Studio {
             }
             return Ok(());
         }
-        let videos = video::tracks(&self.doc);
-        if videos.is_empty() {
-            return self.timeline_body(ui, &videos);
+        let id = ui.scope_id().with((
+            "timeline-view",
+            self.doc.root(),
+            self.doc.ep,
+            st(self.doc.scene(), "id"),
+        ));
+        let mut view = ui.data(|d| d.get_temp::<ViewState>(id)).unwrap_or_default();
+        let mut videos = video::tracks(&self.doc);
+        let old_zoom = view.zoom;
+        if ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+            let delta = ui.input(|i| i.zoom_delta());
+            if delta != 1. {
+                view.zoom = (view.zoom * delta).clamp(1., 64.);
+            }
         }
-        e::ScrollArea::vertical()
-            .id_salt("video-timeline")
-            .auto_shrink([false, false])
-            .show(ui, |ui| self.timeline_body(ui, &videos))
-            .inner
+        view.controls(ui, self, &videos);
+        videos.retain(|&i| !view.hidden.contains(st(&self.doc.objs()[i], "id")));
+        let mut scroll = e::ScrollArea::both()
+            .id_salt(id)
+            .auto_shrink([false, false]);
+        if old_zoom != view.zoom || (view.follow && self.playing.is_some() && view.zoom > 1.) {
+            scroll = scroll.horizontal_scroll_offset(
+                view.center_offset(ui.available_width(), self.time / length(self.doc.scene())),
+            );
+        }
+        let result = scroll
+            .show(ui, |ui| self.timeline_body(ui, &videos, &view))
+            .inner;
+        ui.data_mut(|d| d.insert_temp(id, view));
+        result
     }
-
-    fn timeline_body(&mut self, ui: &mut Ui, videos: &[usize]) -> Result<()> {
+    fn timeline_body(&mut self, ui: &mut Ui, videos: &[usize], view: &ViewState) -> Result<()> {
         let height = |o: &V| {
             if o["videoClip"]["audioEnabled"] == true {
                 45.0
@@ -43,13 +65,14 @@ impl Studio {
         let offset: f32 = videos.iter().map(|&i| height(&self.doc.objs()[i])).sum();
         let total = length(self.doc.scene());
         self.time = self.time.clamp(0., total);
+        let lips = arr(self.doc.scene(), "script")
+            .iter()
+            .any(|b| b["type"] == "dialogue" && !arr(&b["ttsConfig"], "aaLipKeys").is_empty());
+        let rows = view.rows(lips, self.doc.scene()["aaSubtitles"]["enabled"] != false);
         let size = vec2(
-            ui.available_width(),
-            ui.available_height().max(if videos.is_empty() {
-                76.
-            } else {
-                152. + offset
-            }),
+            72. + (ui.available_width() - 72.).max(1.) * view.zoom,
+            ui.available_height()
+                .max(offset + 22. + rows.iter().flatten().count() as f32 * 28.),
         );
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
@@ -60,7 +83,8 @@ impl Studio {
             Stroke::new(1., appearance::LINE),
             e::StrokeKind::Inside,
         );
-        for row in [19., 74.] {
+        for row in rows.iter().flatten().step_by(2) {
+            let row = row - 1.;
             let lane = Rect::from_min_max(
                 pos2(rect.left() + 1., rect.top() + offset + row),
                 pos2(rect.right() - 1., rect.top() + offset + row + 27.),
@@ -74,7 +98,7 @@ impl Studio {
         }
         let x = |ms: f32| left + ms / total * w;
         let y = rect.top();
-        let ticks = if w < 640. { 5 } else { 10 };
+        let ticks = (w / 90.).round().clamp(2., 2048.) as usize;
         if self.timeline_grid {
             for i in 1..ticks * 4 {
                 if i % 4 == 0 {
@@ -113,35 +137,18 @@ impl Studio {
             self.video_track(ui, index, lane, total)?;
         }
         let y = y + offset;
-        let lips = rect.height() - offset >= 126.
-            && arr(self.doc.scene(), "script")
-                .iter()
-                .any(|b| b["type"] == "dialogue" && !arr(&b["ttsConfig"], "aaLipKeys").is_empty());
-        for (i, label) in ["剧本", "动作", "音频", "口型"]
-            .iter()
-            .take(if lips { 4 } else { 3 })
-            .enumerate()
-        {
-            painter.text(
-                pos2(rect.left() + 12., y + 32. + i as f32 * 28.),
-                e::Align2::LEFT_CENTER,
-                label,
-                e::FontId::proportional(13.),
-                appearance::MUTED,
-            );
+        for (label, row) in viewport::LABELS.iter().zip(rows) {
+            if let Some(row) = row {
+                painter.text(
+                    pos2(rect.left() + 12., y + row + 12.),
+                    e::Align2::LEFT_CENTER,
+                    *label,
+                    e::FontId::proportional(13.),
+                    appearance::MUTED,
+                );
+            }
         }
-        let subtitle_y = y + if lips { 134. } else { 106. };
-        let captions = subtitle_y + 17. <= rect.bottom()
-            && self.doc.scene()["aaSubtitles"]["enabled"] != false;
-        if captions {
-            painter.text(
-                pos2(rect.left() + 12., subtitle_y + 8.),
-                e::Align2::LEFT_CENTER,
-                "字幕",
-                e::FontId::proportional(13.),
-                appearance::MUTED,
-            );
-        }
+        let [script, actions, audio, lip, subtitle] = rows;
         if (resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos()
         {
@@ -202,57 +209,77 @@ impl Studio {
             {
                 self.doc.block = i;
             }
-            let clip = Rect::from_min_max(pos2(x(start), y + 20.), pos2(x(start + d), y + 45.));
-            painter.rect_filled(
-                clip.shrink(1.),
-                4.,
-                if self.doc.block == i {
-                    appearance::ACCENT
-                } else {
-                    C::from_rgb(67, 57, 110)
-                },
-            );
-            let label = if b["type"] == "action" {
-                "演出"
-            } else {
-                st(b, "text")
-            };
-            painter.with_clip_rect(clip.intersect(rect)).text(
-                clip.left_center() + vec2(6., 0.),
-                e::Align2::LEFT_CENTER,
-                label,
-                e::FontId::proportional(13.),
-                if self.doc.block == i { INK } else { C::WHITE },
-            );
-            for a in arr(b, "actions") {
-                let (a0, a1) = action_times(b, a);
-                let px = x(start + a0);
-                let end = if a["category"] == "duration" {
-                    x(start + a1)
-                } else {
-                    px + 4.
-                };
+            if x(start + d) < ui.clip_rect().left() || x(start) > ui.clip_rect().right() {
+                start += d;
+                continue;
+            }
+            if let Some(row) = script {
+                let clip =
+                    Rect::from_min_max(pos2(x(start), y + row), pos2(x(start + d), y + row + 25.));
                 painter.rect_filled(
-                    Rect::from_min_max(pos2(px, y + 51.), pos2(end, y + 66.)),
-                    3.,
-                    MINT,
+                    clip.shrink(1.),
+                    4.,
+                    if self.doc.block == i {
+                        appearance::ACCENT
+                    } else {
+                        C::from_rgb(67, 57, 110)
+                    },
+                );
+                let label = if b["type"] == "action" {
+                    "演出"
+                } else {
+                    st(b, "text")
+                };
+                painter.with_clip_rect(clip.intersect(rect)).text(
+                    clip.left_center() + vec2(6., 0.),
+                    e::Align2::LEFT_CENTER,
+                    label,
+                    e::FontId::proportional(13.),
+                    if self.doc.block == i { INK } else { C::WHITE },
                 );
             }
-            if b["ttsConfig"]["audioPath"].is_string() {
+            if let Some(row) = actions {
+                for a in arr(b, "actions") {
+                    let (a0, a1) = action_times(b, a);
+                    let px = x(start + a0);
+                    let end = if a["category"] == "duration" {
+                        x(start + a1)
+                    } else {
+                        px + 4.
+                    };
+                    painter.rect_filled(
+                        Rect::from_min_max(pos2(px, y + row + 3.), pos2(end, y + row + 18.)),
+                        3.,
+                        MINT,
+                    );
+                }
+            }
+            if let Some(row) = audio
+                && b["ttsConfig"]["audioPath"].is_string()
+            {
                 painter.rect_filled(
-                    Rect::from_min_max(pos2(x(start), y + 78.), pos2(x(start + d), y + 96.)),
+                    Rect::from_min_max(
+                        pos2(x(start), y + row + 2.),
+                        pos2(x(start + d), y + row + 20.),
+                    ),
                     3.,
                     C::from_rgb(48, 83, 121),
                 );
                 waveform::paint(
                     ui,
-                    Rect::from_min_max(pos2(x(start), y + 78.), pos2(x(start + d), y + 96.)),
+                    Rect::from_min_max(
+                        pos2(x(start), y + row + 2.),
+                        pos2(x(start + d), y + row + 20.),
+                    ),
                     self.doc.root(),
                     b,
                     d / 1000.,
                 );
             }
-            if captions && b["type"] != "action" {
+            if let Some(row) = subtitle
+                && b["type"] != "action"
+            {
+                let subtitle_y = y + row;
                 let id = ui.scope_id().with((
                     "subtitle-track",
                     self.doc.root(),
@@ -302,7 +329,9 @@ impl Studio {
                     }
                 }
             }
-            if lips && b["type"] == "dialogue" {
+            if let Some(row) = lip
+                && b["type"] == "dialogue"
+            {
                 let keys = arr(&b["ttsConfig"], "aaLipKeys");
                 let mut last = f32::NEG_INFINITY;
                 for (index, key) in keys.iter().enumerate() {
@@ -325,7 +354,7 @@ impl Studio {
                         _ => ("待机", C::from_rgb(87, 97, 111)),
                     };
                     let span =
-                        Rect::from_min_max(pos2(px, y + 106.), pos2(x(start + end), y + 123.));
+                        Rect::from_min_max(pos2(px, y + row), pos2(x(start + end), y + row + 17.));
                     painter.rect_filled(span, 2., color);
                     if span.width() > 34. {
                         painter.text(

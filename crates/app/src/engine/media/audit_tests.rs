@@ -282,3 +282,89 @@ fn video_insert_aac_and_missing_track_through_audio_abi() -> Result<()> {
     assert!(silent.0.is_empty());
     Ok(())
 }
+
+#[test]
+fn ordinary_fades_follow_source_end_and_stop_action() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    test_wav(dir.path())?;
+    let p = json!({"assets":{"sounds":[{"id":"snd","url":"test.wav"}]}});
+    let mut ep = json!({"scenes":[{"setup":{"objects":[{"type":"audio","refId":"snd","id":"sound",
+        "playbackState":"play","fadeIn":40,"fadeOut":40}]},"script":[{"type":"action","duration":500}]}]});
+    let mix = Mix::episode(dir.path(), &p, &ep)?;
+    for t in [0.02, 0.08] {
+        assert!((mix.sample(t)[0] - 0.125).abs() < 0.001);
+    }
+    ep["scenes"][0]["setup"]["objects"][0]["loop"] = json!(true);
+    ep["scenes"][0]["script"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"action","duration":100,"actions":[
+        {"type":"set_audio","target":"sound","params":{"action":"stop","fadeOut":100}}]}));
+    let mix = Mix::episode(dir.path(), &p, &ep)?;
+    assert!((mix.sample(0.45)[0] - 0.125).abs() < 0.001);
+    assert_eq!(mix.sample(0.51), [0.; 2]);
+    Ok(())
+}
+
+#[test]
+fn preserve_pitch_slow_motion_keeps_audio_past_source_duration() -> Result<()> {
+    if encoder::executable().is_err() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("tone.mp4"),
+        include_bytes!("../../audio/fixtures/tone.mp4"),
+    )?;
+    let p =
+        json!({"assets":{"props":[{"type":"video","id":"v","url":"tone.mp4","durationMs":1000}]}});
+    let ep = json!({"scenes":[{"script":[],"aaVideoInsert":true,"setup":{"objects":[
+        {"type":"prop","refId":"v","aaPreservePitch":true,"videoClip":{
+            "sourceInMs":100,"sourceOutMs":500,"audioEnabled":true,"playbackRate":0.25}}
+    ]}}]});
+    let mix = Mix::episode(dir.path(), &p, &ep)?;
+    assert_eq!(mix.0[0].rate, 48000.);
+    assert!((0..1000).any(|i| mix.sample(1.3 + i as f64 / 48000.)[0].abs() > 0.01));
+    assert_eq!(mix.sample(1.6), [0.; 2]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs offline FFmpeg and GPU"]
+fn export_only_second_scene_window_with_sound() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("tone.mp4"),
+        include_bytes!("../../audio/fixtures/tone.mp4"),
+    )?;
+    let p = json!({"meta":{"resolution":{"w":160,"h":90},"fps":25},
+        "assets":{"props":[{"id":"v","url":"tone.mp4","type":"video","durationMs":1000}]},
+        "episodes":[{"scenes":[{"id":"a","script":[{"type":"action","duration":1000}],"setup":{"objects":[]}},
+        {"id":"b","script":[],"setup":{"objects":[{"id":"ad","refId":"v","type":"prop","width":160,"height":90,"videoClip":{"audioEnabled":true,"sourceOutMs":800}}]}}]}]});
+    let out = dir.path().join("range.mp4");
+    export_controlled(
+        dir.path(),
+        &p,
+        &p["episodes"][0],
+        &out,
+        Arc::new(ExportControl::new(Default::default())),
+        Settings {
+            choice: Encoder::Cpu,
+            ..Default::default()
+        },
+        Some((1100., 1500.)),
+    )?;
+    let info = video::probe(&out)?;
+    assert!(
+        (info.duration_ms - 400.).abs() < 40.,
+        "{}",
+        info.duration_ms
+    );
+    let mut peak = 0f32;
+    video::audio_window(&video_audio_executable()?, &out, 0., None, |samples, _| {
+        peak = samples.iter().fold(peak, |m, s| m.max(s.abs()));
+        Ok(())
+    })?;
+    assert!(peak > 0.02, "wrong audio origin: {peak}");
+    Ok(())
+}

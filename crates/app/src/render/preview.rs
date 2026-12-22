@@ -371,7 +371,12 @@ impl Backend {
             s.status.stats.2 = bytes;
         });
     }
-    fn publish(&self, mail: &Mail, job: &Job, quick: bool) {
+    fn publish(&mut self, mail: &Mail, job: &Job, quick: bool) {
+        let data = &job.data;
+        if let Some(time) = job.time {
+            self.gpu
+                .compose_transition(&data.root, &data.project, &data.scene, time);
+        }
         let r = &self.gpu;
         if !mail.current(job.epoch) {
             return;

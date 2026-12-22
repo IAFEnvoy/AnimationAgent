@@ -202,8 +202,27 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
             pending = Some(DeleteKind::Episode);
         }
     });
+    ui.collapsing("分集音频设置", |ui| {
+        for (key, label) in [
+            ("aaNormalizeVoice", "统一配音响度（有效段 RMS）"),
+            ("aaAutoDuck", "配音时自动压低 BGM"),
+        ] {
+            let mut enabled = episode[key] == true;
+            if ui.checkbox(&mut enabled, label).changed() {
+                episode[key] = json!(enabled);
+            }
+        }
+        if episode["aaAutoDuck"] == true {
+            let mut level = n(episode, "aaDuckGain", 0.3) * 100.;
+            if ui.add(e::Slider::new(&mut level, 0.0..=100.).suffix("%").text("配乐保留")).changed() {
+                episode["aaDuckGain"] = json!(level / 100.);
+            }
+        }
+        ui.weak("仅分析已生成的配音。保留手动音量，静音段恢复配乐。");
+    });
     if let Some(scene) = episode["scenes"].get_mut(index) {
         rename(ui, "场景名称", scene, "title");
+        crate::render::transition::properties(ui, scene, index);
         if scene["aaVideoInsert"] == true {
             ui.group(|ui| {
                 ui.strong("插播设置");

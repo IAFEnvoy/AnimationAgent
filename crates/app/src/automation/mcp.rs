@@ -1,3 +1,4 @@
+pub(crate) mod final_cut;
 pub(crate) mod quality;
 use crate::{agent, editor::*};
 use anyhow::{Context, Result, bail, ensure};
@@ -45,6 +46,12 @@ pub fn tools(delegate: bool) -> Vec<V> {
         feedback::contact_sheet_spec(),
         validate::spec(),
         tool(
+            "check_final_cut",
+            "Read-only scene preflight: validate references and local media, sample layout and speech, check clip timing, fades and volume. Not a rendered or decoded verdict. ok means no errors; review warnings and truncated.",
+            json!({"scene":string,"revision":string}),
+            &["scene", "revision"],
+        ),
+        tool(
             "check_animation_quality",
             "Sample nine performance layouts for off-camera objects and flag fast speech. Heuristics only, not rendered frames.",
             json!({"scene":string,"revision":string}),
@@ -90,6 +97,12 @@ pub fn scoped(s: &V, name: &str, args: &V) -> Result<Outcome> {
             json!([{"id":s["id"],"title":s["title"],"revision":version(s)}]),
         )),
         "read_scene" if args["scene"] == s["id"] => Ok(Outcome::Read(snapshot(s))),
+        "check_final_cut" => Ok(Outcome::Read(final_cut::check(s, args, None)?)),
+        "preview_video_edits" => Ok(Outcome::Read(quality::preview(
+            s,
+            &tracks::video::arrange(s, args)?,
+        )?)),
+        "apply_video_edits" => Ok(Outcome::Write(tracks::video::arrange(s, args)?)),
         "check_animation_quality" => Ok(Outcome::Read(quality::check(s, args)?)),
         "preview_commands" => Ok(Outcome::Read(quality::preview(s, &edit(s, args)?)?)),
         "preview_track_edits" => Ok(Outcome::Read(quality::preview(
@@ -163,6 +176,10 @@ fn tool_result(name: &str, result: Result<V>) -> V {
     json!({"content":blocks,"isError":false})
 }
 pub(crate) fn project_read(project: &V, root: &Path, name: &str, args: &V) -> Result<Option<V>> {
+    if name == "check_final_cut" {
+        let s = scene(project, args["scene"].as_str().context("scene required")?)?;
+        return Ok(Some(final_cut::check(s, args, Some((project, root)))?));
+    }
     if name == "validate_scene" {
         let s = scene(project, args["scene"].as_str().context("需要场景 ID")?)?;
         return Ok(Some(validate::scene(s, args, Some((project, root)))?));
@@ -215,6 +232,7 @@ pub(crate) fn agent_tools() -> Vec<V> {
                         | "read_scene"
                         | "apply_commands"
                         | "apply_track_edits"
+                        | "check_final_cut"
                         | "check_animation_quality"
                         | "preview_commands"
                         | "preview_track_edits"
@@ -223,6 +241,10 @@ pub(crate) fn agent_tools() -> Vec<V> {
                 )
             )
         })
+        .chain([
+            tracks::video::batch_spec(true),
+            tracks::video::batch_spec(false),
+        ])
         .collect()
 }
 pub(crate) fn is_render(name: &str) -> bool {

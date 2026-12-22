@@ -239,8 +239,7 @@ fn file_editor_commits_only_the_selected_scene_and_preview_is_read_only() -> Res
 fn animation_quality_and_dry_runs_are_revision_bound() -> Result<()> {
     let mut s = example();
     s["setup"]["objects"][0]["y"] = json!(9999);
-    s["script"][0] =
-        json!({"id":"b","type":"narration","text":"短时长语速测试","actions":[],"ttsConfig":{"duration":100}});
+    s["script"][0] = json!({"id":"b","type":"narration","text":"短时长语速测试","actions":[],"ttsConfig":{"duration":100}});
     let mut args = json!({"scene":s["id"],"revision":version(&s)});
     let report = read(&s, "check_animation_quality", &args)?;
     assert_eq!(report["warnings"], 2);
@@ -258,5 +257,102 @@ fn animation_quality_and_dry_runs_are_revision_bound() -> Result<()> {
     args["revision"] = json!("stale");
     assert!(scoped(&s, "preview_commands", &args).is_err());
     assert!(scoped(&s, "check_animation_quality", &args).is_err());
+    Ok(())
+}
+
+#[test]
+fn final_cut_combines_local_validation_and_sampled_clip_warnings() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut s = example();
+    let o = &mut s["setup"]["objects"][0];
+    o["refId"] = json!("movie");
+    o["videoClip"] =
+        json!({"sourceOutMs":2000,"audioEnabled":true,"volume":0,"fadeInMs":1200,"fadeOutMs":900});
+    let p = json!({"episodes":[{"id":"ep","scenes":[s]}],"assets":{"props":[{"id":"movie","type":"video","durationMs":2500,"url":"lost.mp4"}]}});
+    let args = json!({"scene":s["id"],"revision":version(&s)});
+    let saved = p.clone();
+    let report = project_read(&p, root.path(), "check_final_cut", &args)?.unwrap();
+    assert_eq!(report["project_checks"], true);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["layout_samples"], 9);
+    assert_eq!(report["videos"], 1);
+    for code in [
+        "missing_asset",
+        "video_outlasts_script",
+        "video_fade_overlap",
+        "video_silent",
+    ] {
+        assert!(
+            report["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["code"] == code),
+            "{code}: {report}"
+        );
+    }
+    let local = read(&s, "check_final_cut", &args)?;
+    assert_eq!(local["project_checks"], false);
+    assert!(!local.to_string().contains("lost.mp4"));
+    assert!(
+        project_read(
+            &p,
+            root.path(),
+            "check_final_cut",
+            &json!({"scene":s["id"],"revision":"old"})
+        )
+        .is_err()
+    );
+    assert_eq!(saved, p);
+    Ok(())
+}
+
+#[test]
+fn skill_examples_match_catalog_and_video_batch_is_atomic() -> Result<()> {
+    let skill = include_str!("../../../../../skills/animationagent-mcp/SKILL.md");
+    let examples = skill
+        .split("```json")
+        .skip(1)
+        .map(|block| serde_json::from_str::<V>(block.split("```").next().unwrap()))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let mut s = example();
+    s["id"] = json!("s1");
+    s["script"][0]["duration"] = json!(3000);
+    s["setup"]["objects"] = json!([{"id":"intro","type":"video","durationMs":3000},{"id":"main","type":"prop","refId":"v","videoClip":{"sourceOutMs":2200}}]);
+    let old = s.clone();
+    let args = examples
+        .iter()
+        .find(|e| e.get("edits").is_some())
+        .context("缺少编排示例")?;
+    let mut args = args.clone();
+    args["revision"] = json!(version(&s));
+    let check = examples
+        .iter()
+        .find(|e| e["scene"] == "s1" && e.get("edits").is_none())
+        .context("缺少检查示例")?;
+    assert!(validate_args(&tools(false), "check_final_cut", check).is_ok());
+    for name in ["preview_video_edits", "apply_video_edits"] {
+        assert!(validate_args(&agent_tools(), name, &args).is_ok());
+        assert!(validate_args(&tools(false), name, &args).is_err());
+    }
+    let preview = read(&s, "preview_video_edits", &args)?;
+    assert!(!preview["changes"].as_array().unwrap().is_empty());
+    let Outcome::Write(after) = scoped(&s, "apply_video_edits", &args)? else {
+        bail!("expected scene edit")
+    };
+    let clips = &after["setup"]["objects"];
+    assert_eq!(clips[0]["videoClip"]["playbackRate"].as_f64(), Some(2.));
+    assert_eq!(clips[1]["videoClip"]["startMs"].as_f64(), Some(1000.));
+    assert!(scoped(&after, "apply_video_edits", &args).is_err());
+    for invalid in [
+        json!({"object":"intro","videoClip":{"startMs":0}}),
+        json!({"object":"missing","videoClip":{"volume":1}}),
+        json!({"object":"main","videoClip":{"sourceOutMs":3000}}),
+        json!({"object":"main","videoClip":{"volume":3}}),
+    ] {
+        args["edits"][1] = invalid;
+        assert!(scoped(&s, "apply_video_edits", &args).is_err());
+    }
+    assert_eq!(s, old);
     Ok(())
 }

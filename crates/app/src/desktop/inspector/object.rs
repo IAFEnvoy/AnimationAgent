@@ -1,6 +1,6 @@
 use super::*;
 mod video;
-pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
+pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
     use crate::desktop::appearance;
     let Some(i) = d.selected() else {
         ui.heading("场景设置");
@@ -265,8 +265,9 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                     );
                     check(ui, o, "loop", "循环", false);
                     num(ui, o, "volume", "音量", 1., 0., 2., 0.01);
-                    num(ui, o, "fadeIn", "淡入 ms", 0., 0., 10000., 5.);
-                    num(ui, o, "fadeOut", "淡出 ms", 0., 0., 10000., 5.);
+                    num(ui, o, "fadeIn", "淡入 ms", 0., 0., 60000., 5.);
+                    num(ui, o, "fadeOut", "淡出 ms", 0., 0., 60000., 5.);
+                    ui.weak("淡出在音源结束或停止前完成，循环时不重复淡入。");
                 }
                 "symbol" => {
                     let mats = arr(o, "materials").to_vec();
@@ -325,7 +326,9 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
                     let old = o["refId"].clone();
                     choice(ui, o, "refId", "替换素材", &opts);
                     if o["refId"] != old {
-                        o.as_object_mut().unwrap().remove("videoClip");
+                        for field in ["videoClip", "aaVideoFreeze", "aaPreservePitch", "aaVideoFadeIn", "aaVideoFadeOut"] {
+                            o.as_object_mut().unwrap().remove(field);
+                        }
                         if let Some(new) = entries.iter().find(|a| a["id"] == o["refId"] && a["type"] == "video") {
                             VideoClip::read(o, new).write(o);
                         }
@@ -334,6 +337,7 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document) -> Result<()> {
             }
         });
         video::panel(ui, d, i);
+        still::panel(ui, d, i, time)?;
         crate::library::selected_media(ui, d, i)?;
     } else {
         let o = &mut d.scene_mut()["setup"]["objects"][i];

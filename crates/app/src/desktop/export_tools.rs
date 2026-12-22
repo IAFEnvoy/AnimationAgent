@@ -292,9 +292,17 @@ pub(super) struct Request {
     project: Arc<V>,
     root: PathBuf,
     batch: bool,
+    window: Option<(f32, f32)>,
 }
 impl Request {
-    pub fn single(episode: usize, dest: PathBuf, settings: Settings, p: &V, root: &Path) -> Self {
+    pub fn single(
+        episode: usize,
+        dest: PathBuf,
+        settings: Settings,
+        p: &V,
+        root: &Path,
+        window: Option<(f32, f32)>,
+    ) -> Self {
         Self {
             outputs: vec![Output {
                 episode,
@@ -304,6 +312,7 @@ impl Request {
             project: Arc::new(p.clone()),
             root: root.to_owned(),
             batch: false,
+            window,
         }
     }
     pub fn batch(jobs: Vec<Job>, dir: &Path, p: &V, root: &Path) -> Self {
@@ -330,6 +339,7 @@ impl Request {
             project: Arc::new(p.clone()),
             root: root.to_owned(),
             batch: true,
+            window: None,
         }
     }
 
@@ -342,6 +352,7 @@ impl Request {
                 &output.dest,
                 control.clone(),
                 output.settings,
+                self.window,
             )
         })
     }

@@ -119,10 +119,12 @@ pub(in crate::desktop) fn canvas_edit(
     }
     let before = s.draft.data.clone();
     let change = ui.input(|i| {
-        if i.modifiers.alt {
+        if i.modifiers.command && i.modifiers.shift {
+            PoseChange::Scale([delta[0], -delta[1]].map(|v| (v * 0.01).clamp(-4., 4.).exp()))
+        } else if i.modifiers.alt {
             PoseChange::Rotate(delta[0] * 0.01)
         } else if i.modifiers.shift {
-            PoseChange::Scale((-delta[1] * 0.01).clamp(-4., 4.).exp())
+            PoseChange::Scale([(-delta[1] * 0.01).clamp(-4., 4.).exp(); 2])
         } else {
             PoseChange::Move(delta)
         }
@@ -137,7 +139,7 @@ pub(in crate::desktop) fn canvas_edit(
 enum PoseChange {
     Move([f32; 2]),
     Rotate(f32),
-    Scale(f32),
+    Scale([f32; 2]),
 }
 fn write_pose(
     draft: &mut Draft,
@@ -169,8 +171,11 @@ fn write_pose(
                 frame["out"]["rotation"] = json!(n(&frame["out"], "rotation", 0.) + r);
             }
         }
-        PoseChange::Scale(f) if f.is_finite() && f > 0. && f != 1. => {
-            for field in ["scaleX", "scaleY"] {
+        PoseChange::Scale(factors) if factors.iter().all(|f| f.is_finite() && *f > 0.) => {
+            for (field, f) in ["scaleX", "scaleY"].into_iter().zip(factors) {
+                if f == 1. {
+                    continue;
+                }
                 frame[field] = json!(n(frame, field, 1.) * f);
                 if frame["out"][field].is_number() {
                     frame["out"][field] = json!(n(&frame["out"], field, 1.) * f);
@@ -472,7 +477,7 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
             ui.horizontal_wrapped(|ui| {
                 enable_preview = ui
                     .button("在画布预览 / 编辑")
-                    .on_hover_text("关键帧拖动平移，Alt 沿父级 X 旋转，Shift 沿父级 Y 等比缩放")
+                    .on_hover_text("关键帧拖动平移，Alt 沿父级 X 旋转，Shift 沿父级 Y 等比缩放，Ctrl/Cmd+Shift 横纵独立缩放")
                     .clicked();
                 if ui.checkbox(&mut s.curve, "运动路径 / 洋葱皮").changed() && s.curve {
                     enable_preview = true;
@@ -1085,7 +1090,7 @@ mod tests {
             0,
             0,
             0.,
-            PoseChange::Scale(2.)
+            PoseChange::Scale([2.; 2])
         ));
         let k = &draft.data.owner["animations"]["a"]["tracks"][0]["keyframes"][0];
         assert_eq!(k["rotation"], 0.5);
@@ -1095,6 +1100,22 @@ mod tests {
         assert_eq!(k["x"].as_f64(), Some(10.));
         assert_eq!(k["y"].as_f64(), Some(-2.));
         assert_eq!(k["out"]["x"].as_f64(), Some(12.));
+        let mut expected = k.clone();
+        expected["scaleX"] = json!(n(k, "scaleX", 1.) * 0.5);
+        expected["out"]["scaleX"] = json!(-2.);
+        assert!(write_pose(
+            &mut draft,
+            &d,
+            "a",
+            0,
+            0,
+            0.,
+            PoseChange::Scale([0.5, 1.])
+        ));
+        assert_eq!(
+            draft.data.owner["animations"]["a"]["tracks"][0]["keyframes"][0],
+            expected
+        );
         assert_eq!(d.p, p);
     }
 

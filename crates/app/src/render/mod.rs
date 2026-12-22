@@ -8,6 +8,7 @@ pub(crate) mod preview;
 pub mod stage;
 mod temporal;
 mod transform;
+pub(crate) mod transition;
 mod typography;
 mod video;
 pub(crate) use caption::caption_metrics;
@@ -215,6 +216,7 @@ pub struct Renderer {
     scratch: Vec<Option<g::Texture>>,
     scratch_used: Vec<bool>,
     sampler: g::Sampler,
+    transition: Option<transition::Pass>,
     pub target: g::Texture,
     pub(crate) transparent_output: bool,
     inspect: bool,
@@ -368,6 +370,7 @@ impl Renderer {
             scratch: vec![],
             scratch_used: vec![],
             sampler,
+            transition: None,
             target,
             cache: HashMap::new(),
             hit_maps: HashMap::new(),
@@ -412,6 +415,7 @@ impl Renderer {
         [tex.width(), tex.height()]
     }
     pub fn clear(&mut self) {
+        self.transition = None;
         self.playback = Default::default();
         self.scratch.clear();
         self.scratch_used.clear();

@@ -84,6 +84,9 @@ fn schedule(
 }
 impl Renderer {
     pub fn draw(&mut self, root: &Path, p: &V, f: &Frame) {
+        if let Some(pass) = &mut self.transition {
+            pass.composed = false;
+        }
         self.playback.cursor = None;
         self.filters.objects.clear();
         let mut edges = Vec::new();

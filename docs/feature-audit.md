@@ -5,17 +5,17 @@
 | 模块 | 已实现 | 部分实现 | 未实现 | 合计 |
 | --- | ---: | ---: | ---: | ---: |
 | [PR 工程、分集和场景](#pr) | 13 | 1 | 0 | 14 |
-| [AS 素材库、元件和模板](#as) | 18 | 1 | 0 | 19 |
+| [AS 素材库、元件和模板](#as) | 19 | 0 | 0 | 19 |
 | [CH 人物、表情与演员](#ch) | 13 | 1 | 0 | 14 |
 | [SC 布景、拾取与层级](#sc) | 16 | 1 | 0 | 17 |
 | [TX 文字、灯光、画面特效与遮罩](#tx) | 14 | 2 | 0 | 16 |
 | [SB 剧本流、槽位和动作编排](#sb) | 16 | 0 | 0 | 16 |
 | [AC 剧本动作，按 ActionType 逐项核对](#ac) | 20 | 1 | 0 | 21 |
-| [AN 动画工作台、关键帧与动作库](#an) | 23 | 1 | 0 | 24 |
+| [AN 动画工作台、关键帧与动作库](#an) | 24 | 0 | 0 | 24 |
 | [FX 动态特效，按 DynamicEffectType 逐项核对](#fx) | 12 | 0 | 0 | 12 |
 | [AU 配音、音频、字幕与配乐](#au) | 10 | 1 | 0 | 11 |
 | [EX 视频导出与工作区](#ex) | 9 | 3 | 0 | 12 |
-| **合计** | 164 | 12 | 0 | 176 |
+| **合计** | 166 | 10 | 0 | 176 |
 
 ### 如何读表
 
@@ -107,7 +107,7 @@
 | AS16 | 场景模板独立管理 | 已实现 | 模板编辑、标签与预览图。 | `components/SceneTemplateEditor.vue` | [assets](../crates/app/src/desktop/assets.rs) · [document](../crates/app/src/project/document.rs) |
 | AS17 | 实例化前模板预览 | 已实现 | 预览确认后实例化，取消不改场景。 | `components/SceneTemplatePreviewDialog.vue` | [assets](../crates/app/src/desktop/assets.rs) |
 | AS18 | 选择部分对象存为模板 | 已实现 | 父子联动选择、保留内部引用及实例化重映射。 | `components/SaveTemplateDialog.vue` | [assets](../crates/app/src/desktop/assets.rs) |
-| AS19 | 按时长自动分类音频 | 部分实现 | 专用音频导入按超过 20 秒归为配乐并允许覆盖；旧拖放入口尚未统一。 | `components/SoundImportDialog.vue` | [assets](../crates/app/src/desktop/assets.rs) |
+| AS19 | 按时长自动分类音频 | 已实现 | 拖放与文件选择共享批量导入预览，超过 20 秒默认配乐，否则音效；可手动覆盖。 | `components/SoundImportDialog.vue` | [assets](../crates/app/src/desktop/assets.rs) |
 
 <a id="ch"></a>
 
@@ -256,7 +256,7 @@
 | AN20 | 自定义预设保存与套用 | 已实现 | 限定当前角色子树，按别名、名称及回退名绑定 | `utils/presetAnimationMapper.ts` | [motion](../crates/app/src/desktop/motion/mod.rs) · [tests/project](../crates/app/src/tests/project.rs) |
 | AN21 | 预设缺失目标手动映射 | 已实现 | 缺失部件手动映射与覆盖确认。 | `components/animation-workbench/AnimationListPanel.vue` | [motion](../crates/app/src/desktop/motion/mod.rs) |
 | AN22 | 动画编辑草稿隔离 | 已实现 | 保存退出、放弃或继续编辑，草稿与已保存场景隔离。 | `components/animation-workbench/AnimationWorkbench.vue` | [motion](../crates/app/src/desktop/motion/mod.rs) · [document](../crates/app/src/project/document.rs) |
-| AN23 | 画布匹配轨道和回写当前帧 | 部分实现 | 已有关键帧可在画布拖动位移、Alt 拖动旋转、Shift 拖动等比缩放。独立轴缩放仍用属性编辑。 | `components/animation-workbench/AnimationWorkbench.vue` | [canvas](../crates/app/src/desktop/canvas.rs) · [tracks](../crates/app/src/desktop/motion/tracks.rs) |
+| AN23 | 画布匹配轨道和回写当前帧 | 已实现 | 已有关键帧可在画布拖动位移、Alt 拖动旋转、Shift 拖动等比缩放、Ctrl/Cmd + Shift 拖动独立轴缩放。 | `components/animation-workbench/AnimationWorkbench.vue` | [canvas](../crates/app/src/desktop/canvas.rs) · [tracks](../crates/app/src/desktop/motion/tracks.rs) |
 | AN24 | 关键帧快捷键 | 已实现 | 标尺焦点内的关键帧快捷键。 | `components/animation-workbench/AnimationWorkbench.vue` | [tracks](../crates/app/src/desktop/motion/tracks.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
 
 <a id="fx"></a>

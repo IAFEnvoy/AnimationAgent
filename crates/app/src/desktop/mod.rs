@@ -225,7 +225,7 @@ struct Studio {
     smoke: bool,
     zoom: f32,
     pan: e::Vec2,
-    drag: Option<(u8, crate::render::Aff, f32, f32, f32)>,
+    drag: Option<canvas::Drag>,
     source: usize,
     confirm: bool,
     path_editor: Option<crate::workbench::PathEditor>,
@@ -546,7 +546,7 @@ impl Studio {
                     if self.edit.record.is_some() {
                         self.recorded_properties(ui)
                     } else {
-                        inspector::object_panel(ui, &mut self.doc)
+                        inspector::object_panel(ui, &mut self.doc, self.time)
                     }
                 }
                 PanelId::Motion => crate::motion::panel(ui, &mut self.doc, &mut self.path_editor),
@@ -755,6 +755,7 @@ impl Studio {
         let busy = busy || chatting;
         if !busy && !self.palette.is_open() {
             let mut imports = vec![];
+            let mut sounds = vec![];
             for file in ui.input(|i| i.raw.dropped_files.clone()) {
                 {
                     let path = file.path();
@@ -765,6 +766,10 @@ impl Studio {
                     }) {
                         self.open(path, false)?
                     } else if !self.doc.scene().is_null() {
+                        if assets::batch::audio(path) {
+                            sounds.push(path.to_owned());
+                            continue;
+                        }
                         if import::advanced(path) {
                             imports.push(path.to_owned());
                             continue;
@@ -777,9 +782,19 @@ impl Studio {
                     }
                 }
             }
+            if !sounds.is_empty() {
+                let scope = e::Id::unique(("asset-manager", self.doc.asset_path()));
+                assets::batch::dropped(ui, scope, sounds)?;
+                self.workspace.request(PanelId::Assets);
+            }
             if !imports.is_empty() {
                 self.begin_import(imports, false);
             }
+        }
+        if !self.doc.p.is_null() {
+            let scope = e::Id::unique(("asset-manager", self.doc.asset_path()));
+            assets::batch::preview(ui, scope, &mut self.doc, &mut self.status);
+            inspector::poll_still(ui, &mut self.doc, &mut self.status)?;
         }
         let overlay_active = self.import_screenplay.is_some()
             || self.models.show(ui, &mut self.doc)

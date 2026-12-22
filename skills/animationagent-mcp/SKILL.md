@@ -1,6 +1,6 @@
 ---
 name: animationagent-mcp
-description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预览修改、检查动画质量、编辑轨道及另存素材副本。
+description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预览修改、检查成片和动画质量、编排视频、编辑轨道及另存素材副本。
 ---
 
 # 连接并编辑动画工程
@@ -44,3 +44,25 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
   `{"scene":"s1","revision":"工程版本","scene_revision":"场景版本","op":"insert_scene","asset":"v1","videoClip":{"sourceInMs":500,"sourceOutMs":3500,"audioEnabled":true}}`。插播从零开始，`videoClip:{}` 使用默认值。预览生成的 ID 是临时的，后续读取使用提交返回的 `scene` 和 `object`。
 
 入出点使用源毫秒，起点和淡入淡出使用场景毫秒。倍速 0.25–4，音量 0–2，结束模式 `hide|hold|loop`。裁剪为 `left/top/right/bottom` 各边比例，对边之和不超过 0.99。缩短片段时同步检查淡入淡出是否超过新时长。
+
+## 成片检查（导出前）
+
+桌面入口「文件 → 导出 → 成片检查（当前场景）」。检查整集时用 `list_scenes` 枚举，逐场景调用 `read_scene`，再用它的 **场景版本** 调用 `check_final_cut`。不要传 `inspect_video_clips.revision`（工程版本）。示例请求参数：
+
+```json
+{"scene":"s1","revision":"场景版本"}
+```
+
+- 先看 `project_checks`：编辑器会检查工程引用及本地文件；单场景 Agent 不读本地文件。按 `issues[].location`、`object` 或 `time_ms` 定位问题。`ok` 只表示无确定错误，`truncated` 表示问题未列全。
+- 例如 `missing_asset` 先修复源文件引用；`video_cut_short` 先确认是否有意截断；`video_silent` 核对是否希望保留原声。九点布局和语速仅供复核。修改后重读版本再检查，报告逐场景的错误和提示，不把抽样当作成片通过。
+- 在入点、转场前后、尾帧用 `render_scene_frame` 复核。检查不解码音视频，不保证无黑帧、爆音或音画偏移，交付前播放导出文件。
+
+## 内置 Agent：两段视频顺接
+
+用户指令示例：「把片头 0.5–2.5 秒按 2 倍速放在开头，随后接 2 秒正片，片头静音，正片淡入 100 毫秒。」先从场景快照确认两个对象、可用源区间和场景长度至少 3000 ms。片头占 `(2500-500)/2 = 1000` ms。下面是内部 `preview_video_edits` 的参数；核对差异后经授权以同参调用 `apply_video_edits`，同一对象只列一次：
+
+```json
+{"scene":"s1","revision":"场景版本","edits":[{"object":"intro","videoClip":{"sourceInMs":500,"sourceOutMs":2500,"playbackRate":2,"startMs":0,"endMode":"hide","audioEnabled":false}},{"object":"main","videoClip":{"sourceInMs":0,"sourceOutMs":2000,"playbackRate":1,"startMs":1000,"fadeInMs":100,"endMode":"hide"}}]}
+```
+
+这两个批量工具仅供内置单场景 Agent，不是外部 MCP 工具。若没有内联视频时长或已知 `videoClip.sourceOutMs`，不要猜测；改走编辑器 `inspect_video_clips`。外部客户端按上文逐对象预览、提交，每次提交后刷新双版本，不能把多次写入说成一个原子操作。
