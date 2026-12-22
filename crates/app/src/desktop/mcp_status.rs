@@ -361,6 +361,7 @@ impl Studio {
                         && !ui.input(|i| i.pointer.any_down()),
                     "请先保存工程并结束编辑"
                 );
+                recovery::before_agent(&self.doc, "MCP 工程修改前")?;
                 let (value, next) =
                     crate::mcp::commit_project(&self.doc.path, Some(&self.doc.p), name, args)?;
                 self.stop();
@@ -395,6 +396,7 @@ impl Studio {
                     ensure!(!self.doc.import_only, "请先将导入的工程保存为 .aaproj");
                     let before = before.clone();
                     let changes = [(before, after.clone())];
+                    recovery::before_agent(&self.doc, "MCP 场景修改前")?;
                     commit(&self.doc.path, &changes)?;
                     self.doc.accepted(&changes)?;
                     self.stop();

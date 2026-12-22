@@ -488,11 +488,28 @@ impl Studio {
                 )
             })
             .collect::<Vec<_>>();
+        ui.separator();
+        inspector::check(ui, ep, "aaAutoDuck", "说话时自动压低配乐", false);
+        if ep["aaAutoDuck"] == true {
+            ui.push_id("episode_duck", |ui| duck_controls(ui, ep));
+        }
+        ui.weak("按实际配音触发，停顿后恢复。每条配乐可独立设置，不影响音效和视频原声。");
+        let default_profile = media::DuckProfile::read(ep);
+        let enabled = ep["aaAutoDuck"] == true;
         if let Some(tracks) = ep.get_mut("bgmTracks").and_then(V::as_array_mut) {
             let mut remove = None;
             for (i, t) in tracks.iter_mut().enumerate() {
                 ui.push_id(i, |ui| {
-                    ui.collapsing(format!("配乐 {}", i + 1), |ui| {
+                    let name = sounds.iter().find(|(id, _)| t["assetId"] == *id)
+                        .map_or("未选择", |(_, name)| name.as_str());
+                    let mode = match t["aaAutoDuck"].as_bool() {
+                        Some(true) => "独立闪避",
+                        Some(false) => "不闪避",
+                        None if enabled => "跟随闪避",
+                        None => "跟随分集",
+                    };
+                    e::CollapsingHeader::new(format!("配乐 {} · {name} · {mode}", i + 1))
+                        .id_salt("bgm_track").show(ui, |ui| {
                         let pairs = sounds
                             .iter()
                             .map(|(a, b)| (a.as_str(), b.as_str()))
@@ -500,6 +517,7 @@ impl Studio {
                         inspector::choice(ui, t, "assetId", "音频", &pairs);
                         inspector::num(ui, t, "volume", "音量", 1., 0., 1., 0.01);
                         inspector::check(ui, t, "loop", "循环", false);
+                        track_duck(ui, t, default_profile, enabled);
                         for (key, label) in [("fadeIn", "淡入 秒"), ("fadeOut", "淡出 秒")] {
                             inspector::num(ui, t, key, label, 0., 0., 300., 0.1);
                         }
@@ -543,11 +561,101 @@ impl Studio {
     }
 }
 
+fn duck_controls(ui: &mut Ui, target: &mut V) {
+    let mut profile = media::DuckProfile::read(target);
+    let before = profile;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("闪避预设");
+        for (name, preset) in media::DuckProfile::PRESETS {
+            ui.selectable_value(&mut profile, preset, name);
+        }
+    });
+    let mut percent = profile.keep * 100.;
+    if ui
+        .add(
+            e::Slider::new(&mut percent, 0.0..=100.)
+                .text("配乐保留")
+                .suffix("%"),
+        )
+        .changed()
+    {
+        profile.keep = percent / 100.;
+    }
+    ui.add(
+        e::Slider::new(&mut profile.attack_ms, 0.0..=500.)
+            .text("提前压低")
+            .suffix(" ms"),
+    );
+    ui.add(
+        e::Slider::new(&mut profile.release_ms, 0.0..=2000.)
+            .text("恢复用时")
+            .suffix(" ms"),
+    );
+    if profile != before {
+        profile.write(target);
+    }
+}
+
+fn track_duck(ui: &mut Ui, track: &mut V, default: media::DuckProfile, enabled: bool) {
+    let before = track["aaAutoDuck"].as_bool();
+    let mut mode = before;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("闪避");
+        ui.selectable_value(&mut mode, None, "跟随分集");
+        ui.selectable_value(&mut mode, Some(true), "独立");
+        ui.selectable_value(&mut mode, Some(false), "关闭");
+    });
+    if mode != before {
+        set_track_duck(track, mode, default);
+    }
+    match mode {
+        Some(true) => duck_controls(ui, track),
+        None if enabled => {
+            ui.weak(format!(
+                "分集：保留 {:.0}% · 提前 {} ms · 恢复 {} ms",
+                default.keep * 100.,
+                default.attack_ms,
+                default.release_ms
+            ));
+        }
+        None => {
+            ui.weak("分集闪避已关闭");
+        }
+        Some(false) => {}
+    }
+}
+
+fn set_track_duck(track: &mut V, mode: Option<bool>, default: media::DuckProfile) {
+    match mode {
+        // Keep the last independent settings when temporarily bypassed.
+        Some(true) if track["aaDuckGain"].is_null() => default.write(track),
+        Some(active) => track["aaAutoDuck"] = json!(active),
+        None => {
+            if let Some(fields) = track.as_object_mut() {
+                fields.remove("aaAutoDuck");
+            }
+        }
+    }
+}
+
+#[test]
+fn duck_mode_switch_restores_independent_settings() {
+    let mut track = json!({"volume":0.5});
+    let first = media::DuckProfile::PRESETS[0].1;
+    let other = media::DuckProfile::PRESETS[2].1;
+    set_track_duck(&mut track, Some(true), first);
+    assert_eq!(media::DuckProfile::read(&track), first);
+    other.write(&mut track);
+    set_track_duck(&mut track, Some(false), first);
+    assert_eq!(track["aaAutoDuck"], false);
+    set_track_duck(&mut track, None, first);
+    assert!(track.get("aaAutoDuck").is_none());
+    set_track_duck(&mut track, Some(true), first);
+    assert_eq!(track["aaAutoDuck"], true);
+    assert_eq!(media::DuckProfile::read(&track), other);
+    assert_eq!(track["volume"], json!(0.5));
+}
+
 fn confirm_remove(count: usize) -> bool {
-    rfd::MessageDialog::new()
-        .set_title("移除素材")
-        .set_description(format!("移除 {count} 项？磁盘文件不会删除。"))
-        .set_buttons(rfd::MessageButtons::OkCancel)
-        .show()
-        == rfd::MessageDialogResult::Ok
+    crate::dialog::confirm("移除素材", format!("移除 {count} 项？磁盘文件不会删除。"))
 }

@@ -274,13 +274,13 @@ impl Chat {
             let mut on=self.store.enabled;
             if ui.add_enabled(!locked && self.store.path.is_some(),e::Checkbox::new(&mut on,"本机保存会话")).on_hover_text("按工程路径以未加密 SQLite 保存历史、思考、工具记录和用量。关闭会删除本地存档，保留当前窗口内容。").changed(){
                 if on {self.store.enabled=true;self.persist();}
-                else if rfd::MessageDialog::new().set_title("关闭本机保存").set_description("删除本工程的本地会话存档？当前窗口的对话仍会保留。").set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok && let Err(err)=self.disable(){self.store.error=err.to_string();}
+                else if crate::dialog::confirm("关闭本机保存", "删除本工程的本地会话存档？当前窗口的对话仍会保留。") && let Err(err)=self.disable(){self.store.error=err.to_string();}
             }
             let u=&self.sessions[self.active].usage;
             let cache=if u.cache_reports==0{"未上报".into()}else{format!("{}（{} 次有缓存明细）",u.cached,u.cache_reports)};
             let last=if u.requests==u.unknown{"未知".into()}else{u.last_input.to_string()};
             ui.add(e::Label::new(u.label()).truncate()).on_hover_text(format!("当前会话 · 服务端已上报 {} 次，未上报 {} 次\n输入 {} · 输出 {} · 总计 {}\n缓存命中（已含在输入中）：{}\n最近上报的输入：{} / 上限 {}\n旧版混合统计已排除 {} 次。中断的请求可能未计入。",u.requests-u.unknown,u.unknown,u.input,u.output,u.total,cache,last,self.cfg.limit,u.legacy));
-            if ui.add_enabled(!locked,e::Button::new("清空").frame(false)).clicked() && rfd::MessageDialog::new().set_title("清空当前对话").set_description("删除当前对话历史及其用量？不撤销工程修改。").set_buttons(rfd::MessageButtons::OkCancel).show()==rfd::MessageDialogResult::Ok {
+            if ui.add_enabled(!locked,e::Button::new("清空").frame(false)).clicked() && crate::dialog::confirm("清空当前对话", "删除当前对话历史及其用量？不撤销工程修改。") {
                 self.sessions.remove(self.active);if self.sessions.is_empty(){self.sessions.push(Session::default());}self.active=self.active.min(self.sessions.len()-1);self.persist();
             }
         });

@@ -9,6 +9,11 @@ use std::{ffi::c_void, path::Path};
 mod abi;
 
 #[cfg(not(test))]
+pub(super) fn preflight() -> Result<()> {
+    entry().map(|_| ())
+}
+
+#[cfg(not(test))]
 fn entry() -> Result<abi::Decode> {
     use std::sync::OnceLock;
     struct Decoder {

@@ -1,6 +1,6 @@
 mod cutout;
-mod runtimes;
 pub(super) mod recording;
+mod runtimes;
 use crate::ai::{Model, Provider, catalog};
 use crate::api::{PLATFORMS, Profile, Settings};
 use egui::{Color32, Ui};
@@ -26,9 +26,9 @@ pub(crate) struct Center {
     draft: Option<Profile>,
     editing: String,
     apis: bool,
-    runtimes:runtimes::Page,
-    stage:Arc<std::sync::Mutex<String>>,
-    cancel:Arc<std::sync::atomic::AtomicBool>,
+    runtimes: runtimes::Page,
+    stage: Arc<std::sync::Mutex<String>>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     url: String,
     wav: Option<std::path::PathBuf>,
     transcript: String,
@@ -87,18 +87,23 @@ impl Center {
             ui.add(egui::DragValue::new(voice).prefix("默认音色 ID "));
         }
     }
-    pub fn show(&mut self, ui: &Ui, doc: &mut super::Document) -> bool {
-        if !self.open {
-            return false;
-        }
-        if self.entries.is_none() {
-            match catalog() {
-                Ok(list) => self.entries = Some(list),
-                Err(e) => self.message = e.to_string(),
-            }
+    pub(super) fn poll_tasks(&mut self, ui: &Ui, tray: &super::tray::Tray) {
+        if self.task.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.task.as_ref().is_some_and(|t| t.handle.is_finished()) {
-            self.message = match self.task.take().unwrap().handle.join() {
+            let result = self.task.take().unwrap().handle.join();
+            let ok = matches!(result, Ok(Ok(())));
+            tray.send(
+                if ok {
+                    "模型安装完成，校验通过。"
+                } else {
+                    "模型安装未完成，请查看模型中心。"
+                },
+                !ok,
+            );
+            self.message = match result {
                 Ok(Ok(())) => "SHA256 校验通过，模型可用".into(),
                 Ok(Err(e)) => format!("{e:#}"),
                 Err(_) => "安装线程异常".into(),
@@ -106,7 +111,17 @@ impl Center {
         }
         if let Some(task) = &self.matte {
             if task.is_finished() {
-                self.message = match self.matte.take().unwrap().join() {
+                let result = self.matte.take().unwrap().join();
+                let ok = matches!(result, Ok(Ok(_)));
+                tray.send(
+                    if ok {
+                        "本地抠图完成。"
+                    } else {
+                        "本地抠图失败。"
+                    },
+                    !ok,
+                );
+                self.message = match result {
                     Ok(Ok(msg)) => msg,
                     Ok(Err(e)) => format!("抠图失败：{e:#}"),
                     Err(_) => "抠图线程中断".into(),
@@ -115,6 +130,17 @@ impl Center {
                 self.message = format!("本地抠图：{}…", self.stage.lock().unwrap());
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(150));
+            }
+        }
+    }
+    pub fn show(&mut self, ui: &Ui, doc: &mut super::Document) -> bool {
+        if !self.open {
+            return false;
+        }
+        if self.entries.is_none() {
+            match catalog() {
+                Ok(list) => self.entries = Some(list),
+                Err(e) => self.message = e.to_string(),
             }
         }
         let modal = egui::Modal::new(egui::Id::unique("ai-center"))
@@ -394,18 +420,14 @@ impl Center {
                 p,
                 &format!("{} 段台词及配音参数，音色：{}", g.lines.len(), p.voice),
             ),
-            Provider::Http if !matches!(self.provider, Provider::Http) => {
-                rfd::MessageDialog::new()
-                    .set_title("确认人物 HTTP 配音")
-                    .set_description(format!(
-                        "人物设置将覆盖全局服务，发送 {} 段台词至 {}。继续吗？",
-                        g.lines.len(),
-                        endpoint
-                    ))
-                    .set_buttons(rfd::MessageButtons::OkCancel)
-                    .show()
-                    == rfd::MessageDialogResult::Ok
-            }
+            Provider::Http if !matches!(self.provider, Provider::Http) => crate::dialog::confirm(
+                "确认人物 HTTP 配音",
+                format!(
+                    "人物设置将覆盖全局服务，发送 {} 段台词至 {}。继续吗？",
+                    g.lines.len(),
+                    endpoint
+                ),
+            ),
             _ => true,
         })
     }
@@ -891,15 +913,13 @@ impl Center {
     }
 }
 fn confirm_api(p: &Profile, what: &str) -> bool {
-    rfd::MessageDialog::new()
-        .set_title("确认调用第三方 API")
-        .set_description(format!(
+    crate::dialog::confirm(
+        "确认调用第三方 API",
+        format!(
             "服务：{}\n地址：{}\n模型：{}\n发送：{}\n服务商可能收费，具体费用未知。继续吗？",
             p.name, p.base, p.model, what
-        ))
-        .set_buttons(rfd::MessageButtons::OkCancel)
-        .show()
-        == rfd::MessageDialogResult::Ok
+        ),
+    )
 }
 
 #[cfg(test)]

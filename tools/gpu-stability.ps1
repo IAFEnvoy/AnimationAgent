@@ -8,7 +8,7 @@ if (!$TestExe) {
 $start = Get-Date
 $out = New-Item -ItemType Directory -Path (Join-Path $dir ('gpu-check-' + $start.ToString('yyyyMMdd-HHmmss')))
 Get-CimInstance Win32_VideoController | Select-Object Name,DriverVersion | Out-File "$out/driver.txt"
-$filters = @('tests::render::','render::preview::tests::','render::stage::','feedback::composite::cases::real_png')
+$filters = @('tests::render::','render::preview::tests::','render::stage::','feedback::composite::cases::real_png','storyboard::tests::gpu_poster','render::offscreen::tests::','gpu_nested_mask','psd::tests::blend_keys')
 $failed = $false
 for ($i=0; $i -le $Rounds; $i++) {
     $n = if ($i) {8} else {1}

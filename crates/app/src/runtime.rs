@@ -2,6 +2,7 @@ mod ai;
 mod api;
 mod automation;
 mod desktop;
+pub mod dialog;
 mod effects;
 mod engine;
 mod project;

@@ -314,3 +314,33 @@ fn plugin_scene_conflict_keeps_each_pinned_configuration() -> Result<()> {
     assert_eq!(t.local.scene(), &old);
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires interactive Windows desktop; run tools/merge-dialog-smoke.py"]
+fn native_conflict_choices() -> Result<()> {
+    let mut t = pair()?;
+    for (doc, title) in [(&mut t.local, "LOCAL_AA"), (&mut t.peer, "PEER_AA")] {
+        for scene in doc.p["episodes"][0]["scenes"].as_array_mut().unwrap() {
+            scene["title"] = json!(title);
+        }
+    }
+    t.send()?;
+    let before = fs::read(&t.local.path)?;
+    let original = t.local.p.clone();
+    let choose = crate::desktop::choose_conflict;
+    // First pass: accept incoming, then cancel. Neither scene may be committed.
+    let error = apply(&mut t.local, &t.pack, None, choose).err().unwrap();
+    assert!(error.to_string().contains("取消"));
+    assert_eq!(before, fs::read(&t.local.path)?);
+    assert_eq!(original, t.local.p);
+    let report = apply(&mut t.local, &t.pack, None, choose)?;
+    assert_eq!(report.conflicts, 2);
+    let scenes = &t.local.p["episodes"][0]["scenes"];
+    assert_eq!(scenes[0]["title"], "LOCAL_AA");
+    assert_eq!(scenes[1]["title"], "PEER_AA");
+    assert_eq!(load(&t.local.path)?, t.local.p);
+    t.local.history(false)?;
+    assert_eq!(original, t.local.p);
+    Ok(())
+}

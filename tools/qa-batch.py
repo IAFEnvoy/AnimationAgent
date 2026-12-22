@@ -13,7 +13,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 REL = ROOT / 'target/release'
 GPU = ['tests::render::', 'render::preview::tests::', 'render::stage::',
-       'feedback::composite::cases::real_png']
+       'feedback::composite::cases::real_png', 'storyboard::tests::gpu_poster',
+       'render::offscreen::tests::']
 VIDEO = ['desktop::timeline_panel::video::', 'desktop::timeline_panel::viewport::',
          'desktop::canvas::selection::', 'tests::transforms::', 'render::video::',
          'engine::media::audit_tests::video_', 'preserve_pitch_slow_motion',
@@ -77,7 +78,7 @@ def main():
     ok = probe('drivers', 'Get-CimInstance Win32_VideoController | fl Name,DriverVersion; '
                '(Get-Item "$env:SystemRoot/System32/vulkan-1.dll").VersionInfo.FileVersion')
     for i, n in enumerate((1, 4, 4, 4)):
-        if not run(f'gpu-{i}-t{n}', [exe, *GPU, f'--test-threads={n}'], 40 if i == 0 else 25, 19):
+        if not run(f'gpu-{i}-t{n}', [exe, *GPU, f'--test-threads={n}'], 40 if i == 0 else 25, 21):
             ok = False
             break
     time.sleep(2)
@@ -97,4 +98,3 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
-

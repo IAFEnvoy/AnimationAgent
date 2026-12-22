@@ -18,11 +18,13 @@ enum Pending {
         preset: V,
         overrides: HashMap<String, String>,
     },
+    Linked(expression::Link, V),
     SavePreset(V),
 }
 #[derive(Clone)]
 struct State {
     draft: Draft,
+    link: expression::Link,
     animation: String,
     ruler: Ruler,
     pending: Option<Pending>,
@@ -212,6 +214,7 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
                 ui.ctx(),
                 State {
                     draft,
+                    link: Default::default(),
                     animation,
                     ruler: Ruler::default(),
                     pending: None,
@@ -296,6 +299,7 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
         ui.strong("快捷动作");
         ui.weak("应用到当前对象");
     });
+    s.link.picker(ui, &objects, &root, &d.p["expressions"]);
     ui.add_space(3.0);
     ui.scope(|ui| {
         const GAP: f32 = 6.0;
@@ -331,17 +335,28 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
                         ))
                         .clicked()
                     {
-                        if !presets::collisions(&s.draft.data.owner, "animations", name).is_empty()
+                        let animation =
+                            match s.link.bind(&objects, &root, &d.p["expressions"], item) {
+                                Ok(a) => a,
+                                Err(err) => {
+                                    s.notice = err.to_string();
+                                    continue;
+                                }
+                            };
+                        let name = st(&animation, "name").to_owned();
+                        if !presets::collisions(&s.draft.data.owner, "animations", &name).is_empty()
                         {
-                            s.pending = Some(Pending::Map {
-                                preset: item.clone(),
-                                overrides: HashMap::new(),
+                            s.pending = Some(if s.link.active() {
+                                Pending::Linked(s.link.clone(), animation)
+                            } else {
+                                Pending::Map {
+                                    preset: item.clone(),
+                                    overrides: HashMap::new(),
+                                }
                             });
                             continue;
                         }
-                        match bind(&objects, &root, item)
-                            .and_then(|a| presets::install(&mut s.draft.data.owner, a, false))
-                        {
+                        match presets::install(&mut s.draft.data.owner, animation, false) {
                             Ok(key) => {
                                 s.select_animation(key);
                                 s.pending = None;
@@ -393,7 +408,7 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
             }
         }
     });
-    pending(ui, &mut s, &objects, &targets);
+    pending(ui, &mut s, &objects, &targets, &d.p["expressions"]);
     if ui.button("＋ 新建动画").clicked() {
         let o = &mut s.draft.data.owner;
         let a = definition(
@@ -484,7 +499,7 @@ pub fn panel(ui: &mut Ui, d: &mut Document, path: &mut Option<PathEditor>) -> Re
                 }
             });
             ui.weak("轨道与关键帧操作位于底部动画时间轴");
-            track_panel(ui, a, &mut s.ruler, &targets, &objects, &root, &key);
+            track_panel(ui, a, &mut s.ruler, &targets, &objects, &root, &key,&d.p["expressions"]);
             Ok(())
         })
         .inner?;
@@ -705,7 +720,7 @@ fn publish(ui: &Ui, path: &mut Option<PathEditor>, s: &State, enable: bool) {
     }
 }
 
-fn pending(ui: &mut Ui, s: &mut State, objects: &[V], targets: &[(&str, &str)]) {
+fn pending(ui: &mut Ui, s: &mut State, objects: &[V], targets: &[(&str, &str)], catalog: &V) {
     let Some(mut pending) = s.pending.take() else {
         return;
     };
@@ -797,6 +812,31 @@ fn pending(ui: &mut Ui, s: &mut State, objects: &[V], targets: &[(&str, &str)]) 
                     match presets::bind_mapped(objects, &s.draft.owner, preset, overrides)
                         .and_then(|a| presets::install(&mut s.draft.data.owner, a, n == 1))
                     {
+                        Ok(key) => {
+                            s.select_animation(key);
+                            s.ruler = Ruler::default();
+                            done = true;
+                        }
+                        Err(err) => s.notice = err.to_string(),
+                    }
+                }
+            }
+            Pending::Linked(link, animation) => {
+                let name = st(animation, "name");
+                let count = presets::collisions(&s.draft.data.owner, "animations", name).len();
+                ui.label(format!("联动动画「{name}」已有同名动画。"));
+                if count != 1 {
+                    ui.weak("同名动画已变化，请取消后重新选择。");
+                }
+                if ui
+                    .add_enabled(count == 1, e::Button::new("确认覆盖同名动画"))
+                    .clicked()
+                {
+                    match link
+                        .validate(objects, &s.draft.owner, catalog)
+                        .and_then(|_| {
+                            presets::install(&mut s.draft.data.owner, animation.clone(), true)
+                        }) {
                         Ok(key) => {
                             s.select_animation(key);
                             s.ruler = Ruler::default();
@@ -954,6 +994,7 @@ fn track_panel(
     objects: &[V],
     root: &str,
     key: &str,
+    catalog: &V,
 ) {
     ui.horizontal_wrapped(|ui| {
         for (kind,label) in [("transform","变换"),("visibility","透明度"),("frame_sequence","序列帧"),("effect","特效")] {
@@ -998,6 +1039,7 @@ fn track_panel(
         };
         let prev = times(t);
         edit_track(ui, t, targets, objects, (root, key, j));
+        expression::edit_asset(ui, t, objects, root, catalog);
         if prev != times(t) {
             r.clear_keys();
         }

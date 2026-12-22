@@ -32,7 +32,7 @@ python -X utf8 tools/video-overlays-smoke.py (Get-Command ffmpeg.exe).Source
 - **人物**：[模型工作台](../crates/app/src/desktop/library/character.rs)支持草稿、封面及跨人物复制。应用前检查匹配和跳过报告；不回写已上场实例。外部人物配置支持 ver2+。在[表情面板](../crates/app/src/desktop/library/expression.rs)按住测试说话，或为本场对白筛选缩略图。音色试听不会写入工程；第三方服务可能收费。
 - **动画**：[多轨编辑](../crates/app/src/desktop/motion/panel.rs)提供独立草稿、标尺焦点快捷键、多选删除、预设映射及轨道子集预览。[舞台路径](../crates/app/src/desktop/workbench.rs)只回写当前已有关键帧的位移，旋转与缩放在轨道中编辑。跟随动作可开启平滑入场，结束后保持最后位置。
 - **声音与导出**：预览混音在后台准备，检查缺音后可选择继续。[导出监视器](../crates/app/src/desktop/export_tools.rs)支持进度、取消和仅重试未完成项。取消在下一检查点生效，不中断单次 GPU 调用；ETA 不含准备与封装。已完成文件保留，目标冲突不覆盖。
-- **MCP**：先 `read_scene` 获取 revision，再用 `apply_track_edits` 编辑本地轨道，或用 `preview_scene` 请求 `mode=performance`、`time_ms` 与 `include_frame=true`。返回 `frame.data` 为 Base64 布局 PNG，并非素材合成画面。素材端 `read_source` 可按当前文档、版本及帧号请求实际帧图。另可使用 [render_scene_frame 和 render_scene_contact_sheet](native-extensions.md) 获取合成图，使用 inspect_animation 和 apply_shared_track_edits 修改受支持的共享轨道。仍不写 XFL 关键帧。
+- **MCP**：先 `read_scene` 获取 revision，再用 `apply_track_edits` 编辑本地轨道，或用 `preview_scene` 请求 `mode=performance`、`time_ms` 与 `include_frame=true`。返回 `frame.data` 为 Base64 布局 PNG，并非素材合成画面。素材端 `read_source` 可按当前文档、版本及帧号请求实际帧图。另可使用 [render_scene_frame 和 render_scene_contact_sheet](native-extensions.md) 获取合成图，使用 inspect_animation 和 apply_shared_track_edits 修改受支持的共享轨道。XFL 普通图层可在内存中编辑关键帧，另存为新 .anicraft 副本，不回写原文件。
 
 ## 自定义标签与专用工作台
 

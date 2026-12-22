@@ -21,26 +21,23 @@ fn main() -> Result<()> {
         );
     }
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    #[cfg(all(windows, not(debug_assertions)))]
+    #[cfg(windows)]
     let desktop = match args.first().map(String::as_str) {
         None | Some("desktop" | "desktop-http" | "import-screenplay") => true,
         Some("mcp-http") => false,
         Some(_) => {
+            #[cfg(not(debug_assertions))]
             attach_cli_console();
             false
         }
     };
     let result = aa_core::run(args);
-    #[cfg(all(windows, not(debug_assertions)))]
+    #[cfg(windows)]
     if desktop
         && std::env::var_os("ANIMATION_AGENT_SMOKE").is_none()
         && let Err(error) = &result
     {
-        rfd::MessageDialog::new()
-            .set_title("AnimationAgent 无法启动")
-            .set_description(format!("{error:#}"))
-            .set_level(rfd::MessageLevel::Error)
-            .show();
+        aa_core::dialog::error("AnimationAgent 无法启动", format!("{error:#}"));
     }
     result
 }

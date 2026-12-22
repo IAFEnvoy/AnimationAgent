@@ -1,6 +1,9 @@
 //! Lower XFL timelines into editable native composites and relative animation tracks.
+mod appearance;
+pub(super) mod audio;
 mod morph;
 mod shape;
+mod text;
 mod tween;
 use super::*;
 use crate::{
@@ -65,6 +68,7 @@ pub struct Stage {
     pub notes: BTreeSet<String>,
     pub scene: V,
     pub(super) assets: Batch,
+    pub(super) sounds: Vec<Pic>,
 }
 impl Stage {
     pub fn exportable(&self) -> bool {
@@ -138,6 +142,7 @@ impl Batch {
             }
             scenes.push(scene);
         }
+        let sounds = audio::prepare(&selected, &mut scenes, d)?;
         let base = arr(&d.p["assets"], "props").len();
         if !assets.items.is_empty() {
             assets.commit(d, "prop", false, 10.)?;
@@ -145,6 +150,9 @@ impl Batch {
         if settings {
             d.p["meta"]["resolution"] = json!({"w":first.width as u32,"h":first.height as u32});
             d.p["meta"]["fps"] = json!(first.fps);
+        }
+        for sound in sounds {
+            push(&mut d.p["assets"], "sounds", sound);
         }
         let ep = d.ep;
         let idx = arr(&d.p["episodes"][ep], "scenes").len();
@@ -162,11 +170,13 @@ impl Batch {
     }
 }
 struct Builder<'a> {
+    font_aliases: &'a HashMap<String, String>,
     symbols: &'a HashMap<String, Node<'a>>,
     pics: &'a HashMap<String, Pic>,
     indices: HashMap<String, usize>,
     objects: Vec<V>,
     stage: Stage,
+    missing: [usize; 2],
     stack: Vec<String>,
     budget: usize,
 }
@@ -201,6 +211,7 @@ pub(super) fn build<'a>(
         "舞台尺寸无效"
     );
     let mut out = vec![];
+    let font_aliases = text::aliases(root);
     let mut derived = 0;
     let mut budget = 65536;
     for t in timelines
@@ -215,12 +226,14 @@ pub(super) fn build<'a>(
         scene["script"] =
             json!([{"type":"action","id":uid(),"duration":frames as f32*1000./fps,"actions":[]}]);
         let mut b = Builder {
+            font_aliases: &font_aliases,
             symbols: &symbols,
             pics,
             indices: HashMap::new(),
             objects: vec![],
             stack: vec![],
             budget,
+            missing: [0; 2],
             stage: Stage {
                 selected: true,
                 title,
@@ -230,6 +243,7 @@ pub(super) fn build<'a>(
                 height: h,
                 scene,
                 assets: Batch::default(),
+                sounds: vec![],
                 notes: BTreeSet::new(),
             },
         };
@@ -248,6 +262,11 @@ pub(super) fn build<'a>(
         bg["height"] = json!(h);
         b.attach(&mut setup, bg)?;
         b.timeline(t, &mut setup, &[])?;
+        for (kind, count) in ["位图", "元件"].into_iter().zip(b.missing) {
+            if count > 0 {
+                b.warn(&format!("缺失{kind}，已跳过对应实例 {count} 个"));
+            }
+        }
         budget = b.budget;
         setup["objects"] = V::Array(b.objects);
         setup["camera"] = b.stage.scene["setup"]["camera"].take();
@@ -343,8 +362,8 @@ impl<'a> Builder<'a> {
                 {
                     self.warn("未知补间类型按关键帧保持");
                 }
-                if frame.has_attribute("soundName") {
-                    self.warn("音轨未导入");
+                if !clock.is_empty() && frame.has_attribute("soundName") {
+                    self.warn("嵌套元件音轨未导入");
                 }
 
                 for (slot, el) in child(frame, "elements")
@@ -389,17 +408,10 @@ impl<'a> Builder<'a> {
             if typ == "mask" {
                 let mut found = false;
                 for mask in &mut self.objects[first_child..] {
-                    if mask["type"] == "composite" {
+                    // Inner masks keep their own targets. Their clipped descendants
+                    // form the outer union; text retains its glyph data after conversion.
+                    if matches!(st(mask, "type"), "composite" | "mask") {
                         continue;
-                    }
-                    if mask["type"] == "mask" {
-                        self.stage
-                            .notes
-                            .insert("遮罩元件内部的二次裁切暂不叠加".into());
-                        continue;
-                    }
-                    if mask["type"] == "text" {
-                        self.stage.notes.insert("文字遮罩按文字边界矩形近似".into());
                     }
                     found = true;
                     mask["type"] = json!("mask");
@@ -473,12 +485,13 @@ impl<'a> Builder<'a> {
             } else {
                 id
             });
+        let first_child = self.objects.len();
         let mut o = object("prop", name, 0., 0.);
         let mut center = [0., 0.];
         match el.tag_name().name() {
             "DOMBitmapInstance" => {
                 let Some(pic) = self.pics.get(id) else {
-                    self.warn("缺失位图，已跳过对应实例");
+                    self.missing[0] += 1;
                     return Ok(());
                 };
                 let [w, h] = pic.size;
@@ -494,7 +507,7 @@ impl<'a> Builder<'a> {
                     self.stack.join(" → ")
                 );
                 let Some(&timeline) = self.symbols.get(id) else {
-                    self.warn("缺失元件，已跳过对应实例");
+                    self.missing[1] += 1;
                     return Ok(());
                 };
                 o = object("composite", name, 0., 0.);
@@ -552,12 +565,6 @@ impl<'a> Builder<'a> {
             }
             "DOMStaticText" | "DOMDynamicText" | "DOMInputText" => {
                 o = object("text", name, 0., 0.);
-                o["content"] = json!(
-                    el.descendants()
-                        .filter(|t| t.has_tag_name("characters"))
-                        .filter_map(|t| t.text())
-                        .collect::<String>()
-                );
                 for k in ["width", "height"] {
                     o[k] = json!(num(el, k, 100.));
                 }
@@ -565,13 +572,7 @@ impl<'a> Builder<'a> {
                     num(el, "left", 0.) + n(&o, "width", 0.) / 2.,
                     num(el, "top", 0.) + n(&o, "height", 0.) / 2.,
                 ];
-                if let Some(style) = el.descendants().find(|t| t.has_tag_name("DOMTextAttrs")) {
-                    o["fontFamily"] = json!(style.attribute("face").unwrap_or("Microsoft YaHei"));
-                    o["fontSize"] = json!(num(style, "size", 16.));
-                    o["color"] = json!(style.attribute("fillColor").unwrap_or("#000000"));
-                    o["strokeThickness"] = json!(0);
-                }
-                self.warn("文本采用首段字形样式和本机字体");
+                self.text(el, &mut o)?;
             }
             "DOMRectangleObject" | "DOMOvalObject"
                 if keys.len() > 1
@@ -631,16 +632,9 @@ impl<'a> Builder<'a> {
         if el.attribute("blendMode") == Some("multiply") {
             o["blendMode"] = json!("multiply");
         }
-        if let Some(color) = child(el, "color").and_then(|n| child(n, "Color"))
-            && color.attributes().any(|a| !a.name().starts_with("alpha"))
-        {
-            self.warn("颜色变换仅保留透明度");
-        }
-        if child(el, "filters").is_some() {
-            self.warn("部分滤镜未映射");
-        }
         o["visible"] = json!(el.attribute("visible") != Some("false"));
         self.motion(&mut o, keys, total, center, clock)?;
+        self.appearance(&mut o, keys, first_child, clock)?;
         if o["aaFillAlpha"].is_number() {
             o["alpha"] = json!(n(&o, "alpha", 1.) * n(&o, "aaFillAlpha", 1.));
         }

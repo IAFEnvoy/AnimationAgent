@@ -31,7 +31,7 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
 
 ## 素材和委派
 
-- FLA 等源素材用 `mcp-source`，先 `read_source`，再按返回的 `document`、`revision` 和 `frame` 执行 `navigate_source` 或 `apply_source_edits`。使用最新版本调用 `save_source_copy`，回报新副本位置，不覆盖原件。
+- FLA 等源素材用 `mcp-source`，先 `read_source`，再按返回的 `document`、`revision` 和 `frame` 执行 `navigate_source` 或 `apply_source_edits`。关键帧先 `read_source(include_timeline=true)`，只改 `key_editable=true` 的独立普通层。以当前三项凭据传 `preview_frame` 和 `compare_edits` 预览前后 PNG；确认后把同批 `edits` 交给 `apply_source_edits`。可用 `insert_key`、`copy_key`、`key_transform`、`key_color`、`key_duration`。使用最新版本调用 `save_source_copy`，回报新副本位置，不覆盖原件。
 - `mcp-agent` 的 `delegate_scenes` 可能调用付费模型并外发内容，只在用户明确同意后使用。
 
 ## 视频剪辑与插播（仅编辑器 MCP）

@@ -28,7 +28,7 @@ EXT12：先 `inspect_character_model` 查人物与场景，再用 `apply_charact
 
 ## QA04
 
-EXT07：离屏渲染共享 wgpu Instance，串行创建适配器和设备，不共享各渲染器的 Device。Release 库测试编译后运行 [gpu-stability.ps1](../tools/gpu-stability.ps1)，默认单线程一轮、八线程五轮，输出驱动、各轮日志和 Windows 应用错误事件到 `target/gpu-check-*`。这是并发回归检查，不足以证明历史 Vulkan 崩溃根因已消除。
+EXT07：离屏渲染共享 wgpu Instance，串行创建适配器和设备，并发的默认离屏渲染器通过弱引用复用 Device/Queue，各自保留纹理和工程缓存。最后一个使用者退出后不常驻设备；桌面交换链及指定适配器的预览仍独立。Release 库测试编译后运行 [gpu-stability.ps1](../tools/gpu-stability.ps1)，默认单线程一轮、八线程五轮，输出驱动、各轮日志和 Windows 应用错误事件到 `target/gpu-check-*`。这是并发回归检查，不足以证明历史 Vulkan 崩溃根因已消除。
 
 ## 复验
 
@@ -36,4 +36,17 @@ EXT07：离屏渲染共享 wgpu Instance，串行创建适配器和设备，不�
 - 构建 Release 主程序和对应 DLL 后，运行 `python -B -X utf8 tools/extensions-smoke.py`（需要 Pillow、media 或完整 FFmpeg），覆盖导入、stdio 和 HTTP 合成、校验、共享编辑、人物和旧版本拒绝。
 - `python -B -X utf8 tools/agent-acceptance.py`：真实 Agent DLL、本机模拟服务，检查图片请求与历史隔离、提问续接、取消、场景隔离和重试。不验证第三方模型的看图能力。
 
-本轮实测：Release 库测试 399 通过、9 忽略，其中两项视频测试单独运行通过。Intel Arc 140T（32.0.101.8826）专项每轮 19 项，串行 1 轮及八线程 5 轮全部通过，未记录匹配的应用崩溃事件。两套 Python 验收脚本均通过。未逐项手测 GUI。
+此前实测：Release 库测试 399 通过、9 忽略，其中两项视频测试单独运行通过。Intel Arc 140T（32.0.101.8826）专项每轮 19 项，串行 1 轮及八线程 5 轮全部通过，未记录匹配的应用崩溃事件。两套 Python 验收脚本均通过。未逐项手测 GUI。
+
+## 五批扩展验收
+
+图片、组蒙版、富文本和声音的支持边界见[导入说明](imports.md)。矢量面板的「在曲线交点插入节点」只拆分曲线，不焊接轮廓；联动删除针对正向或反向重合边。文字遮罩按字形透明度裁切，嵌套遮罩取交集。
+
+### MCP 关键帧编辑
+
+1. 用 `read_source` 设置 `include_timeline=true`，检查 `key_editable`、`restriction` 和 `keyframes`，获取元素 ID。仅支持未锁定的独立普通层，不编辑补间、脚本、音轨或骨骼层。
+2. 同一工具传入 `document`、`revision`、当前 `frame`、目标 `preview_frame` 和 `compare_edits`。对比在隔离副本执行，返回 `frame_image`、`after_image`、`changed_pixels` 和 `applied=false`。
+3. 确认后用 `apply_source_edits` 提交。操作为 `insert_key`、`copy_key`、`key_transform`、`key_color`、`key_duration`。帧号从 0 开始，每批最多 128 项，不覆盖已有关键帧。版本过期拒绝提交，批内失败整体回滚。
+4. `save_source_copy` 只创建新 `.anicraft`，不改写 XFL/FLA。共享工程轨道和源素材编辑是两条不同路径。
+
+Release 两库共 565 通过、15 忽略。`python packaging/windows/keyframe_smoke.py` 通过真实 stdio 客户端比较合成 XFL，800 个像素变化，保存副本重开后与预览相同，原文件未变。`python tools/merge-dialog-smoke.py` 驱动 Windows 原生冲突框，验证保留本地、采用传入、取消整批不落盘和撤销。GPU 结果见[批量回归](qa-batch.md)。

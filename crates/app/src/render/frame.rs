@@ -94,6 +94,25 @@ fn vertices(item: &Item) -> u32 {
         _ => 6,
     }
 }
+fn blend_code(mode: &str) -> f32 {
+    match mode {
+        "multiply" => 1.,
+        "additive" => 2.,
+        "screen" => 3.,
+        "overlay" => 4.,
+        "hardLight" => 5.,
+        "softLight" => 6.,
+        "darken" => 7.,
+        "lighten" => 8.,
+        "difference" => 9.,
+        "exclusion" => 10.,
+        "linearDodge" => 11.,
+        "linearBurn" => 12.,
+        "colorDodge" => 13.,
+        "colorBurn" => 14.,
+        _ => 0.,
+    }
+}
 struct LayerPass {
     plugin: Option<plugins::EffectPass>,
     target: g::TextureView,
@@ -133,7 +152,7 @@ fn valid_mask_target<'a>(
         .unwrap_or(mask);
     let id = st(target, "id");
     !id.is_empty()
-        && !matches!(st(target, "type"), "light" | "audio" | "mask" | "camera")
+        && !matches!(st(target, "type"), "light" | "audio" | "camera")
         && container(source, map) == container(target, map)
         && !within(objects, mask, id)
         && !within(objects, target, st(mask, "id"))
@@ -261,10 +280,12 @@ impl Renderer {
         let mut next_history = HashMap::new();
         if root != self.root {
             self.videos = Default::default();
+            self.mask_cache = Default::default();
         }
         self.videos.begin_draw();
         if root != self.root || self.cache.len() > 192 {
             self.cache.clear();
+            self.vector_bytes = 0;
             self.hit_maps.clear();
             self.fills = Default::default();
             self.root = root.to_path_buf();
@@ -275,7 +296,9 @@ impl Renderer {
             .filter(|k| k.starts_with("vector:"))
             .count()
             > 12
+            || self.vector_bytes > 128 * 1024 * 1024
         {
+            self.vector_bytes = 0;
             self.cache.retain(|k, _| !k.starts_with("vector:"));
             self.hit_maps.retain(|k, _| !k.starts_with("vector:"));
         }
@@ -417,14 +440,26 @@ impl Renderer {
             });
         let mut masks = vec![[[0f32; 4]; 2]];
         let mut clip_pixels = Vec::new();
+        let mut block_count = 0usize;
+        let mut shared_offsets: HashMap<u64, (usize, Option<transform::AlphaMap>)> = HashMap::new();
         let mut clip_offsets = HashMap::new();
         let mut hit_masks = HashMap::new();
         // Resolve links once per evaluated frame. A later reparent can make a link valid again.
         let active_masks: Vec<_> = f
             .objects
             .iter()
-            .filter(|a| a["type"] == "mask" && a["visible"] != false && a["spawned"] != false)
+            .filter(|a| {
+                (a["type"] == "mask" || a["blendMode"] == "psdGroupMask")
+                    && a["visible"] != false
+                    && a["spawned"] != false
+            })
             .filter_map(|a| {
+                if a["blendMode"] == "psdGroupMask" {
+                    let parent = st(a, "parentId");
+                    let folder = *map.get(parent)?;
+                    return (folder["type"] == "composite")
+                        .then(|| (a, vec![(container(folder, &map), parent)]));
+                }
                 let targets: Vec<_> = arr(a, "targetIds")
                     .iter()
                     .filter_map(|id| {
@@ -437,10 +472,47 @@ impl Renderer {
                 (!targets.is_empty()).then_some((a, targets))
             })
             .collect();
+        // Only links to masks or their ancestors can contribute to a nested clip.
+        let inner_links: Vec<_> = active_masks
+            .iter()
+            .filter(|(a, targets)| {
+                a["type"] == "mask"
+                    && targets.iter().any(|(_, id)| {
+                        map.get(id)
+                            .is_some_and(|t| matches!(st(t, "type"), "mask" | "composite"))
+                    })
+            })
+            .cloned()
+            .collect();
+        let nested: HashMap<_, _> = active_masks
+            .iter()
+            .filter(|(a, _)| !inner_links.is_empty() && a["type"] == "mask")
+            .map(|(a, _)| {
+                (
+                    st(a, "id"),
+                    vector::Nested::build(a, &f.objects, &inner_links, &world),
+                )
+            })
+            .filter(|(_, tree)| tree.active())
+            .collect();
+        let plain = vector::Nested::default();
+        // Reserve coverage for each active mask within the 24M texel frame budget.
+        let count = active_masks
+            .iter()
+            .filter(|(a, _)| {
+                a["aaVector"].is_object()
+                    || a["content"].is_string()
+                    || nested.contains_key(st(a, "id"))
+                    || !st(a, "refId").is_empty()
+            })
+            .count()
+            .max(1);
+        let mask_edge = (23_000_000. / count as f32).sqrt().clamp(64., 2048.) as u32;
         for o in list {
             let kind = st(o, "type");
             if o["visible"] == false
                 || o["spawned"] == false
+                || o["blendMode"] == "psdGroupMask"
                 || (kind == "composite" && !isolated(o))
                 || matches!(kind, "audio" | "camera" | "mask" | "light")
             {
@@ -581,7 +653,7 @@ impl Renderer {
             } else if video.is_some() {
                 String::new()
             } else {
-                self.sprite(p, o, f)
+                self.sprite(p, o, f, m)
             };
             if composite.is_none() && video.is_none() && key.is_empty() && kind != "screen_effect" {
                 tint = rgb(st(o, "color"));
@@ -622,6 +694,7 @@ impl Renderer {
             let mut hit_clips = Vec::new();
             for group in groups.values() {
                 let mut parts = Vec::new();
+                let mut failed = false;
                 let header = masks.len();
                 masks.push([[0.; 4]; 2]);
                 for &a in group {
@@ -630,34 +703,69 @@ impl Renderer {
                         continue;
                     }
                     let inv = transform.inv();
-                    let kind = if a["aaVector"].is_object()
+                    let tree = nested.get(st(a, "id")).unwrap_or(&plain);
+                    let detailed =
+                        a["aaVector"].is_object() || a["content"].is_string() || tree.active();
+                    let kind = if detailed
+                        || a["blendMode"] == "psdGroupMask"
                         || (a["aaMaskGroup"].is_string() && !st(a, "refId").is_empty())
                     {
                         let id = st(a, "id");
                         let offset = if let Some(&offset) = clip_offsets.get(id) {
                             offset
                         } else {
-                            let Some(img) = vector::draw(a, 1024., root, p, &mut self.fills) else {
-                                self.warning = "遮罩纹理或位图素材缺失".into();
-                                continue;
+                            let size = if detailed {
+                                vector::projected(
+                                    transform,
+                                    [self.target.width(), self.target.height()],
+                                    mask_edge,
+                                )
+                            } else {
+                                [if a["blendMode"] == "psdGroupMask" {
+                                    mask_edge
+                                } else {
+                                    mask_edge.min(1024)
+                                }; 2]
                             };
-                            if clip_pixels.len() + img.len() / 96 + 2 > 1_000_000 {
-                                self.warning = "矢量遮罩超出单帧缓存上限".into();
-                                continue;
-                            }
-                            hit_masks.insert(id, transform::AlphaMap::from_image(&img));
-                            let offset = clip_pixels.len();
-                            clip_pixels
-                                .push([[img.width() as f32, img.height() as f32, 0., 0.], [0.; 4]]);
-                            // Store 24 coverage bytes per Clip using exact 24-bit integers.
-                            for chunk in img.as_raw().chunks(96) {
-                                let mut block = [[0f32; 4]; 2];
-                                for (i, rgba) in chunk.chunks_exact(4).enumerate() {
-                                    block[i / 12][i / 3 % 4] +=
-                                        ((rgba[3] as u32) << ((i % 3) * 8)) as f32;
+                            // Expression imports store their bitmap on defaultFrame,
+                            // unlike props and backgrounds with a top-level URL.
+                            let expression;
+                            let p = if a["blendMode"] == "psdGroupMask" && a["type"] == "expression"
+                            {
+                                expression = json!({"expressions":{(st(a,"refId")):asset(p,a)["defaultFrame"]}});
+                                &expression
+                            } else {
+                                p
+                            };
+                            let key = tree.cache_key(p, a, size);
+                            let (offset, hit) = if let Some(pair) = shared_offsets.get(&key) {
+                                pair.clone()
+                            } else {
+                                let Some(data) = self.mask_cache.get(
+                                    key,
+                                    a,
+                                    size,
+                                    root,
+                                    p,
+                                    &mut self.fills,
+                                    tree,
+                                ) else {
+                                    failed = true;
+                                    self.warning = "遮罩纹理缺失或嵌套裁切超出预算".into();
+                                    continue;
+                                };
+                                if block_count + data.blocks.len() > 1_000_000 {
+                                    failed = true;
+                                    self.warning = "矢量遮罩超出单帧缓存上限".into();
+                                    continue;
                                 }
-                                clip_pixels.push(block);
-                            }
+                                let pair = (block_count, data.hit.clone());
+                                block_count += data.blocks.len();
+                                clip_pixels.push(data.blocks.clone());
+                                shared_offsets.insert(key, pair.clone());
+                                pair
+                            };
+                            hit_masks.insert(id, hit);
                             clip_offsets.insert(id, offset);
                             offset
                         };
@@ -674,11 +782,11 @@ impl Renderer {
                     ));
                     masks.push([[inv.0, inv.1, inv.2, kind], [inv.3, inv.4, inv.5, 0.]]);
                 }
-                if !parts.is_empty() || group[0]["aaMaskGroup"].is_string() {
+                if failed || !parts.is_empty() || group[0]["aaMaskGroup"].is_string() {
                     hit_clips.push(parts);
                 }
                 let count = masks.len() - header - 1;
-                if count == 0 && !group[0]["aaMaskGroup"].is_string() {
+                if !failed && count == 0 && !group[0]["aaMaskGroup"].is_string() {
                     masks.pop();
                 } else {
                     masks[header][0][0] = count as f32;
@@ -734,8 +842,13 @@ impl Renderer {
                 } else {
                     3.
                 };
-            } else if o["blendMode"] == "multiply" || material(p, o)["blendMode"] == "multiply" {
-                item[6][3] = 1.;
+            } else {
+                let mode = st(o, "blendMode");
+                item[6][3] = blend_code(if mode.is_empty() {
+                    st(material(p, o), "blendMode")
+                } else {
+                    mode
+                });
             }
             // Premultiplied intermediate layers. Apply masks, lighting and blend once at composition.
             let mut input = composite.unwrap_or_else(|| {
@@ -998,7 +1111,12 @@ impl Renderer {
             }
         }
         masks[0][0][0] = masks.len() as f32;
-        masks.extend(clip_pixels);
+        // Keep references alive through LRU eviction, then copy each unique mask
+        // directly into the final GPU upload, without an intermediate atlas.
+        masks.reserve(block_count);
+        for blocks in clip_pixels {
+            masks.extend_from_slice(blocks.as_slice());
+        }
         let mask_data = self
             .device
             .create_buffer_init(&g::util::BufferInitDescriptor {
@@ -1039,6 +1157,24 @@ impl Renderer {
             draws: batches.remove("").unwrap_or_default(),
             filter: false,
         });
+        fn begin<'a>(
+            enc: &'a mut g::CommandEncoder,
+            view: &g::TextureView,
+            load: g::LoadOp<g::Color>,
+        ) -> g::RenderPass<'a> {
+            enc.begin_render_pass(&g::RenderPassDescriptor {
+                color_attachments: &[Some(g::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: g::Operations {
+                        load,
+                        store: g::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+        }
         for (j, batch) in passes.iter().enumerate() {
             let clear = if !capture && !self.transparent_output && j + 1 == passes.len() {
                 g::Color {
@@ -1050,18 +1186,8 @@ impl Renderer {
             } else {
                 g::Color::TRANSPARENT
             };
-            let mut pass = enc.begin_render_pass(&g::RenderPassDescriptor {
-                color_attachments: &[Some(g::RenderPassColorAttachment {
-                    view: &batch.target,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: g::Operations {
-                        load: g::LoadOp::Clear(clear),
-                        store: g::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
+            let mut snapshot = None;
+            let mut pass = begin(&mut enc, &batch.target, g::LoadOp::Clear(clear));
             if let Some(pixel) = &batch.plugin {
                 pass.set_pipeline(&pixel.pipeline);
                 pass.set_bind_group(0, &pixel.group, &[]);
@@ -1071,6 +1197,31 @@ impl Renderer {
             pass.set_bind_group(1, &bindings, &[]);
             pass.set_vertex_buffer(0, data.slice(..));
             for &i in &batch.draws {
+                let mode = items[i][6][3];
+                // The fast multiply factors assume an opaque backdrop. Inside an
+                // isolated group we must preserve source RGB over transparent pixels.
+                if !batch.filter && (mode >= 4. || (mode == 1. && clear.a == 0.)) {
+                    drop(pass);
+                    let destination = batch.target.texture();
+                    let (copy, group) = snapshot.get_or_insert_with(|| {
+                        let tex = texture(&self.device, destination.width(), destination.height());
+                        let group = self.texture_group(&tex);
+                        (tex, group)
+                    });
+                    enc.copy_texture_to_texture(
+                        destination.as_image_copy(),
+                        copy.as_image_copy(),
+                        destination.size(),
+                    );
+                    pass = begin(&mut enc, &batch.target, g::LoadOp::Load);
+                    pass.set_vertex_buffer(0, data.slice(..));
+                    pass.set_pipeline(&self.backdrop_blend);
+                    pass.set_bind_group(0, &textures[i], &[]);
+                    pass.set_bind_group(1, &bindings, &[]);
+                    pass.set_bind_group(2, &*group, &[]);
+                    pass.draw(0..vertices(&items[i]), i as u32..i as u32 + 1);
+                    continue;
+                }
                 pass.set_pipeline(if batch.filter {
                     &self.filter
                 } else if items[i][6][3] == 3. {

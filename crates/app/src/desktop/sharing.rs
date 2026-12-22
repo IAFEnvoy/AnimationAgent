@@ -63,6 +63,23 @@ pub(super) fn merge_or_extract() -> Option<bool> {
         _ => None,
     }
 }
+pub(crate) fn choose_conflict(c: crate::project::merge::Conflict) -> Result<bool> {
+    let text = format!(
+        "{}\n\n本地   {}\n\n传入   {}\n\n是 → 保留本地版本\n否 → 采用传入版本\n取消 → 放弃整个合并",
+        c.kind, c.local, c.incoming
+    );
+    match MessageDialog::new()
+        .set_title("双方修改了同一项")
+        .set_description(text)
+        .set_buttons(MessageButtons::YesNoCancel)
+        .show()
+    {
+        MessageDialogResult::Yes => Ok(false),
+        MessageDialogResult::No => Ok(true),
+        _ => anyhow::bail!("已取消合并，当前工程未改变"),
+    }
+}
+
 impl Studio {
     pub(super) fn merge_pack(&mut self, path: &Path) -> Result<()> {
         use crate::project::merge;
@@ -80,27 +97,11 @@ impl Studio {
         } else {
             None
         };
-        let mut decide = |c: merge::Conflict| -> Result<bool> {
-            let text = format!(
-                "{}\n\n本地   {}\n\n传入   {}\n\n是 → 保留本地版本\n否 → 采用传入版本\n取消 → 放弃整个合并",
-                c.kind, c.local, c.incoming
-            );
-            match MessageDialog::new()
-                .set_title("双方修改了同一项")
-                .set_description(text)
-                .set_buttons(MessageButtons::YesNoCancel)
-                .show()
-            {
-                MessageDialogResult::Yes => Ok(false),
-                MessageDialogResult::No => Ok(true),
-                _ => anyhow::bail!("已取消合并，当前工程未改变"),
-            }
-        };
         let report = merge::apply(
             &mut self.doc,
             path,
             fallback.as_deref(),
-            &mut decide,
+            choose_conflict,
             || {
                 save_dialog()
                     .set_title("缺少复用的素材，请选择仍保留原文件的基准工程")

@@ -6,6 +6,7 @@ mod chat;
 mod commands;
 mod edit_tools;
 mod import;
+mod import_report;
 mod import_screenplay;
 pub(crate) mod inspector;
 pub(crate) mod library;
@@ -21,11 +22,14 @@ mod playback;
 mod plugins;
 mod recovery;
 mod sharing;
+#[cfg(all(test, windows))]
+pub(crate) use sharing::choose_conflict;
 mod source_editor;
 mod stage_smoke;
 mod startup;
 mod startup_view;
 mod taskbar;
+mod tray;
 mod timeline_panel;
 mod tool_column;
 mod tool_icons;
@@ -178,6 +182,7 @@ struct Studio {
     notices: notices::Notices,
     recovery: recovery::Center,
     taskbar: taskbar::Taskbar,
+    tray: tray::Tray,
     batch_progress: Option<(Arc<AtomicU32>, u32)>,
     pending_http: Option<(PathBuf, u16)>,
     mcp_status: mcp_status::Status,
@@ -187,6 +192,7 @@ struct Studio {
     timings: startup::Timings,
     doc: Document,
     importing: Option<import::Dialog>,
+    import_report: import_report::State,
     import_screenplay: Option<import_screenplay::State>,
     pending_screenplay_import: Option<PathBuf>,
     view: Option<View>,
@@ -278,6 +284,7 @@ impl Studio {
         self.clipboard = None;
         self.chat.attach(&doc.path);
         self.import_screenplay = None;
+        self.import_report = Default::default();
         self.last_change = None;
         self.doc = doc;
         self.script_search.clear();
@@ -335,7 +342,17 @@ impl Studio {
         self.playing = None;
     }
     fn job(&mut self, work: impl FnOnce() -> Result<Finished> + Send + 'static) {
-        self.job_as(TaskKind::Generic, work);
+        if self.worker.is_some() {
+            return;
+        }
+        let report = self.import_report.listen();
+        self.job_as(TaskKind::Generic, move || {
+            let result = work()?;
+            if let Finished::Import(batch) = &result {
+                let _ = report.send(import_report::snapshot(batch));
+            }
+            Ok(result)
+        });
     }
     fn job_as(&mut self, kind: TaskKind, work: impl FnOnce() -> Result<Finished> + Send + 'static) {
         if self.worker.is_some() {
@@ -344,8 +361,11 @@ impl Studio {
         let (tx, rx) = mpsc::channel();
         self.worker = Some(rx);
         self.begin_task(kind);
+        let tray = self.tray.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(work());
+            let result = work();
+            tray.finished(&result);
+            let _ = tx.send(result);
         });
     }
     fn begin_task(&mut self, kind: TaskKind) {
@@ -465,6 +485,7 @@ impl Studio {
                         }
                     }
                     if !chatting && matches!(display, TaskDisplay::Hidden) {
+                        self.import_report.button(ui);
                         ui.add(e::Label::new(R::new(&self.status).size(12.)).truncate())
                             .on_hover_text(&self.status);
                     }
@@ -704,6 +725,7 @@ impl Studio {
             .frame(appearance::frame(appearance::CHROME, 12, 4))
             .show(ui, |ui| {
                 if self.chat.busy()
+                    || self.import_report.open
                     || self.worker.is_some()
                     || self.importing.is_some()
                     || self.import_screenplay.is_some()
@@ -744,12 +766,15 @@ impl Studio {
                 });
             });
         }
-        if self.importing.is_some() {
+        let reporting = self.import_report.show(ui, self.importing.is_some());
+        if self.importing.is_some() && !reporting {
             self.import_dialog(ui)?;
         }
         self.screenplay_import_dialog(ui)?;
-        let busy =
-            self.worker.is_some() || self.importing.is_some() || self.import_screenplay.is_some();
+        let busy = reporting
+            || self.worker.is_some()
+            || self.importing.is_some()
+            || self.import_screenplay.is_some();
         if busy {
             ui.disable();
         }
@@ -798,7 +823,8 @@ impl Studio {
             assets::batch::preview(ui, scope, &mut self.doc, &mut self.status);
             inspector::poll_still(ui, &mut self.doc, &mut self.status)?;
         }
-        let overlay_active = self.import_screenplay.is_some()
+        let overlay_active = reporting
+            || self.import_screenplay.is_some()
             || self.models.show(ui, &mut self.doc)
             || self.video_overlay_dialog(ui)
             || self.export_dialog(ui)?
@@ -934,6 +960,7 @@ impl eframe::App for Studio {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.timings.first_ui();
+        if !self.smoke { self.tray.attach(frame); }
         self.notices.init(ui.ctx());
         if self.tools.diagnostics.is_empty() {
             let gpu = frame
@@ -974,6 +1001,7 @@ impl eframe::App for Studio {
             self.recovery.show(ui.ctx());
             return;
         }
+        self.models.poll_tasks(ui, &self.tray);
         if let Err(err)=self.personal_windows(ui){self.status=format!("素材库：{err:#}"); self.personal.error=self.status.clone();}
         let loading = self.poll_startup(ui);
         if !self.smoke && (!loading || self.startup.as_ref().is_some_and(|s| s.failed())) {
@@ -1159,6 +1187,8 @@ fn launch(
     pending_http: Option<(PathBuf, u16)>,
     pending_screenplay_import: Option<PathBuf>,
 ) -> Result<()> {
+    #[cfg(not(test))]
+    crate::bridge::check_desktop()?;
     let mut app = Studio {
         models: models::Center::new(),
         about_open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("about"),

@@ -167,3 +167,37 @@ fn scene_instances_and_audio_sidecars() -> Result<()> {
     assert_eq!(old, p);
     Ok(())
 }
+#[test]
+fn version_replacement_roundtrips_as_one_edit() -> Result<()> {
+    let (dir, mut db) = setup()?;
+    let base = dir.path();
+    let path = base.join("update.aaproj");
+    editor::create(&path)?;
+    let mut d = Document::open(&path)?;
+    let mut p = sample();
+    let id = db.publish(db.prepare(capture(&p, "actors", "hero")?, base)?, None)?;
+    let initial = db.import(db.get(&id, 1)?, base, &mut d.p)?;
+    d.save()?;
+    p["actors"][0]["name"] = json!("第二季");
+    p["assets"]["props"][0]["name"] = json!("新道具");
+    db.publish(
+        db.prepare(capture(&p, "actors", "hero")?, base)?,
+        Some((&id, 1)),
+    )?;
+    let new = db.get(&id, 2)?;
+    let plans = update::targets(&d.p, &new);
+    assert_eq!(plans.len(), 1);
+    assert_eq!(plans[0].conflicts, 0);
+    db.update(new, base, &mut d.p, &plans[0], false)?;
+    d.save()?;
+    assert_eq!(d.p["actors"][0]["id"], initial["id"]);
+    assert_eq!(d.p["actors"][0]["name"], "第二季");
+    assert_eq!(arr(&d.p["assets"], "props").len(), 1);
+    assert_eq!(d.p["assets"]["props"][0]["name"], "新道具");
+    d.history(false)?;
+    assert_eq!(d.p["actors"][0]["name"], "角色");
+    assert_eq!(d.p["assets"]["props"][0]["name"], "道具");
+    d.history(true)?;
+    assert_eq!(Document::open(&path)?.p["actors"][0]["name"], "第二季");
+    Ok(())
+}

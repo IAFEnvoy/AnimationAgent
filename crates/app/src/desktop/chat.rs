@@ -290,6 +290,7 @@ impl Chat {
             }
             doc.convert()?;
             doc.save()?;
+            recovery::before_agent(doc, "Agent 修改前")?;
             commit(&doc.path, &changes)?;
             doc.accepted(&changes)?;
             t.note = format!("已更新 {} 个场景 · Ctrl+Z 撤销", changes.len());
@@ -554,13 +555,16 @@ impl Studio {
                 Ok(Update::End(r)) => {
                     chat.rx = None;
                     if let Err(e) = chat.finish(r, &mut self.doc) {
+                        self.tray.send("Agent 请求失败，请返回编辑器查看。", true);
                         self.notices.error(&format!("Agent 请求失败 · {e:#}"));
                         chat.failed(format!("{e:#}"));
                         continue;
                     }
                     if chat.proposal.is_some() {
+                        self.tray.send("Agent 修改方案已生成，等待确认。", false);
                         continue;
                     }
+                    self.tray.send("Agent 已完成回复。", false);
                     chat.persist();
                 }
                 Err(mpsc::TryRecvError::Empty) => break,

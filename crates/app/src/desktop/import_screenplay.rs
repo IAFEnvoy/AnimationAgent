@@ -5,6 +5,9 @@ use crate::project::screenplay::{
 };
 use anyhow::Context;
 
+mod matching;
+use matching::Matches;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tab {
     Scenes,
@@ -25,6 +28,7 @@ impl Tab {
 }
 
 struct Loaded {
+    matches: Matches,
     source: LoadedSource,
     options: ImportOptions,
     plan: PreparedImport,
@@ -54,6 +58,8 @@ enum Intent {
 }
 
 pub(super) struct State {
+    matches: Matches,
+    copying: Option<mpsc::Receiver<Result<PreparedImport>>>,
     path: PathBuf,
     snapshot: ProjectSnapshot,
     source: Option<LoadedSource>,
@@ -82,6 +88,7 @@ impl State {
                 let options = screenplay::default_options(&thread_snapshot.project, &source)?;
                 let plan = screenplay::prepare(&thread_snapshot, &source, &options)?;
                 Ok(Loaded {
+                    matches: Matches::scan(&source, &thread_snapshot.project),
                     source,
                     options,
                     plan,
@@ -92,6 +99,8 @@ impl State {
         Self {
             path,
             snapshot,
+            matches: Matches::default(),
+            copying: None,
             source: None,
             options: ImportOptions::default(),
             plan: None,
@@ -104,7 +113,7 @@ impl State {
     }
 
     pub(super) fn loading(&self) -> bool {
-        self.receiver.is_some()
+        self.receiver.is_some() || self.copying.is_some()
     }
 
     pub(super) fn has_plan(&self) -> bool {
@@ -120,6 +129,7 @@ impl State {
                 self.receiver = None;
                 match result {
                     Ok(loaded) => {
+                        self.matches = loaded.matches;
                         self.source = Some(loaded.source);
                         self.options = loaded.options;
                         self.plan = Some(loaded.plan);
@@ -144,7 +154,7 @@ impl State {
         let Some(source) = self.source.as_ref() else {
             return;
         };
-        match screenplay::prepare(&self.snapshot, source, &self.options) {
+        match self.matches.preview(&self.snapshot, source, &self.options) {
             Ok(plan) => {
                 self.plan = Some(plan);
                 if !self.stale {
@@ -230,6 +240,7 @@ impl State {
                 ui.separator();
                 ui.label(format!("映射变更 {}", plan.mapping_changes));
             });
+            self.matches.banner(ui, plan);
         }
     }
 
@@ -253,6 +264,10 @@ impl State {
                 )
                 .wrap(),
             );
+        }
+        let count = self.matches.count(&self.options);
+        if count > 0 {
+            ui.label(format!("确认后将复制 {count} 个库人物及依赖到工程；取消或刷新会放弃选择。"));
         }
         let plan = self.plan.as_ref();
         let can_confirm = !loading
@@ -333,7 +348,7 @@ impl State {
                 .auto_shrink([false, true])
                 .show(ui, |ui| match self.tab {
                     Tab::Scenes => self.scenes_tab(ui, plan, edits),
-                    Tab::Actors => actors_tab(ui, plan, &self.snapshot.project, edits),
+                    Tab::Actors => actors_tab(ui, plan, self, edits),
                     Tab::Changes => changes_tab(ui, plan),
                     Tab::Risks => risks_tab(ui, plan),
                 });
@@ -497,14 +512,15 @@ impl State {
     }
 }
 
-fn actors_tab(ui: &mut Ui, plan: &PreparedImport, project: &V, edits: &mut Vec<Edit>) {
+fn actors_tab(ui: &mut Ui, plan: &PreparedImport, state: &State, edits: &mut Vec<Edit>) {
+    let project = &state.snapshot.project;
     if plan.actors.is_empty() {
         ui.weak("来源剧本设计没有人物。");
         return;
     }
     ui.add(
         e::Label::new(
-            R::new("人物映射只作用于本次导入；不会按同名自动绑定工程人物，也不会创建舞台对象。")
+            R::new("按姓名、别名和工程关联推荐，优先复用已有角色。选择后需确认导入；阶段仅供上场参考，不会自动布景。")
                 .size(12.)
                 .color(appearance::MUTED),
         )
@@ -542,7 +558,7 @@ fn actors_tab(ui: &mut Ui, plan: &PreparedImport, project: &V, edits: &mut Vec<E
                         &actor.source_character_id,
                     ))
                     .width(280.)
-                    .selected_text(actor_choice_label(&target, &project_actors))
+                    .selected_text(state.matches.label(&target).unwrap_or_else(|| actor_choice_label(&target, &project_actors)))
                     .show_ui(ui, |ui| {
                         if ui
                             .selectable_value(&mut target, None, "未选角")
@@ -602,6 +618,7 @@ fn actors_tab(ui: &mut Ui, plan: &PreparedImport, project: &V, edits: &mut Vec<E
                         .wrap(),
                     );
                 }
+                state.matches.show(ui, actor, state, edits);
                 if let Some(issue) = &actor.issue {
                     ui.add(
                         e::Label::new(
@@ -885,6 +902,38 @@ impl Studio {
             return Ok(());
         };
         state.poll();
+        if let Some(rx) = &state.copying {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => {
+                    e::Modal::new(e::Id::unique("screenplay-copy-cast")).show(ui.ctx(), |ui| {
+                        ui.spinner();
+                        ui.label("正在校验并复制库人物及模型…");
+                    });
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
+                    self.import_screenplay = Some(state);
+                    return Ok(());
+                }
+                Err(_) => Err(anyhow::anyhow!("素材复制任务异常结束")),
+            };
+            state.copying = None;
+            match result {
+                Ok(plan) => {
+                    for actor in &plan.actors {
+                        state.options.actors.insert(actor.source_character_id.clone(),actor.project_actor_id.clone());
+                    }
+                    state.plan = Some(plan);
+                    state.matches = Matches::default();
+                    self.import_screenplay = Some(state);
+                    self.confirm_screenplay_import();
+                    return Ok(());
+                }
+                Err(error) => {
+                    state.error = Some(format!("{error:#}"));
+                    state.stale = true;
+                }
+            }
+        }
         let screen = ui.ctx().content_rect();
         let width = (screen.width() - 80.).clamp(560., 920.);
         let scroll_height = (screen.height() - 250.).max(160.);
@@ -939,7 +988,7 @@ impl Studio {
         let Some(mut state) = self.import_screenplay.take() else {
             return;
         };
-        if state.stale {
+        if state.stale || state.loading() || state.import_only {
             self.import_screenplay = Some(state);
             return;
         }
@@ -954,6 +1003,33 @@ impl Studio {
         if let Err(error) = screenplay::verify_source_unchanged(plan) {
             state.error = Some(format!("{error:#}"));
             state.stale = true;
+            self.import_screenplay = Some(state);
+            return;
+        }
+        if state.matches.count(&state.options) > 0 {
+            if self.doc.path != state.snapshot.path
+                || crate::project::document::project_hash(&self.doc.p) != state.snapshot.current_hash
+            {
+                state.stale = true;
+                state.error = Some("工程已变化，请刷新后再复制人物".into());
+                self.import_screenplay = Some(state);
+                return;
+            }
+            let Some(source) = state.source.clone() else {
+                self.import_screenplay = Some(state);
+                return;
+            };
+            let matches = state.matches.clone();
+            let options = state.options.clone();
+            let snapshot = state.snapshot.clone();
+            let (tx,rx) = mpsc::channel();
+            state.copying = Some(rx);
+            std::thread::spawn(move || {
+                let result = crate::project::personal::Store::current().and_then(|db| {
+                    matches.materialize(&db,snapshot,&source,options)
+                });
+                let _ = tx.send(result);
+            });
             self.import_screenplay = Some(state);
             return;
         }

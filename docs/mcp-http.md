@@ -7,7 +7,7 @@
 默认不监听。通过按钮启动会分配随机端口及令牌，重启后需更新配置。蓝色表示监听中，绿色数字统计当前文件的 stdio 和直连 HTTP 会话。客户端正常 DELETE 后移除，意外掉线的 HTTP 会话最多保留 30 分钟。独立后台进程不计入桌面直连数。点击「关闭 HTTP 服务」停止监听。切换素材标签不改变绑定；关闭该素材、切换主工程路径或退出程序会停止相应服务。
 
 - 工程：`list_scenes`、`read_scene`、`apply_commands`。读的是当前内存数据；写操作检查版本，暂有未保存修改、正在拖动或执行任务时请稍后重读。提交后更新桌面并纳入撤销历史。旧格式导入工程先另存为 `.aaproj`。
-- 素材：`read_source`、`navigate_source`、`apply_source_edits`、`save_source_copy`。与桌面共享元件、帧和未保存修改。只保存为新的 `.anicraft` 副本。仅连接可信客户端，写操作不会逐次弹窗。
+- 素材：`read_source`、`navigate_source`、`apply_source_edits`、`save_source_copy`。与桌面共享元件、帧和未保存修改。[普通层关键帧编辑与修改前后对比](native-extensions.md#mcp-关键帧编辑)只保存为新的 `.anicraft` 副本。仅连接可信客户端，写操作不会逐次弹窗。
 
 ## 固定地址及无窗口后台
 

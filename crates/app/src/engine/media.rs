@@ -22,10 +22,17 @@ use std::{
 mod audit_tests;
 #[path = "decoder.rs"]
 mod decoder;
+#[cfg(not(test))]
+pub(crate) fn check_audio_module() -> Result<()> {
+    decoder::preflight()
+}
+#[path = "media/animate_audio.rs"]
+mod animate_audio;
 #[path = "media/video_audio.rs"]
 mod video_audio;
 #[path = "media/dynamics.rs"]
 mod dynamics;
+pub(crate) use dynamics::DuckProfile;
 pub(crate) use decoder::{decode, stream_decode};
 struct Clip {
     samples: Arc<[f32]>,
@@ -168,6 +175,7 @@ fn audio_events(block: &V) -> Vec<(f32, &V)> {
 struct BgmEnvelope {
     first_track: usize,
     duck: dynamics::Ducking,
+    tracks: Vec<Option<DuckProfile>>,
     inserts: Vec<(f64, f64, f32)>,
 }
 #[derive(Default)]
@@ -240,18 +248,20 @@ impl Mix {
     fn sample(&self, t: f64) -> [f32; 2] {
         let mut out = [0f32; 2];
         let inserts = &self.2.inserts;
-        let bgm_gain = inserts
+        let insert_gain = inserts
             .get(inserts.partition_point(|&(_, end, _)| end <= t))
             .filter(|&&(start, _, _)| start <= t)
-            .map_or(1., |&(_, _, gain)| gain)
-            * self.2.duck.gain(t);
+            .map_or(1., |&(_, _, gain)| gain);
+        let gaps = self.2.duck.gaps_ms(t);
         for (index, clip) in self.0.iter().enumerate() {
             if t < clip.start || t >= clip.end {
                 continue;
             }
             let x = t - clip.start + clip.offset;
-            // Video loops follow the picture even if the audio track ends early.
-            let position = clip.video_period.map_or(x, |period| x.rem_euclid(period));
+            // Video loops follow the picture; Animate repeats its trimmed source window.
+            let position = clip.video_period.map_or(x, |period| {
+                (t - clip.start).rem_euclid(period) + clip.offset
+            });
             // Mirror stereo frame indices, not samples. A short audio track leaves
             // silence at the front of each reversed picture window, without padding PCM.
             let frame = (position * clip.rate) as usize;
@@ -269,11 +279,14 @@ impl Mix {
                 continue;
             }
             let mut gain = clip.gain;
-            if index >= self.2.first_track {
-                gain *= bgm_gain;
+            if let Some(&profile) = index.checked_sub(self.2.first_track)
+                .and_then(|i| self.2.tracks.get(i))
+            {
+                gain *= insert_gain * profile.map_or(1., |p| p.gain(gaps));
             }
             if clip.fade_in > 0. {
-                gain *= (x / clip.fade_in).min(1.) as f32
+                let elapsed = if clip.video_period.is_some() { t - clip.start } else { x };
+                gain *= (elapsed / clip.fade_in).min(1.) as f32
             }
             if clip.fade_out > 0. {
                 gain *= ((clip.end - t) / clip.fade_out).min(1.) as f32
@@ -293,6 +306,7 @@ impl Mix {
         end: f32,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
+        self.animate_audio(root, p, s, offset, end, &mut check)?;
         let blocks = arr(s, "script");
         let mut at = offset;
         let mut events = vec![];
@@ -303,7 +317,7 @@ impl Mix {
         }
         for o in arr(&s["setup"], "objects")
             .iter()
-            .filter(|o| o["type"] == "audio")
+            .filter(|o| o["type"] == "audio" && !o["aaAnimateCues"].is_array())
         {
             check()?;
             let url = st(asset(p, o), "url");
@@ -381,6 +395,7 @@ impl Mix {
         mut update: impl FnMut(AudioProgress) -> Result<()>,
     ) -> Result<PreparedAudio> {
         let mut mix = Self::default();
+        mix.2.duck = dynamics::Ducking::new(e);
         let mut issues = vec![];
         let scenes = arr(e, "scenes");
         let mut progress = AudioProgress {
@@ -477,6 +492,7 @@ impl Mix {
             for key in ["fadeIn", "fadeOut"] {
                 options[key] = json!(n(track, key, 0.) * 1000.);
             }
+            let before = mix.0.len();
             mix.add(
                 root,
                 st(a, "url"),
@@ -485,6 +501,11 @@ impl Mix {
                 &options,
                 || update(progress),
             )?;
+            // A missing URL or empty range adds no clip and must not shift
+            // the profiles of subsequent tracks.
+            if mix.0.len() > before {
+                mix.2.tracks.push(DuckProfile::track(e, track));
+            }
             progress.done += 1;
         }
         update(progress)?;

@@ -1,7 +1,15 @@
 use super::*;
 use crate::project::personal::{self as catalog, Plan, Store};
+pub(in crate::desktop) mod placement;
+use placement::{DropPoint, LibraryDrag};
 #[derive(Default)]
 pub(in crate::desktop) struct Panel {
+    progress: Arc<catalog::Progress>,
+    started: Option<Instant>,
+    migration: Option<PathBuf>,
+    health: Option<catalog::health::Report>,
+    updates: Vec<catalog::update::Target>,
+    source: PathBuf,
     quick: Option<(V, V)>,
     active: bool,
     pub(in crate::desktop) welcome: bool,
@@ -18,6 +26,8 @@ pub(in crate::desktop) struct Panel {
     job: Option<std::thread::JoinHandle<Result<Done>>>,
 }
 enum Done {
+    Migrated,
+    Health(catalog::health::Report),
     Plan(Plan),
     Saved,
     New(PathBuf),
@@ -29,6 +39,7 @@ enum Done {
         item: V,
         id: String,
         place: bool,
+        drop_point: Option<DropPoint>,
         store: Store,
     },
 }
@@ -36,12 +47,17 @@ impl Panel {
     fn start(&mut self, worker: impl FnOnce() -> Result<Done> + Send + 'static) {
         if self.job.is_none() {
             self.error.clear();
-            self.job = Some(std::thread::spawn(worker));
+            self.progress = Arc::default();
+            self.started = Some(Instant::now());
+            let token = self.progress.clone();
+            self.job = Some(std::thread::spawn(move || token.run(worker)));
         }
     }
     fn reset(&mut self) {
         self.cache = None;
         self.page = 0;
+        self.health = None;
+        self.updates.clear();
         self.selected = None;
         self.prior = None;
         self.error.clear()
@@ -61,6 +77,20 @@ impl Panel {
                 catalog::switch(Some(&p))?;
                 self.reset();
                 ui.close()
+            }
+            if ui.button("迁移到新目录…").clicked()
+                && let Some(parent) = rfd::FileDialog::new().pick_folder()
+            {
+                self.migration = Some(parent);
+                ui.close();
+            }
+            if ui.button("健康检查与空间管理…").clicked() {
+                self.start(|| {
+                    let store = Store::current()?;
+                    let _guard = store.exclusive()?;
+                    Ok(Done::Health(catalog::health::scan(&store)?))
+                });
+                ui.close();
             }
             if ui.button("恢复用户目录").clicked() {
                 catalog::switch(None)?;
@@ -108,6 +138,7 @@ impl Panel {
             let store = Store::current()?;
             let rows = store.list(self.query.trim(), filter, self.page * 50)?;
             self.covers = store.covers(&rows)?;
+            self.source = catalog::location()?;
             self.cache = Some((token, rows));
         }
         let rows = self.cache.as_ref().unwrap().1.clone();
@@ -160,14 +191,26 @@ impl Panel {
                             ui.allocate_space(rect.size());
                         }
                     }
-                    let r = ui
-                        .button(format!(
-                            "{} · {}  v{}",
-                            label,
-                            st(row, "title"),
-                            row["version"]
-                        ))
-                        .on_hover_text(st(row, "tags"));
+                    let draggable = !templates && !matches!(kind, "project" | "sounds" | "musics");
+                    let mut button = e::Button::new(format!(
+                        "{} · {}  v{}",
+                        label,
+                        st(row, "title"),
+                        row["version"]
+                    ));
+                    if draggable {
+                        button = button.sense(Sense::click_and_drag());
+                    }
+                    let r = ui.add(button).on_hover_text(st(row, "tags"));
+                    if draggable {
+                        if r.drag_started_by(e::PointerButton::Primary) {
+                            r.dnd_set_drag_payload(LibraryDrag {
+                                row: row.clone(),
+                                source: self.source.clone(),
+                            });
+                        }
+                        let _ = r.clone().on_hover_text("拖到舞台指定位置，或双击直接插入");
+                    }
                     if r.clicked() || r.double_clicked() {
                         let v = row["version"].as_i64().unwrap();
                         let m = Store::current()?.get(id, v)?;
@@ -176,6 +219,7 @@ impl Panel {
                             self.selected = None;
                         } else {
                             self.comparison = None;
+                            self.updates.clear();
                             self.selected = Some((row.clone(), v, m));
                         }
                     }
@@ -275,6 +319,17 @@ impl Studio {
         Ok(false)
     }
     fn import_personal(&mut self, row: &V, m: V, place: bool) -> Result<()> {
+        self.apply_personal(row, m, place, None, None)
+    }
+    fn apply_personal(
+        &mut self,
+        row: &V,
+        m: V,
+        place: bool,
+        update: Option<catalog::update::Target>,
+        drop_point: Option<DropPoint>,
+    ) -> Result<()> {
+        ensure!(self.personal.job.is_none(), "素材库正忙，请稍后重试");
         let path = self.doc.path.clone();
         ensure!(crate::package::native(&path), "请先另存为 .aaproj");
         let mut next = self.doc.p.clone();
@@ -283,8 +338,17 @@ impl Studio {
         self.personal.selected = None;
         self.personal.start(move || {
             let hash = project_hash(&next);
-            let store = Store::current()?;
-            let item = store.import(m, &crate::package::parent(&path)?, &mut next)?;
+            let store = if let Some(point) = &drop_point {
+                Store::open(&point.source)?
+            } else {
+                Store::current()?
+            };
+            let root = crate::package::parent(&path)?;
+            let item = if let Some(target) = update {
+                store.update(m, &root, &mut next, &target, true)?
+            } else {
+                store.import(m, &root, &mut next)?
+            };
             Ok(Done::Import {
                 path,
                 hash,
@@ -293,6 +357,7 @@ impl Studio {
                 item,
                 id,
                 place,
+                drop_point,
                 store,
             })
         });
@@ -307,7 +372,27 @@ impl Studio {
                     .collapsible(false)
                     .show(ctx, |ui| {
                         ui.spinner();
-                        ui.label("正在校验并处理素材…");
+                        let bytes = self.personal.progress.bytes() as f64 / 1048576.;
+                        let seconds = self
+                            .personal
+                            .started
+                            .map(|t| t.elapsed().as_secs_f64())
+                            .unwrap_or(0.)
+                            .max(0.1);
+                        ui.label(format!(
+                            "校验与复制 · 已处理 {bytes:.1} MiB · {:.1} MiB/s",
+                            bytes / seconds
+                        ));
+                        if ui
+                            .add_enabled(
+                                !self.personal.progress.committing(),
+                                e::Button::new("请求取消"),
+                            )
+                            .on_hover_text("在下一个可中断步骤停止，提交期间无法撤回")
+                            .clicked()
+                        {
+                            self.personal.progress.cancel();
+                        }
                     });
                 return Ok(());
             }
@@ -320,6 +405,11 @@ impl Studio {
                 .map_err(|_| anyhow::anyhow!("任务异常结束"))??;
             self.personal.cache = None;
             match done {
+                Done::Health(report) => self.personal.health = Some(report),
+                Done::Migrated => {
+                    self.personal.reset();
+                    self.status = "迁移完成，旧库已保留".into();
+                }
                 Done::Plan(plan) => self.personal.plan = Some(plan),
                 Done::Saved => {
                     self.personal.prior = None;
@@ -337,12 +427,18 @@ impl Studio {
                     item,
                     id,
                     place,
+                    drop_point,
                     store,
                 } => {
                     ensure!(
                         self.doc.path == path && project_hash(&self.doc.p) == hash,
                         "工程已变更，请重新导入"
                     );
+                    if let Some(point) = &drop_point {
+                        point.validate(&self.doc)?;
+                    }
+                    let before = self.doc.objs().len();
+                    let previous_setup = self.setup;
                     let old = std::mem::replace(&mut self.doc.p, next);
                     let selected = self.doc.object.clone();
                     let result = (|| -> Result<()> {
@@ -354,16 +450,69 @@ impl Studio {
                         } else if place && let Some(f) = FIELDS.iter().find(|f| f.0 == kind) {
                             self.insert_asset(f.2, &item);
                         }
-                        self.doc.save()
+                        if let Some(point) = drop_point {
+                            point.position(&mut self.doc, before)?;
+                            self.setup = previous_setup;
+                        }
+                        self.save_with_recovery()
                     })();
                     if let Err(e) = result {
                         self.doc.p = old;
+                        self.setup = previous_setup;
                         self.doc.object = selected;
                         return Err(e);
                     }
                     let _ = store.flag(&id, "used");
-                    self.status = "已导入独立副本".into();
+                    self.status = "已应用素材库变更，可撤销".into();
                 }
+            }
+        }
+        if let Some(parent) = self.personal.migration.clone() {
+            let mut open = true;
+            e::Window::new("迁移素材库").open(&mut open).show(ctx, |ui| {
+                ui.set_max_width(460.);
+                if let Ok(source) = catalog::location() {
+                    ui.label(format!("来源：{}",source.display()));
+                }
+                ui.label(format!("目标：{}",parent.join("library-v1").display()));
+                ui.label("复制所有版本和回收站引用的文件，逐个校验后再切换。不会删除旧库，也不会覆盖已有目标库。");
+                if ui.button("确认复制并切换").clicked() {
+                    self.personal.migration = None;
+                    self.personal.start(move || {
+                        Store::current()?.migrate(&parent)?;
+                        Ok(Done::Migrated)
+                    });
+                }
+            });
+            if !open {
+                self.personal.migration = None;
+            }
+        }
+        if let Some(report) = &self.personal.health {
+            let mut open = true;
+            let mut clean = false;
+            e::Window::new("健康检查与空间管理")
+                .open(&mut open)
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    ui.set_max_width(480.);
+                    ui.label(&report.summary);
+                    if report.orphan_count > 0 {
+                        ui.weak("仅删除未被任何版本或回收站引用的文件。操作不可撤销。");
+                        clean = ui
+                            .button(format!("确认清理 {} 个孤立文件", report.orphan_count))
+                            .clicked();
+                    }
+                });
+            if clean {
+                let previous = self.personal.health.take().unwrap();
+                self.personal.start(move || {
+                    let db = Store::current()?;
+                    let _guard = db.exclusive()?;
+                    Ok(Done::Health(catalog::health::clean(&db, &previous)?))
+                });
+            } else if !open {
+                self.personal.health = None;
             }
         }
         if !self.personal.error.is_empty() {
@@ -417,7 +566,7 @@ impl Studio {
             let id = st(&row, "id");
             let kind = st(&row, "kind");
             let latest = row["version"].as_i64().unwrap();
-            e::Window::new("素材版本")
+            e::Window::new("素材版本").vscroll(true)
                 .open(&mut open)
                 .show(ctx, |ui| -> Result<()> {
                     details(ui, &m);
@@ -431,6 +580,7 @@ impl Studio {
                         .changed()
                     {
                         self.personal.comparison = None;
+                        self.personal.updates.clear();
                         self.personal.selected =
                             Some((row.clone(), version, Store::current()?.get(id, version)?));
                         return Ok(());
@@ -441,10 +591,8 @@ impl Studio {
                             let prev = Store::current()?.get(id, other)?;
                             self.personal.comparison = Some(catalog::changes(&prev, &m));
                         }
-                        if let Some(summary) = &self.personal.comparison {
-                            ui.label(summary);
-                        }
                     }
+                    if let Some(summary) = &self.personal.comparison {ui.label(summary); }
                     if kind == "project" {
                         if ui.button("选择新工程路径…").clicked()
                             && let Some(p) =
@@ -453,6 +601,25 @@ impl Studio {
                             self.personal.load(&row, m.clone(), Some(p))?;
                         }
                     } else {
+                        if ui.button("检查本工程可更新的副本").clicked() {
+                            self.personal.updates = catalog::update::targets(&self.doc.p, &m);
+                            self.personal.comparison = self.personal.updates.is_empty().then(||
+                                "没有可替换的其他版本，旧素材不会按名称自动匹配。".into());
+                        }
+                        let mut selected = None;
+                        for (i,t) in self.personal.updates.iter().enumerate() {
+                            ui.push_id(i, |ui| {
+                                ui.separator();
+                                ui.label(&t.summary);
+                                ui.weak("保留定义 ID，替换匹配的素材。已展开的舞台图层不重建，旧依赖不删除。");
+                                let label = if t.conflicts>0 { "确认覆盖本地改动并更新" } else { "更新这个副本" };
+                                if ui.button(label).clicked() { selected=Some(t.clone()); }
+                            });
+                        }
+                        if let Some(target) = selected {
+                            self.apply_personal(&row,m.clone(),false,Some(target),None)?;
+                            return Ok(())
+                        }
                         if ui.button("仅导入").clicked() {
                             self.import_personal(&row, m.clone(), false)?;
                         }

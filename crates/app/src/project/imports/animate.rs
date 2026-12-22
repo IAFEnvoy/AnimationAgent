@@ -36,6 +36,21 @@ fn parse(bytes: &[u8]) -> Result<roxmltree::Document<'_>> {
         },
     )?)
 }
+// Bound examples even when thousands of library entries are absent.
+#[derive(Default)]
+struct Omitted {
+    count: usize,
+    examples: Vec<String>,
+}
+impl Omitted {
+    fn record(&mut self, name: &str) {
+        self.count += 1;
+        if self.examples.len() < 3 {
+            self.examples.push(name.chars().take(80).collect());
+        }
+    }
+}
+
 impl Batch {
     pub(super) fn xfl(&mut self, p: &Path) -> Result<()> {
         let dir = if p.is_dir() {
@@ -103,7 +118,10 @@ impl Batch {
         );
         let mut library = Vec::new();
         let mut aliases = HashMap::<String, Vec<String>>::new();
-        let mut skipped = 0;
+        let mut missing_symbols = Omitted::default();
+        let mut complex = Omitted::default();
+        let mut missing_images = Omitted::default();
+        let mut incomplete = Omitted::default();
         let mut clips = Vec::new();
         let mut lookup = HashMap::new();
         let fps = doc
@@ -119,7 +137,7 @@ impl Batch {
         {
             let href = inc.attribute("href").context("缺少元件路径")?;
             let Some(xml) = fetch(&format!("LIBRARY/{href}"))? else {
-                skipped += 1;
+                missing_symbols.record(href);
                 continue;
             };
             let sym = parse(&xml)?;
@@ -149,7 +167,7 @@ impl Batch {
                     frames,
                 ));
             } else {
-                skipped += 1;
+                complex.record(sym.root_element().attribute("name").unwrap_or(href));
             }
             library.push(xml);
         }
@@ -172,7 +190,7 @@ impl Batch {
                     self.argb(w as u32, h as u32, pixels)?
                 }
             } else {
-                skipped += 1;
+                missing_images.record(src);
                 continue;
             };
             let key = library_key(id);
@@ -200,7 +218,7 @@ impl Batch {
             {
                 self.add(name, frames, "FLA/XFL 序列")?;
             } else {
-                skipped += 1;
+                incomplete.record(&name);
             }
         }
         let symbols = library
@@ -208,14 +226,48 @@ impl Batch {
             .map(|data| parse(data))
             .collect::<Result<Vec<_>>>()?;
         let stage_start = self.stages.len();
+        let note_start = self.notices.len();
         match stage::build(&doc, &symbols, &lookup, fps) {
-            Ok(mut stages) => self.stages.append(&mut stages),
+            Ok(mut stages) => {
+                stage::audio::attach(doc.root_element(), &mut stages, &mut fetch)?;
+                self.stages.append(&mut stages);
+            }
             Err(err) if self.items.len() > start => self
                 .notices
                 .push(format!("场景无法转换，仍可导入位图 · {err:#}")),
             Err(err) => return Err(err),
         }
         let count = self.items.len() - start;
+        let skipped =
+            missing_symbols.count + complex.count + missing_images.count + incomplete.count;
+        for (reason, omitted) in [
+            ("元件 XML 缺失", missing_symbols),
+            ("位图文件和可用缓存均缺失", missing_images),
+            ("序列引用的位图不完整", incomplete),
+            ("非单一位图或简单序列，素材模式不展开", complex),
+        ] {
+            if omitted.count > 0 {
+                self.notices.push(format!(
+                    "{reason}：{} 项（示例：{}）",
+                    omitted.count,
+                    omitted.examples.join("、")
+                ));
+            }
+        }
+        let scenes = self.stages.len() - stage_start;
+        self.notices.insert(
+            note_start,
+            format!(
+                "FLA/XFL · {scenes} 个场景 · {} 张位图 · {} 个序列",
+                lookup.len(),
+                count - lookup.len()
+            ),
+        );
+        if count == 0 && scenes == 0 {
+            self.notices
+                .push("该文档没有可用场景或独立位图。请核对 LIBRARY 与 bin 目录。".into());
+            return Ok(());
+        }
         let notice = if count == 0 && self.stages.len() > stage_start {
             format!(
                 "没有可单独导入的位图；请选择「导入为新场景」保留矢量与元件层级（位图模式未列出 {skipped} 项）。"

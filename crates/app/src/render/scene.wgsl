@@ -59,8 +59,7 @@ fn vertex(@builtin(vertex_index) i:u32,
     let projected=vec2f(dot(row0.xyz,screen),dot(row1.xyz,screen));
     return Raster(vec4f(projected.x*2-1,1-projected.y*2,0,1),uv,tint,ma.xyz,fx,vec4f(ma.w,mb.w,a.w,b.w),light,rgb,xy);
 }
-@fragment
-fn fragment(v:Raster)->@location(0) vec4f{
+fn shade(v:Raster)->vec4f{
     var uv=v.uv;
     let kind=v.fx.x;
     let px=textureSampleLevel(img,samp,uv,0);
@@ -163,6 +162,45 @@ fn fragment(v:Raster)->@location(0) vec4f{
     }
     if kind!=8 && kind!=9 && (any(uv<vec2f(0)) || any(uv>vec2f(1))){discard;}
     color.a*=coverage;
-    if v.light.w>0. || v.local.z>.5 {color=vec4f(color.rgb*color.a,color.a);}
     return color;
+}
+@fragment
+fn fragment(v:Raster)->@location(0) vec4f{
+    let color=shade(v);
+    if v.light.w>0. || v.local.z>.5 {return vec4f(color.rgb*color.a,color.a);}
+    return color;
+}
+
+// Only draws needing destination samples bind this snapshot. RGB in the
+// render target is premultiplied; the fixed-function stage applies source-over.
+@group(2) @binding(0) var backdrop: texture_2d<f32>;
+fn blend_rgb(b:vec3f,s:vec3f,mode:u32)->vec3f {
+    let one=vec3f(1.);
+    let half_rgb=vec3f(.5);
+    switch mode {
+        case 1u: {return b*s;}
+        case 4u: {return select(2.*b*s,one-2.*(one-b)*(one-s),b>half_rgb);}
+        case 5u: {return select(2.*b*s,one-2.*(one-b)*(one-s),s>half_rgb);}
+        case 6u: {
+            let d=select(((16.*b-vec3f(12.))*b+vec3f(4.))*b,sqrt(b),b>vec3f(.25));
+            return select(b-(one-2.*s)*b*(one-b),b+(2.*s-one)*(d-b),s>half_rgb);
+        }
+        case 7u: {return min(b,s);}
+        case 8u: {return max(b,s);}
+        case 9u: {return abs(b-s);}
+        case 10u: {return b+s-2.*b*s;}
+        case 11u: {return min(one,b+s);}
+        case 12u: {return max(vec3f(0.),b+s-one);}
+        case 13u: {return min(one,b/max(one-s,vec3f(.000001)));}
+        case 14u: {return one-min(one,(one-b)/max(s,vec3f(.000001)));}
+        default: {return s;}
+    }
+}
+@fragment
+fn blend_fragment(v:Raster)->@location(0) vec4f {
+    let src=shade(v);
+    let dst=textureLoad(backdrop,vec2i(v.pos.xy),0);
+    let b=clamp(dst.rgb/max(dst.a,.000001),vec3f(0.),vec3f(1.));
+    let s=clamp(src.rgb,vec3f(0.),vec3f(1.));
+    return vec4f(mix(s,blend_rgb(b,s,u32(round(v.light.w))),dst.a),src.a);
 }

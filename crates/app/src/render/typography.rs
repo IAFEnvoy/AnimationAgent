@@ -67,6 +67,88 @@ fn vertical_columns(content: &str, rows: usize, limit: usize) -> Vec<String> {
     }
     columns
 }
+// Keep byte slicing aligned with the original strings. A typewriter reveal is a
+// prefix; arbitrary edits must fall back to the object's current plain style.
+fn rich_spans<'a>(o: &'a V, content: &str) -> Option<Vec<(&'a str, Attrs<'a>)>> {
+    let runs = arr(o, "aaTextRuns");
+    let first = runs.first()?;
+    let original = st(o, "content");
+    if o["_column"] == true || !original.starts_with(content) || content.is_empty() {
+        return None;
+    }
+    let mut offset = 0;
+    let mut spans = Vec::new();
+    let highlight = o["_highlight"].as_u64().map(|i| i as usize);
+    for span in runs {
+        let text = st(span, "text");
+        if !original.get(offset..)?.starts_with(text) {
+            return None;
+        }
+        let visible = text.get(..text.len().min(content.len().saturating_sub(offset)))?;
+        if !visible.is_empty() {
+            // Inspector overrides of a base attribute apply to the whole field.
+            let source = |key: &str| {
+                if o[key] != first[key] && !o[key].is_null() {
+                    o
+                } else {
+                    span
+                }
+            };
+            let size = n(source("fontSize"), "fontSize", 16.).clamp(1., 500.);
+            let family = st(source("fontFamily"), "fontFamily");
+            let [r, g, b, _] = rgb(st(source("color"), "color"));
+            let alpha = (n(span, "fillAlpha", 1.).clamp(0., 1.) * 255.).round() as u8;
+            let attrs = Attrs::new()
+                .metadata(usize::from(span["underline"] == true))
+                .family(if family.is_empty() {
+                    Family::SansSerif
+                } else {
+                    Family::Name(family)
+                })
+                .metrics(Metrics::new(
+                    size,
+                    n(source("lineHeight"), "lineHeight", size * 1.2).clamp(1., 4096.),
+                ))
+                .letter_spacing(n(source("letterSpacing"), "letterSpacing", 0.) / size)
+                .weight(if source("fontWeight")["fontWeight"] == "bold" {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                })
+                .style(if source("fontStyle")["fontStyle"] == "italic" {
+                    cosmic_text::Style::Italic
+                } else {
+                    cosmic_text::Style::Normal
+                })
+                .color(Color::rgba(
+                    (r * 255.) as u8,
+                    (g * 255.) as u8,
+                    (b * 255.) as u8,
+                    alpha,
+                ));
+            if let Some(i) = highlight.and_then(|h| h.checked_sub(offset))
+                && let Some(tail) = visible.get(i..)
+                && let Some(c) = tail.chars().next()
+            {
+                if i > 0 {
+                    spans.push((&visible[..i], attrs.clone()));
+                }
+                spans.push((
+                    &tail[..c.len_utf8()],
+                    attrs.clone().color(Color::rgba(255, 204, 55, alpha)),
+                ));
+                if tail.len() > c.len_utf8() {
+                    spans.push((&tail[c.len_utf8()..], attrs));
+                }
+            } else {
+                spans.push((visible, attrs));
+            }
+        }
+        offset += text.len();
+    }
+    (offset == original.len() && !spans.is_empty()).then_some(spans)
+}
+
 impl Typography {
     pub(super) fn draw(&mut self, o: &V, content: &str) -> RgbaImage {
         let w = n(o, "width", 1000.).clamp(1., 4096.) as u32;
@@ -156,22 +238,52 @@ impl Typography {
         let align = match st(o, "align") {
             "left" => Align::Left,
             "right" => Align::Right,
+            "justify" => Align::Justified,
             _ => Align::Center,
         };
-        buf.set_text(
-            &mut self.system,
-            content,
-            &attrs,
-            Shaping::Advanced,
-            Some(align),
-        );
+        let spans = rich_spans(o, content);
+        if let Some(runs) = &spans {
+            buf.set_rich_text(
+                &mut self.system,
+                runs.iter().cloned(),
+                &attrs,
+                Shaping::Advanced,
+                Some(align),
+            );
+            if o["align"] == o["aaTextRuns"][0]["align"] {
+                let mut line = 0;
+                let mut start = true;
+                for run in arr(o, "aaTextRuns") {
+                    for chunk in st(run, "text").split_inclusive('\n') {
+                        if start && let Some(row) = buf.lines.get_mut(line) {
+                            row.set_align(Some(match st(run, "align") {
+                                "right" => Align::Right,
+                                "center" => Align::Center,
+                                "justify" => Align::Justified,
+                                _ => Align::Left,
+                            }));
+                        }
+                        start = chunk.ends_with('\n');
+                        line += usize::from(start);
+                    }
+                }
+            }
+        } else {
+            buf.set_text(
+                &mut self.system,
+                content,
+                &attrs,
+                Shaping::Advanced,
+                Some(align),
+            );
+        }
         buf.shape_until_scroll(&mut self.system, false);
         let height = buf
             .layout_runs()
             .last()
             .map(|r| r.line_top + r.line_height)
             .unwrap_or(0.);
-        let offset = if o["_column"] == true {
+        let offset = if o["_column"] == true || o["aaTextTop"] == true {
             0
         } else {
             ((h as f32 - height) / 2.).max(0.) as i32
@@ -211,6 +323,7 @@ impl Typography {
         let last = passes.len() - 1;
         for (index, (dx, dy, c)) in passes.into_iter().enumerate() {
             if index == last
+                && spans.is_none()
                 && let Some(i) = o["_highlight"].as_u64().map(|v| v as usize)
                 && let Some(tail) = content.get(i..)
                 && let Some(c) = tail.chars().next()
@@ -231,36 +344,87 @@ impl Typography {
             }
             let gradient = index == last && o["fillType"] == "linear_gradient" && !stops.is_empty();
             let [r, g, b, _] = rgb(c);
-            buf.draw(
-                &mut self.system,
-                &mut self.cache,
-                Color::rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8),
-                |x, y, ww, hh, color| {
-                    for yy in 0..hh {
-                        for xx in 0..ww {
-                            let x = (x + dx + xx as i32) as u32;
-                            let y = (y + dy + offset + yy as i32) as u32;
-                            if let Some(px) = out.get_pixel_mut_checked(x, y) {
-                                let mut rgba = [color.r(), color.g(), color.b(), color.a()];
-                                if gradient {
-                                    let pos = 0.5
-                                        + ((x as f32 - w as f32 * 0.5) * cos
-                                            + (y as f32 - h as f32 * 0.5) * sine)
-                                            / span;
-                                    let j = stops.partition_point(|v| v.0 < pos);
-                                    let a = stops[j.saturating_sub(1)];
-                                    let b = stops[j.min(stops.len() - 1)];
-                                    let u = ((pos - a.0) / (b.0 - a.0).max(0.0001)).clamp(0., 1.);
-                                    for (i, ch) in rgba[..3].iter_mut().enumerate() {
-                                        *ch = ((a.1[i] + (b.1[i] - a.1[i]) * u) * 255.) as u8;
-                                    }
-                                }
-                                image::Pixel::blend(px, &Rgba(rgba));
+            let shadow = if index == 0 && o["dropShadow"] == true {
+                n(o, "aaShadowAlpha", 1.).clamp(0., 1.)
+            } else {
+                1.
+            };
+            let base = Color::rgb((r * 255.) as u8, (g * 255.) as u8, (b * 255.) as u8);
+            let mut paint = |x: i32, y: i32, ww: u32, hh: u32, color: Color| {
+                for yy in 0..hh {
+                    for xx in 0..ww {
+                        let x = (x + dx + xx as i32) as u32;
+                        let y = (y + dy + offset + yy as i32) as u32;
+                        if let Some(px) = out.get_pixel_mut_checked(x, y) {
+                            let mut rgba = [color.r(), color.g(), color.b(), color.a()];
+                            if index != last && spans.is_some() {
+                                rgba[..3].copy_from_slice(&[
+                                    (r * 255.) as u8,
+                                    (g * 255.) as u8,
+                                    (b * 255.) as u8,
+                                ]);
                             }
+                            if shadow < 1. {
+                                rgba[3] = (rgba[3] as f32 * shadow).round() as u8;
+                            }
+                            if gradient {
+                                let pos = 0.5
+                                    + ((x as f32 - w as f32 * 0.5) * cos
+                                        + (y as f32 - h as f32 * 0.5) * sine)
+                                        / span;
+                                let j = stops.partition_point(|v| v.0 < pos);
+                                let a = stops[j.saturating_sub(1)];
+                                let b = stops[j.min(stops.len() - 1)];
+                                let u = ((pos - a.0) / (b.0 - a.0).max(0.0001)).clamp(0., 1.);
+                                for (i, ch) in rgba[..3].iter_mut().enumerate() {
+                                    *ch = ((a.1[i] + (b.1[i] - a.1[i]) * u) * 255.) as u8;
+                                }
+                            }
+                            image::Pixel::blend(px, &Rgba(rgba));
                         }
                     }
-                },
-            );
+                }
+            };
+            if spans.is_some() {
+                // Swash replaces the source alpha with glyph coverage. Multiply
+                // the two here so translucent runs retain their own opacity.
+                for line in buf.layout_runs() {
+                    for glyph in line.glyphs {
+                        let ink = glyph.color_opt.unwrap_or(base);
+                        if ink.a() == 0 {
+                            continue;
+                        }
+                        let physical = glyph.physical((0., line.line_y), 1.);
+                        self.cache.with_pixels(
+                            &mut self.system,
+                            physical.cache_key,
+                            ink,
+                            |x, y, c| {
+                                let alpha =
+                                    ((u16::from(c.a()) * u16::from(ink.a()) + 127) / 255) as u8;
+                                paint(
+                                    physical.x + x,
+                                    physical.y + y,
+                                    1,
+                                    1,
+                                    Color::rgba(c.r(), c.g(), c.b(), alpha),
+                                );
+                            },
+                        );
+                        if glyph.metadata == 1 {
+                            paint(
+                                glyph.x.round() as i32,
+                                (line.line_y + glyph.font_size * 0.08).round() as i32,
+                                glyph.w.ceil().clamp(0., w as f32) as u32,
+                                (glyph.font_size / 16.).round().max(1.) as u32,
+                                ink,
+                            );
+                        }
+                    }
+                }
+            } else {
+                buf.draw(&mut self.system, &mut self.cache, base, paint);
+            }
             if index == 0 && o["dropShadow"] == true {
                 let radius = n(o, "dropShadowBlur", n(o, "shadowBlur", 0.)).clamp(0., 32.);
                 if radius > 0. {
@@ -343,4 +507,39 @@ fn vertical_wrap_and_text_picking() {
             && p[3] > 0
             && hit.covers((x as f32 + 0.5) / 120. - 0.5, (y as f32 + 0.5) / 64. - 0.5)));
     }
+}
+
+#[test]
+fn rich_reveal_keeps_utf8_boundaries_and_respects_manual_edits() {
+    let mut o = json!({"content":"文字ABC","aaTextRuns":[{"text":"文字","color":"#ff0000"},{"text":"ABC","color":"#0000ff","fontWeight":"bold"}]});
+    let spans = rich_spans(&o, "文字A").unwrap();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[1].0, "A");
+    assert_eq!(spans[1].1.weight, Weight::BOLD);
+    o["color"] = json!("#00ff00");
+    assert!(
+        rich_spans(&o, "文字ABC")
+            .unwrap()
+            .iter()
+            .all(|(_, a)| a.color_opt == Some(Color::rgb(0, 255, 0)))
+    );
+    o["content"] = json!("edited");
+    assert!(rich_spans(&o, "edited").is_none());
+}
+#[test]
+fn rich_text_draws_separate_colors_and_opacity() {
+    let mut t = Typography {
+        system: font_system(),
+        cache: SwashCache::new(),
+    };
+    let o = json!({"width":240,"height":100,"content":"MMWW","aaTextRuns":[{"text":"MM","fontSize":32,"color":"#ff0000"},{"text":"WW","fontSize":38,"color":"#0000ff","fillAlpha":0.5}]});
+    let img = t.draw(&o, "MMWW");
+    assert!(img.pixels().any(|p| p[0] > 200 && p[3] > 180));
+    let blue = img
+        .pixels()
+        .filter(|p| p[2] > 200)
+        .map(|p| p[3])
+        .max()
+        .unwrap();
+    assert!((100..=128).contains(&blue));
 }

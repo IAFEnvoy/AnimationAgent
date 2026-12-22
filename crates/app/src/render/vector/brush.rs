@@ -24,10 +24,15 @@ pub(super) fn textured(s: &V, pm: &mut sk::Pixmap, paint: &sk::Paint, tr: sk::Tr
         for pair in arr(path, "points").windows(2) {
             let a = [n(&pair[0], "x", 0.), n(&pair[0], "y", 0.)];
             let b = [n(&pair[1], "x", 0.), n(&pair[1], "y", 0.)];
-            let c = [n(&pair[1], "cx", 0.), n(&pair[1], "cy", 0.)];
+            let c = [n(&pair[1], "cx", b[0]), n(&pair[1], "cy", b[1])];
+            // For n uniform subdivisions the maximum chord error is
+            // |A - 2C + B| / (4 n²). Aim for a quarter of a raster pixel.
+            let dx = (a[0] - 2. * c[0] + b[0]) * tr.sx;
+            let dy = (a[1] - 2. * c[1] + b[1]) * tr.sy;
+            let steps = dx.hypot(dy).sqrt().ceil().clamp(16., 256.) as usize;
             let mut prev = a;
-            for j in 1..=16 {
-                let t = j as f32 / 16.;
+            for j in 1..=steps {
+                let t = j as f32 / steps as f32;
                 let u = 1. - t;
                 let p = [0, 1].map(|i| u * u * a[i] + 2. * u * t * c[i] + t * t * b[i]);
                 let length = (p[0] - prev[0]).hypot(p[1] - prev[1]);

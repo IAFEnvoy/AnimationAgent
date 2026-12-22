@@ -221,9 +221,185 @@ pub(crate) fn path(ui: &mut Ui, path: &mut V) {
     );
     controls(ui, id, path, true);
 }
+// A quadratic stores its handle on the destination vertex. Reverse winding
+// swaps the endpoints, not the handle. Never weld a mere point intersection.
+#[derive(Clone, Copy, PartialEq)]
+struct Edge(Pos2, Pos2, Pos2);
+impl Edge {
+    fn read(pair: &[V]) -> Self {
+        let (a, b) = (xy(&pair[0]), xy(&pair[1]));
+        Self(a, ctrl(&pair[1]), b)
+    }
+    fn matches(self, other: Self) -> bool {
+        let straight = |e: Self| e.1 == e.0 || e.1 == e.2 || e.1 == e.0.lerp(e.2, 0.5);
+        ((self.0 == other.0 && self.2 == other.2) || (self.0 == other.2 && self.2 == other.0))
+            && (self.1 == other.1 || (straight(self) && straight(other)))
+    }
+}
+fn edges(path: &V) -> Vec<Edge> {
+    arr(path, "points").windows(2).map(Edge::read).collect()
+}
+
+// Interior deletion requires both incident edges. In particular, a T-junction
+// or a path merely passing through the node must not lose its own vertex.
+fn link_deletion(frame: &mut V, style: usize, old: &[Edge], new: &[Edge], closed: bool) {
+    if new.is_empty() {
+        return;
+    }
+    let first = old
+        .iter()
+        .zip(new)
+        .position(|(a, b)| a != b)
+        .unwrap_or(new.len());
+    let endpoint = !closed && (first == new.len() || old[1..] == *new);
+    let seam = closed && old[0].0 != new[0].0;
+    let (left, right, merged) = if endpoint {
+        let edge = old[first];
+        (edge, edge, None)
+    } else if seam {
+        (old[old.len() - 1], old[0], new.last().copied())
+    } else if first < new.len() {
+        (old[first], old[first + 1], Some(new[first]))
+    } else {
+        return;
+    };
+    for (j, s) in frame["styles"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if j == style {
+            continue;
+        }
+        for path in s["paths"].as_array_mut().into_iter().flatten() {
+            let looped = path["closed"] == true;
+            let Some(points) = path["points"].as_array_mut() else {
+                continue;
+            };
+            if points.len() <= if looped { 4 } else { 2 } {
+                continue;
+            }
+            let last = points.len() - 1;
+            if let Some(merged) = merged {
+                for i in usize::from(!looped)..last {
+                    let a = Edge::read(&points[if i == 0 { last - 1 } else { i - 1 }..][..2]);
+                    let b = Edge::read(&points[i..i + 2]);
+                    if a.2 == left.2
+                        && ((a.matches(left) && b.matches(right))
+                            || (a.matches(right) && b.matches(left)))
+                    {
+                        remove(points, i, looped);
+                        let dst = if i == 0 { points.len() - 1 } else { i };
+                        set(&mut points[dst], true, merged.1);
+                        break;
+                    }
+                }
+            } else if !looped {
+                let deleted = if first == 0 { left.0 } else { left.2 };
+                for i in [0, last] {
+                    if xy(&points[i]) == deleted
+                        && left.matches(Edge::read(&points[i.saturating_sub(1)..][..2]))
+                    {
+                        remove(points, i, false);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn link_edges(frame: &mut V, style: usize, path: usize, old: &[Edge]) {
+    let new = edges(&frame["styles"][style]["paths"][path]);
+    if old.len() == new.len() + 1 {
+        let closed = frame["styles"][style]["paths"][path]["closed"] == true;
+        link_deletion(frame, style, old, &new, closed);
+        return;
+    }
+    let changes: Vec<_> = if new.len() == old.len() {
+        old.iter()
+            .copied()
+            .zip(new)
+            .filter_map(|(a, b)| (a != b).then_some((a, Some(b))))
+            .collect()
+    } else if new.len() == old.len() + 1 {
+        // Only midpoint insertion changes the path length by +1 in this editor.
+        let Some(i) = old.iter().zip(&new).position(|(a, b)| a != b) else {
+            return;
+        };
+        vec![(old[i], None)]
+    } else {
+        return;
+    };
+    if changes.is_empty() {
+        return;
+    }
+    for (j, s) in frame["styles"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if j == style {
+            continue;
+        }
+        for p in s["paths"].as_array_mut().into_iter().flatten() {
+            let closed = p["closed"] == true;
+            let Some(points) = p["points"].as_array_mut() else {
+                continue;
+            };
+            let mut seam = None;
+            // Snapshot before changing either incident edge; split back to front.
+            let matches: Vec<_> = points
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, pair)| {
+                    let edge = Edge::read(pair);
+                    let &(a, b) = changes.iter().find(|(a, _)| a.matches(edge))?;
+                    Some((i, a, b, edge.0 != a.0))
+                })
+                .collect();
+            for (i, a, b, reverse) in matches.into_iter().rev() {
+                let Some(b) = b else {
+                    // Straight edges can use different implicit controls. Split
+                    // with the edited side's control so both midpoints coincide.
+                    set(&mut points[i + 1], true, a.1);
+                    split(points, i + 1);
+                    continue;
+                };
+                for (idx, from, to) in [
+                    (i + usize::from(reverse), a.0, b.0),
+                    (i + usize::from(!reverse), a.2, b.2),
+                ] {
+                    if from != to {
+                        set(&mut points[idx], false, to);
+                        if closed && (idx == 0 || idx + 1 == points.len()) {
+                            seam = Some(to);
+                        }
+                    }
+                }
+                set(&mut points[i + 1], true, b.1);
+            }
+            if let Some(pos) = seam {
+                set(&mut points[0], false, pos);
+                sync_end(points);
+            }
+        }
+    }
+}
+
 pub fn panel(ui: &mut Ui, v: &mut V, catalog: &V) {
     ui.collapsing("矢量路径与样式", |ui| {
         ui.label("白点为端点，选中后可拖动蓝色控制点。超出取景框的部分会裁切。");
+        check(
+            ui,
+            v,
+            "linkSharedEdges",
+            "联动同姿态跨样式共享边（节点、控制点、插入与删除）",
+            true,
+        );
+        let linked = v["linkSharedEdges"] != false;
         ui.collapsing("本地取景框", |ui| {
             if ui
                 .button("适配全部姿态")
@@ -248,6 +424,22 @@ pub fn panel(ui: &mut Ui, v: &mut V, catalog: &V) {
         let count = arr(v, "frames").len();
         for (i, frame) in v["frames"].as_array_mut().into_iter().flatten().enumerate() {
             ui.collapsing(format!("形状关键姿态 {}", i + 1), |ui| {
+                let result_id = ui.scope_id().with("crossings");
+                if ui
+                    .button("在曲线交点插入节点")
+                    .on_hover_text("拆分当前姿态的相交曲线，保留各自轮廓，不焊接交点")
+                    .clicked()
+                {
+                    let message = match crate::render::vector::split_crossings(frame) {
+                        Ok(0) => "未找到新的内部交点".to_owned(),
+                        Ok(n) => format!("已插入 {n} 个节点"),
+                        Err(reason) => reason.to_owned(),
+                    };
+                    ui.data_mut(|d| d.insert_temp(result_id, message));
+                }
+                if let Some(message) = ui.data(|d| d.get_temp::<String>(result_id)) {
+                    ui.weak(message);
+                }
                 if i + 1 < count {
                     ui.collapsing("形状提示点与对应段", |ui| {
                         if frame["segments"].is_array() {
@@ -296,6 +488,7 @@ pub fn panel(ui: &mut Ui, v: &mut V, catalog: &V) {
                         }
                     });
                 }
+                let mut edits = Vec::new();
                 for (j, s) in frame["styles"]
                     .as_array_mut()
                     .into_iter()
@@ -406,10 +599,19 @@ pub fn panel(ui: &mut Ui, v: &mut V, catalog: &V) {
                             for (k, p) in
                                 s["paths"].as_array_mut().into_iter().flatten().enumerate()
                             {
-                                ui.collapsing(format!("轮廓 {}", k + 1), |ui| path(ui, p));
+                                ui.collapsing(format!("轮廓 {}", k + 1), |ui| {
+                                    let before = linked.then(|| edges(p));
+                                    path(ui, p);
+                                    if let Some(before) = before {
+                                        edits.push((j, k, before));
+                                    }
+                                });
                             }
                         },
                     );
+                }
+                for (j, k, before) in edits {
+                    link_edges(frame, j, k, &before);
                 }
             });
         }
@@ -426,6 +628,15 @@ impl CanvasPath {
         let [f, s, p] = self.indices;
         &mut v["frames"][f]["styles"][s]["paths"][p]
     }
+    fn edit(self, v: &mut V, edit: impl FnOnce(&mut V)) {
+        let [f, s, p] = self.indices;
+        let before = (v["linkSharedEdges"] != false && arr(&v["frames"][f], "styles").len() > 1)
+            .then(|| edges(self.path(v)));
+        edit(self.path(v));
+        if let Some(before) = before {
+            link_edges(&mut v["frames"][f], s, p, &before);
+        }
+    }
     pub(crate) fn draw(
         self,
         ui: &mut Ui,
@@ -441,20 +652,22 @@ impl CanvasPath {
         let inv = m.inv();
         let origin = pos2(n(v, "x", 0.), n(v, "y", 0.));
         let size = vec2(n(v, "w", 1.).max(0.01), n(v, "h", 1.).max(0.01));
-        overlay(
-            ui,
-            self.id,
-            self.path(v),
-            clip,
-            |p| {
-                let q = (p - origin) / size - vec2(0.5, 0.5);
-                stage.min + egui::Vec2::from(m.xy(q.x, q.y)) * stage.size()
-            },
-            |delta| {
-                let d = delta / stage.size();
-                vec2(inv.0 * d.x + inv.1 * d.y, inv.3 * d.x + inv.4 * d.y) * size
-            },
-        );
+        self.edit(v, |path| {
+            overlay(
+                ui,
+                self.id,
+                path,
+                clip,
+                |p| {
+                    let q = (p - origin) / size - vec2(0.5, 0.5);
+                    stage.min + egui::Vec2::from(m.xy(q.x, q.y)) * stage.size()
+                },
+                |delta| {
+                    let d = delta / stage.size();
+                    vec2(inv.0 * d.x + inv.1 * d.y, inv.3 * d.x + inv.4 * d.y) * size
+                },
+            )
+        });
     }
 }
 pub(crate) fn canvas_tools(ui: &mut Ui, id: Id, v: &mut V) -> Option<CanvasPath> {
@@ -494,7 +707,7 @@ pub(crate) fn canvas_tools(ui: &mut Ui, id: Id, v: &mut V) -> Option<CanvasPath>
                 id: id.with(indices),
                 indices,
             };
-            controls(ui, target.id, target.path(v), false);
+            target.edit(v, |path| controls(ui, target.id, path, false));
             Some(target)
         })
         .inner;
@@ -632,6 +845,71 @@ fn gradient(ui: &mut Ui, s: &mut V) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reversed_shared_edge_moves_splits_and_preserves_unrelated_arcs() {
+        let mut v = json!({"frames":[{"styles":[
+            {"paths":[{"points":[{"x":0,"y":0},{"x":8,"y":0,"cx":4,"cy":8}]}]},
+            {"paths":[{"closed":true,"points":[{"x":8,"y":0},{"x":0,"y":0,"cx":4,"cy":8},{"x":2,"y":5},{"x":8,"y":0}]},
+                       {"points":[{"x":0,"y":0},{"x":8,"y":0,"cx":4,"cy":-8}]}]}
+        ]}]});
+        let target = CanvasPath {
+            id: Id::unique("linked"),
+            indices: [0; 3],
+        };
+        target.edit(&mut v, |p| {
+            p["points"][1]["x"] = json!(10);
+            p["points"][1]["cy"] = json!(6);
+        });
+        let paths = &v["frames"][0]["styles"][1]["paths"];
+        assert_eq!(xy(&paths[0]["points"][0]), pos2(10., 0.));
+        assert_eq!(xy(&paths[0]["points"][3]), pos2(10., 0.));
+        assert_eq!(ctrl(&paths[0]["points"][1]), pos2(4., 6.));
+        assert_eq!(xy(&paths[1]["points"][1]), pos2(8., 0.));
+        target.edit(&mut v, |p| split(p["points"].as_array_mut().unwrap(), 1));
+        let styles = &v["frames"][0]["styles"];
+        assert_eq!(
+            xy(&styles[0]["paths"][0]["points"][1]),
+            xy(&styles[1]["paths"][0]["points"][1])
+        );
+        assert_eq!(arr(&styles[1]["paths"][0], "points").len(), 5);
+    }
+    #[test]
+    fn deletion_requires_both_edges_and_copies_reverse_control() {
+        let mut v = json!({"frames":[{"styles":[
+            {"paths":[{"points":[{"x":0},{"x":4,"cx":2,"cy":3},{"x":8,"cx":6,"cy":5}]}]},
+            {"paths":[{"points":[{"x":8},{"x":4,"cx":6,"cy":5},{"x":0,"cx":2,"cy":3}]},
+            {"points":[{"x":0},{"x":4,"cx":2,"cy":3},{"x":9}]}]}
+        ]}]});
+        let target = CanvasPath {
+            id: Id::unique("delete"),
+            indices: [0; 3],
+        };
+        target.edit(&mut v, |p| {
+            remove(p["points"].as_array_mut().unwrap(), 1, false)
+        });
+        let paths = &v["frames"][0]["styles"][1]["paths"];
+        assert_eq!(arr(&paths[0], "points").len(), 2);
+        assert_eq!(ctrl(&paths[0]["points"][1]), pos2(6., 5.));
+        assert_eq!(arr(&paths[1], "points").len(), 3);
+    }
+    #[test]
+    fn linked_seam_deletion_preserves_closure_and_can_be_disabled() {
+        let ring = json!({"closed":true,"points":[{"x":0,"y":0},{"x":8,"y":0},{"x":8,"y":8},{"x":0,"y":8},{"x":0,"y":0}]});
+        for linked in [true, false] {
+            let mut v = json!({"linkSharedEdges":linked,"frames":[{"styles":[{"paths":[ring]},{"paths":[ring]}]}]});
+            let target = CanvasPath {
+                id: Id::unique("seam-delete"),
+                indices: [0; 3],
+            };
+            target.edit(&mut v, |p| {
+                remove(p["points"].as_array_mut().unwrap(), 0, true)
+            });
+            let peer = arr(&v["frames"][0]["styles"][1]["paths"][0], "points");
+            assert_eq!(peer.len(), if linked { 4 } else { 5 });
+            assert_eq!(xy(&peer[0]), xy(peer.last().unwrap()));
+            assert_eq!(xy(&peer[0]).x, if linked { 8. } else { 0. });
+        }
+    }
     #[test]
     fn split_keeps_quadratic_and_both_tangents() {
         let mut p = vec![json!({"x":0,"y":0}), json!({"cx":4,"cy":8,"x":8,"y":0})];

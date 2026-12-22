@@ -70,6 +70,33 @@ fn controls(ui: &mut Ui, v: &mut V) {
         });
         ui.weak("超出行数自动分页。关闭换行后，过宽文字可能被裁切。");
     });
+    ui.collapsing("关键词强调", |ui| {
+        let mut terms = st(v, "keywords").to_owned();
+        if ui
+            .add(
+                TextEdit::multiline(&mut terms)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(512)
+                    .hint_text("例如：重要，注意，明天见"),
+            )
+            .changed()
+        {
+            v["keywords"] = json!(terms);
+        }
+        ui.weak("逗号、顿号、分号或换行分隔，最多 32 个词。重复出现均强调，同位置优先长词；清空关闭。逐字高亮时优先显示金色。");
+        ui.horizontal_wrapped(|ui| {
+            color(ui, v, "keywordColor", "强调色");
+            num(ui, v, "keywordSizePct", "字号 %", 125., 80., 180., 1.);
+            choice(
+                ui,
+                v,
+                "keywordAnimation",
+                "动画",
+                &[("none", "静态"), ("pulse", "颜色呼吸"), ("bounce", "轻跳")],
+            );
+        });
+    });
     ui.collapsing("描边与投影", |ui| {
         ui.horizontal_wrapped(|ui| {
             color(ui, v, "stroke", "描边");

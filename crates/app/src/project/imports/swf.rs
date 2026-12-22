@@ -35,6 +35,7 @@ impl Batch {
         let mut shapes = HashMap::new();
         let mut current = None;
         let mut shown = 0;
+        let (mut backgrounds, mut labels) = (0usize, 0usize);
         let mut frames = Vec::<Frame>::new();
         while !r.is_empty() {
             let head = word(r)?;
@@ -48,7 +49,9 @@ impl Batch {
             r = &r[l..];
             match head >> 6 {
                 0 => break,
-                9 | 69 | 86 | 77 | 43 => {}
+                9 => backgrounds += 1,
+                43 => labels += 1,
+                69 | 86 | 77 => {}
                 20 | 36 => {
                     let id = word(t)?;
                     ensure!(t.len() >= 7 && t[2] == 5, "SWF 无损位图仅支持 32 位格式");
@@ -134,7 +137,16 @@ impl Batch {
             }
         }
         ensure!(shown == total, "SWF 帧数不符");
-        self.add(name, frames, "SWF")
+        let segments = frames.len();
+        let summary = format!(
+            "SWF · {name} · {fps} fps · {shown} 帧 → {segments} 段（连续相同画面合并，保留时长）· 位图 {} 张 · 位图形状 {} 个",
+            pictures.len(),
+            shapes.len()
+        );
+        self.add(name, frames, "SWF")?;
+        self.notices.push(summary);
+        self.notices.push(format!("单层位图序列不保留舞台裁切和交互，仅支持整像素填充位移。忽略背景设置 {backgrounds} 处、帧标签 {labels} 处。"));
+        Ok(())
     }
 }
 

@@ -1,5 +1,7 @@
 # AnimationAgent 功能还原清单
 
+本地扩展：[人物推荐、故事板、版本时间线、表情动作联动、舞台拖放、配乐闪避与字幕强调](production-editing.md)。不计入下方 FAA 对照总数。
+
 本次按 FunnyAnimationAssitant Community Edition 的用户操作、文件格式和运行时行为核对。优先处理会改变旧工程画面、时间或数据的差异，然后补齐手动制作流程。**先看下表定位模块，再按固定编号追踪缺口。**
 
 | 模块 | 已实现 | 部分实现 | 未实现 | 合计 |
@@ -325,15 +327,15 @@
 | AA02 | 外部素材变动提醒 | 已实现 | 相对路径优先，记录大小及 SHA-256，确认后刷新指纹。[存储测试](../crates/app/src/tests/storage.rs) |
 | AA03 | .aapack 分享与估算 | 已实现 | 仅打包引用、按内容去重、支持完整包及基于共同工程的差量包。[打包](../crates/app/src/project/share.rs) |
 | AA04 | 并发编辑保护 | 已实现 | 校验版本、独立场景合并、同场冲突拒绝覆盖。[提交](../crates/app/src/project/editor.rs) · [测试](../crates/app/src/tests/project.rs) |
-| AA05 | 差量三方合并 | 已实现 | 场景整版选择，库条目冲突单独处理。取消、缺失素材、同名音频、时间文件、撤销与重做见[合并测试](../crates/app/src/tests/merge.rs)。原生对话框仍需手工复测。 |
+| AA05 | 差量三方合并 | 已实现 | 场景整版选择，库条目冲突单独处理。取消、缺失素材、同名音频、时间文件、撤销与重做见[合并测试](../crates/app/src/tests/merge.rs)。[原生冲突框](../tools/merge-dialog-smoke.py)已在 Windows 自动点击并验证取消、混合选择、落盘及撤销。 |
 | AA06 | 内置 Agent 与并行派发 | 部分实现 | 已接入 DeepSeek、langchain_rs 消息与提示模板、分场任务和批次写回。已有[工程会话与服务端用量](agent.md#工程会话与用量)，[QA03](qa03-fx01-pk01.md) 已验证批处理断流、重试及场景隔离；[AI12](agent.md#任务中的提问) 已接入主编辑器内提问、回答与取消。多轮真实供应商计量仍未实测。[内置 Agent](../crates/app/src/automation/agent.rs) |
-| AA07 | 编辑器 MCP | 部分实现 | 支持场景读写、[Streamable HTTP](../crates/app/src/automation/mcp/http.rs) 与[连接状态](../crates/app/src/desktop/mcp_status.rs)。[源素材工具](../crates/app/src/automation/mcp/source.rs)支持元件导航、受限编辑和另存副本；新增 [apply_track_edits](../crates/app/src/automation/mcp/tracks.rs) 与 [preview_scene](../crates/app/src/automation/mcp/feedback.rs)，布局预览之外可请求[实际合成图、分镜拼图、场景校验、人物及共享轨道编辑](native-extensions.md)。不写入 XFL 关键帧。[工具](../crates/app/src/automation/mcp.rs) |
+| AA07 | 编辑器 MCP | 部分实现 | 支持场景读写、[Streamable HTTP](../crates/app/src/automation/mcp/http.rs) 与[连接状态](../crates/app/src/desktop/mcp_status.rs)。[源素材工具](../crates/app/src/automation/mcp/source.rs)支持元件导航、受限编辑和另存副本；新增 [apply_track_edits](../crates/app/src/automation/mcp/tracks.rs) 与 [preview_scene](../crates/app/src/automation/mcp/feedback.rs)，布局预览之外可请求[实际合成图、分镜拼图、场景校验、人物及共享轨道编辑](native-extensions.md)。支持普通层关键帧编辑与前后图像比较，只保存新 .anicraft 副本。[工具](../crates/app/src/automation/mcp.rs) |
 | AA08 | 外部 Agent 派发 MCP | 已实现 | delegate_scenes 仅向外部调用方开放。此轮未调用付费 API。[服务](../crates/app/src/automation/mcp.rs) |
 | AA09 | 可选实体飞散 | 已实现 | aaFragments 默认关闭，开启后支持种子、自旋及重力。上游没有可比的碎片轨迹。[着色器](../crates/app/src/render/scene.wgsl) |
 | AA10 | PNG 单帧输出 | 已实现 | 从桌面保存当前帧，验证与预览的相机和时间一致。[菜单](../crates/app/src/desktop/panels.rs) |
 | AA11 | 特效插件 v1 / v2 / v3 | 已实现 | [接口和示例](effects/README.md)，支持节点分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、草稿与单节点实时预览、跨帧反馈异步预热、GPU 与磁盘检查点、独立节点尺寸、图前与图后对象采样、同帧循环检测、多输入无环图、插件 PNG、静态有界循环、1–8 遍滤镜、网格顶点位移与透明度、XML 变换、安装、停用、扫描、参数和依赖核对。保留旧轨道入口。 |
 | AA12 | Windows 安装包 | 已实现 | [NSIS 构建与隔离验证](../packaging/windows/README.md)，标准 Release，SP06 两版安装包均已验证双进程、离线重开和卸载保留；关联仅在隔离注册表验证。SP07 尚未重打包。 |
-| AA13 | 外部素材导入 | 部分实现 | 新增单动画 Lottie 栅格化与 PSD 分组、像素蒙版，[首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。视频支持[插播、裁剪、变速、分轨与原声混音](ext05-video-assets.md)。复杂工程还原见 IM02b–d，不执行脚本。 |
+| AA13 | 外部素材导入 | 部分实现 | 支持 Lottie 栅格化、多层预合成图片、蒙版与多动画选择、导入兼容性报告及 PSD 分组、组像素蒙版与拓展混合，[首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。视频支持[插播、裁剪、变速、分轨与原声混音](ext05-video-assets.md)。复杂工程还原见 IM02b–d，不执行脚本。 |
 | AA14 | 独立剧本工作台与工程导入 | 已实现 | [SP01–04](screenplay-workbench.md) 支持独立编辑、聊天、结构化创作、逐场采纳和导入 `.aaproj`。单向交接不代表工程已成功应用。 |
 | AA15 | 长篇小说取材与证据 | 已实现 | [SP05-R1](SP05.md#sp05-r1-验收记录) 已验证分章、局部检索、资料卡与分层摘要；真实 DLL 使用本机模拟服务。 |
 | AA16 | 章节编排与连载 | 已实现 | [SP07](screenplay-workbench.md#sp07-章节编排与连载) 支持五种模式、分集索引、摘要承接、进度与版本。时长按字数估算；[索引测试](../crates/screenplay/src/index_store/serial_tests.rs)和[工作台测试](../crates/screenplay/src/app/serial_view.rs)不代替跨集生成验收。 |

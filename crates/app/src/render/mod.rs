@@ -204,6 +204,7 @@ pub(crate) fn animation_frame(
             .map_or(last, |frame| frame as usize)
     }
 }
+mod offscreen;
 pub struct Renderer {
     pub device: g::Device,
     pub queue: g::Queue,
@@ -211,6 +212,7 @@ pub struct Renderer {
     playback: checkpoints::Playback,
     pipeline: g::RenderPipeline,
     multiply: g::RenderPipeline,
+    backdrop_blend: g::RenderPipeline,
     additive: g::RenderPipeline,
     screen: g::RenderPipeline,
     filter: g::RenderPipeline,
@@ -225,12 +227,16 @@ pub struct Renderer {
     cache: HashMap<String, g::BindGroup>,
     hit_maps: HashMap<String, transform::AlphaMap>,
     fills: vector::BitmapCache,
+    mask_cache: vector::MaskCache,
+    vector_bytes: usize,
     videos: video::Videos,
 
     pub hits: Vec<Hit>,
     pub(crate) deferred_subtitle: Option<(String, V)>,
     pub warning: String,
     root: PathBuf,
+    // Keep the shared device alive until all renderer-owned resources are gone.
+    offscreen: Option<std::sync::Arc<offscreen::Context>>,
 }
 pub(crate) fn texture(d: &g::Device, w: u32, h: u32) -> g::Texture {
     d.create_texture(&g::TextureDescriptor {
@@ -261,11 +267,10 @@ pub(crate) fn offscreen_instance() -> (std::sync::MutexGuard<'static, ()>, &'sta
 }
 impl Renderer {
     pub fn headless(w: u32, h: u32) -> Result<Self> {
-        let (guard, instance) = offscreen_instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
-        let (d, q) = pollster::block_on(adapter.request_device(&Default::default()))?;
-        drop(guard);
-        Ok(Self::new(d, q, w, h))
+        let context = offscreen::acquire()?;
+        let mut r = Self::new(context.device.clone(), context.queue.clone(), w, h);
+        r.offscreen = Some(context);
+        Ok(r)
     }
     pub fn new(device: g::Device, queue: g::Queue, w: u32, h: u32) -> Self {
         let shader = device.create_shader_module(g::ShaderModuleDescriptor {
@@ -317,15 +322,25 @@ impl Renderer {
             bind_group_layouts: &[Some(&sprites), Some(&lights)],
             ..Default::default()
         });
-        let make = |blend| {
+        let backdrop_layout = device.create_pipeline_layout(&g::PipelineLayoutDescriptor {
+            bind_group_layouts: &[Some(&sprites), Some(&lights), Some(&sprites)],
+            ..Default::default()
+        });
+        let build = |blend, layout: &g::PipelineLayout, fragment: &str| {
             device.create_render_pipeline(&g::RenderPipelineDescriptor{
-            label:Some("Native 2D"),layout:Some(&layout),
+            label:Some("Native 2D"),layout:Some(layout),
             vertex:g::VertexState{module:&shader,entry_point:Some("vertex"),compilation_options:Default::default(),
                 buffers:&[Some(g::VertexBufferLayout{array_stride:size_of::<Item>() as u64,step_mode:g::VertexStepMode::Instance,attributes:&g::vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Float32x4,3=>Float32x4,4=>Float32x4,5=>Float32x4,6=>Float32x4,7=>Float32x4,8=>Float32x4,9=>Float32x4]})]},
-            fragment:Some(g::FragmentState{module:&shader,entry_point:Some("fragment"),compilation_options:Default::default(),targets:&[Some(g::ColorTargetState{format:FORMAT,blend:Some(blend),write_mask:g::ColorWrites::ALL})]}),
+            fragment:Some(g::FragmentState{module:&shader,entry_point:Some(fragment),compilation_options:Default::default(),targets:&[Some(g::ColorTargetState{format:FORMAT,blend:Some(blend),write_mask:g::ColorWrites::ALL})]}),
             primitive:Default::default(),depth_stencil:None,multisample:Default::default(),multiview_mask:None,cache:None
         })
         };
+        let backdrop_blend = build(
+            g::BlendState::ALPHA_BLENDING,
+            &backdrop_layout,
+            "blend_fragment",
+        );
+        let make = |blend| build(blend, &layout, "fragment");
         let pipeline = make(g::BlendState::ALPHA_BLENDING);
         let filter = make(g::BlendState::REPLACE);
         let multiply = make(g::BlendState {
@@ -355,6 +370,7 @@ impl Renderer {
         });
         let target = texture(&device, w, h);
         Self {
+            offscreen: None,
             filters: plugins::Filters::new(&device),
             playback: Default::default(),
             inspect: false,
@@ -364,6 +380,7 @@ impl Renderer {
 
             pipeline,
             multiply,
+            backdrop_blend,
             additive,
             screen,
             filter,
@@ -376,6 +393,8 @@ impl Renderer {
             cache: HashMap::new(),
             hit_maps: HashMap::new(),
             fills: Default::default(),
+            mask_cache: Default::default(),
+            vector_bytes: 0,
             videos: Default::default(),
 
             hits: vec![],
@@ -424,6 +443,8 @@ impl Renderer {
         self.cache.clear();
         self.hit_maps.clear();
         self.fills = Default::default();
+        self.mask_cache = Default::default();
+        self.vector_bytes = 0;
         self.videos = Default::default();
     }
     fn bind(&mut self, key: &str, img: RgbaImage) {
@@ -465,27 +486,16 @@ impl Renderer {
             ],
         })
     }
-    fn sprite(&mut self, p: &V, o: &V, f: &Frame) -> String {
+    fn sprite(&mut self, p: &V, o: &V, f: &Frame, m: Aff) -> String {
         if o["aaVector"].is_object() {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            for k in ["aaVector", "_vectorFrom", "_vectorTo", "_vectorMix"] {
-                o[k].hash(&mut hasher);
-            }
-            for frame in arr(&o["aaVector"], "frames") {
-                for style in arr(frame, "styles")
-                    .iter()
-                    .filter(|s| s["kind"] == "BitmapFill")
-                {
-                    st(asset(p, style), "url").hash(&mut hasher);
-                }
-            }
-            let key = format!("vector:{:x}", hasher.finish());
+            let size = vector::projected(m, [self.target.width(), self.target.height()], 4096);
+            let key = format!("vector:{:x}", vector::key(p, o, size));
             if !self.cache.contains_key(&key) {
-                let Some(img) = vector::draw(o, 2048., &self.root, p, &mut self.fills) else {
+                let Some(img) = vector::draw_sized(o, size, &self.root, p, &mut self.fills) else {
                     self.warning = "矢量姿态或位图素材缺失".into();
                     return String::new();
                 };
+                self.vector_bytes += img.len();
                 self.bind(&key, img);
             }
             return key;

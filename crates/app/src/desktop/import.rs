@@ -375,6 +375,37 @@ impl Studio {
                         }
                     }
                 });
+                if d.batch
+                    .items
+                    .iter()
+                    .filter(|item| item.origin == "Lottie")
+                    .take(2)
+                    .count()
+                    == 2
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        let selected = d
+                            .batch
+                            .items
+                            .iter()
+                            .filter(|item| item.origin == "Lottie" && item.checked)
+                            .count();
+                        ui.label(format!("Lottie 已选 {selected} 个动画"));
+                        for (label, checked) in [("全选动画", true), ("取消动画选择", false)]
+                        {
+                            if ui.button(label).clicked() {
+                                for item in d
+                                    .batch
+                                    .items
+                                    .iter_mut()
+                                    .filter(|item| item.origin == "Lottie")
+                                {
+                                    item.checked = checked;
+                                }
+                            }
+                        }
+                    });
+                }
                 let q = d.query.trim().to_lowercase();
                 let mut matches = d
                     .batch

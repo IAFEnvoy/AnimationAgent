@@ -71,6 +71,69 @@ pub unsafe fn serve(
         }
     }
 }
+// Only the desktop distribution requires the complete set. CLI tools keep lazy loading.
+#[cfg(not(test))]
+pub(crate) fn check_desktop() -> Result<()> {
+    let folder = std::env::current_exe()?
+        .parent()
+        .context("无法确定程序目录")?
+        .to_owned();
+    check_components(&folder, |name| match name {
+        "audio" => crate::media::check_audio_module(),
+        _ => entry(name).map(|_| ()),
+    })
+}
+
+fn check_components(
+    folder: &std::path::Path,
+    load: impl Fn(&'static str) -> Result<()>,
+) -> Result<()> {
+    let mut problems = Vec::new();
+    for name in ["project", "import", "typography", "audio", "agent"] {
+        let file = libloading::library_filename(format!("aa_{name}"));
+        let path = folder.join(&file);
+        if !path.is_file() {
+            problems.push(format!("缺少 {}", file.to_string_lossy()));
+        } else if let Err(error) = load(name) {
+            problems.push(format!(
+                "{} 加载失败：{}",
+                file.to_string_lossy(),
+                error.root_cause()
+            ));
+        }
+    }
+    ensure!(
+        problems.is_empty(),
+        "启动组件检查失败：\n{}\n\n程序目录：{}\n请使用同版本安装包修复，或重新完整解压程序。工程文件未被修改。",
+        problems.join("\n"),
+        folder.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn startup_lists_missing_and_incompatible_components_together() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for name in ["project", "audio", "agent"] {
+        std::fs::write(
+            tmp.path()
+                .join(libloading::library_filename(format!("aa_{name}"))),
+            [],
+        )?;
+    }
+    let msg = check_components(tmp.path(), |name| {
+        ensure!(name != "audio", "ABI mismatch");
+        Ok(())
+    })
+    .unwrap_err()
+    .to_string();
+    for word in ["aa_import", "aa_typography", "aa_audio", "ABI mismatch"] {
+        assert!(msg.contains(word));
+    }
+    assert!(!msg.contains("aa_agent"));
+    Ok(())
+}
+
 #[cfg(not(test))]
 fn entry(name: &'static str) -> Result<Entry> {
     use std::{collections::HashMap, sync::Mutex};
@@ -142,10 +205,7 @@ pub(crate) fn invoke_bytes(
     mut sink: impl FnMut(u32, &[u8]) -> Result<()>,
 ) -> Result<()> {
     ensure!(
-        matches!(
-            name,
-            "import" | "typography" | "agent" | "project"
-        ),
+        matches!(name, "import" | "typography" | "agent" | "project"),
         "未知组件"
     );
 

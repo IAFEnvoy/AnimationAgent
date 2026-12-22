@@ -274,10 +274,7 @@ fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
     {
         let result = std::fs::write(path, subtitles::srt(d.root(), d.scene()));
         if let Err(err) = result {
-            rfd::MessageDialog::new()
-                .set_title("字幕导出失败")
-                .set_description(err.to_string())
-                .show();
+            crate::dialog::error("字幕导出失败", err.to_string());
         }
     }
     ui.separator();
@@ -310,10 +307,7 @@ fn subtitle_panel(ui: &mut Ui, d: &mut Document, idx: usize) {
                 &root,
                 path,
             ) {
-                rfd::MessageDialog::new()
-                    .set_title("对齐失败")
-                    .set_description(e.to_string())
-                    .show();
+                crate::dialog::error("对齐失败", e.to_string());
             }
             return;
         }

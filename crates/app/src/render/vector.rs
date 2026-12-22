@@ -1,5 +1,9 @@
 //! Editable local paths. Rasterization is deferred until the frame has been evaluated.
 mod brush;
+mod crossings;
+pub(crate) use crossings::split_crossings;
+mod raster;
+pub(super) use raster::{MaskCache, Nested, key, projected};
 mod morph;
 use crate::timeline::{arr, n, st};
 use image::RgbaImage;
@@ -204,6 +208,7 @@ impl BitmapCache {
         Some(bitmap)
     }
 }
+#[cfg(test)]
 pub(crate) fn draw(
     o: &V,
     limit: f32,
@@ -211,13 +216,47 @@ pub(crate) fn draw(
     project: &V,
     cache: &mut BitmapCache,
 ) -> Option<RgbaImage> {
+    let v = &o["aaVector"];
+    let w = n(v, "w", 1.).max(0.01);
+    let h = n(v, "h", 1.).max(0.01);
+    let scale = limit / w.max(h);
+    draw_sized(
+        o,
+        [(w * scale).ceil() as u32, (h * scale).ceil() as u32],
+        root,
+        project,
+        cache,
+    )
+}
+
+pub(super) fn draw_sized(
+    o: &V,
+    size: [u32; 2],
+    root: &std::path::Path,
+    project: &V,
+    cache: &mut BitmapCache,
+) -> Option<RgbaImage> {
+    if !o["aaVector"].is_object() && o["type"] == "mask" && o["content"].is_string() {
+        // XFL changes type to mask but retains the original text box and font.
+        // Shape at the original size before resampling so wrapping never changes.
+        let mut style = o.clone();
+        style["dropShadow"] = json!(false);
+        let img = super::text_image(&style, st(o, "content"));
+        return Some(image::imageops::resize(
+            &img,
+            size[0],
+            size[1],
+            image::imageops::FilterType::Triangle,
+        ));
+    }
     if !o["aaVector"].is_object() {
+        let limit = size[0].max(size[1]);
         let bitmap = cache.load(root, st(super::asset(project, o), "url"))?;
         let img = RgbaImage::from_raw(bitmap.width(), bitmap.height(), bitmap.data().to_vec())?;
-        if img.width().max(img.height()) <= limit as u32 {
+        if img.width().max(img.height()) <= limit {
             return Some(img);
         }
-        return Some(image::imageops::thumbnail(&img, limit as u32, limit as u32));
+        return Some(image::imageops::thumbnail(&img, limit, limit));
     }
     let v = &o["aaVector"];
     let i = n(o, "_vectorFrom", 0.) as usize;
@@ -236,9 +275,7 @@ pub(crate) fn draw(
     };
     let w = n(v, "w", 1.).max(0.01);
     let h = n(v, "h", 1.).max(0.01);
-    let scale = (limit / w.max(h)).min(2.);
-    let width = (w * scale).ceil().max(1.) as u32;
-    let height = (h * scale).ceil().max(1.) as u32;
+    let [width, height] = size.map(|v| v.max(1));
     let mut pm = sk::Pixmap::new(width, height)?;
     let (sx, sy) = (width as f32 / w, height as f32 / h);
     let tr = sk::Transform::from_row(sx, 0., 0., sy, -n(v, "x", 0.) * sx, -n(v, "y", 0.) * sy);

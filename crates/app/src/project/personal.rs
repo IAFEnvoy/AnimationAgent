@@ -11,6 +11,10 @@ use std::{
     path::{Path, PathBuf},
 };
 mod snapshot;
+mod transfer;
+pub use transfer::Progress;
+pub mod health;
+pub mod update;
 pub use snapshot::capture;
 #[cfg(test)]
 mod tests;
@@ -36,6 +40,10 @@ pub fn location() -> Result<PathBuf> {
     }
 }
 pub fn switch(dir: Option<&Path>) -> Result<()> {
+    let _lock = transfer::config_lock()?;
+    switch_locked(dir)
+}
+fn switch_locked(dir: Option<&Path>) -> Result<()> {
     let config = settings()?;
     let Some(dir) = dir else {
         if config.try_exists()? {
@@ -76,12 +84,15 @@ fn sub(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(p)
 }
 pub struct Store {
+    configured: bool,
     root: PathBuf,
     db: Connection,
 }
 impl Store {
     pub fn current() -> Result<Self> {
-        Self::open(&location()?)
+        let mut db = Self::open(&location()?)?;
+        db.configured = true;
+        Ok(db)
     }
     pub fn open(root: &Path) -> Result<Self> {
         fs::create_dir_all(root)?;
@@ -96,6 +107,7 @@ impl Store {
  CREATE TABLE IF NOT EXISTS cover(id TEXT PRIMARY KEY,hash TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS revision(item TEXT,v INTEGER,manifest TEXT NOT NULL,PRIMARY KEY(item,v));CREATE INDEX IF NOT EXISTS recent ON item(trash,used DESC);")?;
         Ok(Self {
+            configured: false,
             root: root.into(),
             db,
         })
@@ -133,6 +145,7 @@ impl Store {
         Ok(paths)
     }
     pub fn flag(&self, id: &str, action: &str) -> Result<()> {
+        let _writer = self.exclusive()?;
         let sql = match action {
             "favorite" => "UPDATE item SET fav=1-fav WHERE id=?",
             "trash" => "UPDATE item SET trash=1-trash WHERE id=?",
@@ -164,7 +177,7 @@ impl Store {
                 .context("素材缺少扩展名")?
                 .to_ascii_lowercase();
             ensure!(media(&ext), "不支持收录此文件类型：{ext}");
-            let info = package::fingerprint(&path)?;
+            let info = transfer::fingerprint(&path)?;
             let h = st(&info, "sha256");
             let mut key = format!("{h}.{ext}");
             let mut sources = vec![(key.clone(), path.clone(), info.clone())];
@@ -172,7 +185,7 @@ impl Store {
                 && base.join(&side).is_file()
             {
                 let timing = crate::render::resolve(base, &side)?;
-                let fp = package::fingerprint(&timing)?;
+                let fp = transfer::fingerprint(&timing)?;
                 key = format!("{}-{}.{ext}", &h[..32], &st(&fp, "sha256")[..32]);
                 sources[0].0 = key.clone();
                 sources.push((package::side(&key).unwrap(), timing, fp));
@@ -197,10 +210,12 @@ impl Store {
         })
     }
     pub fn publish(&mut self, plan: Plan, prior: Option<(&str, i64)>) -> Result<String> {
+        let _writer = self.exclusive()?;
         ensure!(plan.root == self.root, "素材库已切换");
         for (h, src) in &plan.files {
             copy_verified(src, &self.blob(h)?, h)?;
         }
+        transfer::commit_phase()?;
         let m = plan.manifest;
         let kind = st(&m, "kind");
         let title = st(&m, "title");
@@ -260,7 +275,10 @@ impl Store {
     }
     pub fn get(&self, id: &str, v: i64) -> Result<V> {
         let s:String=self.db.query_row("SELECT manifest FROM revision JOIN item ON item.id=revision.item WHERE item.id=? AND revision.v=? AND trash=0",params![id,v],|r|r.get(0)).context("找不到素材版本")?;
-        let m: V = serde_json::from_str(&s)?;
+        let mut m: V = serde_json::from_str(&s)?;
+        ensure!(m.is_object(), "无效素材清单");
+        m.as_object_mut().unwrap().remove("replaceGroup");
+        m["source"] = json!({"id":id,"version":v});
         ensure!(
             m["schema"] == 1 && m["files"].is_object() && m["data"]["entries"].is_array(),
             "无效素材版本"
@@ -293,7 +311,7 @@ impl Store {
             );
             package::safe(name)?;
             regular(&src)?;
-            ensure!(package::fingerprint(&src)? == *fp, "素材文件损坏");
+            ensure!(transfer::fingerprint(&src)? == *fp, "素材文件损坏");
             inputs.push((name.clone(), src, h.to_owned()));
         }
         let files = m["files"].clone();
@@ -307,6 +325,7 @@ impl Store {
                 copy_verified(&src, &dest.join(name), &h)?;
             }
         }
+        transfer::commit_phase()?;
         snapshot::merge(m, p)
     }
 }
@@ -337,10 +356,12 @@ fn media(ext: &str) -> bool {
 fn copy_verified(src: &Path, dest: &Path, h: &str) -> Result<()> {
     if !dest.try_exists()? {
         let mut tmp = tempfile::NamedTempFile::new_in(dest.parent().unwrap())?;
-        std::io::copy(&mut fs::File::open(src)?, &mut tmp)?;
+        let copied = transfer::stream(src, &mut tmp)?;
+        ensure!(copied["sha256"] == h, "源文件已改变");
+        tmp.as_file().sync_all()?;
         tmp.flush()?;
         ensure!(
-            package::fingerprint(tmp.path())?["sha256"] == h,
+            transfer::fingerprint(tmp.path())?["sha256"] == h,
             "复制期间源文件发生变化"
         );
         match tmp.persist_noclobber(dest) {
@@ -351,7 +372,7 @@ fn copy_verified(src: &Path, dest: &Path, h: &str) -> Result<()> {
     }
     regular(dest)?;
     ensure!(
-        package::fingerprint(dest)?["sha256"] == h,
+        transfer::fingerprint(dest)?["sha256"] == h,
         "同名文件损坏，未覆盖"
     );
     Ok(())

@@ -9,7 +9,8 @@ pub fn style(raw: &V) -> V {
         "dropShadowDistance":4,"shadowBlur":0,"background":false,"backgroundColor":"#000000",
         "backgroundOpacity":65,"backgroundMode":"fit","radius":10,"padX":14,"padY":8,
         "widthPct":90,"anchor":"bc","margin":5,"offsetX":0,"offsetY":0,
-        "maxLines":3,"wordWrap":true,"autoShrink":true
+        "maxLines":3,"wordWrap":true,"autoShrink":true,
+        "keywords":"","keywordColor":"#ff7043","keywordSizePct":125,"keywordAnimation":"none"
     });
     for (key, val) in v.as_object_mut().unwrap() {
         if !raw[key].is_null() {
@@ -252,11 +253,53 @@ pub fn highlight(b: &V, text: &str, local: f32) -> Option<usize> {
     None
 }
 
+// UTF-8 byte offsets, like the speech highlight. Prefer the longest term at
+// each position. Adjacent occurrences share one span to preserve shaping.
+fn keyword_ranges(text: &str, list: &str) -> Vec<[usize; 2]> {
+    let terms: Vec<_> = list
+        .split([',', '，', '、', ';', '；', '\n'])
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .take(32)
+        .collect();
+    let mut ranges: Vec<[usize; 2]> = Vec::new();
+    if terms.is_empty() {
+        return ranges;
+    }
+    let mut cursor = 0;
+    for (start, _) in text.char_indices() {
+        if start < cursor {
+            continue;
+        }
+        if let Some(len) = terms
+            .iter()
+            .copied()
+            .filter(|term| text[start..].starts_with(*term))
+            .map(str::len)
+            .max()
+        {
+            cursor = start + len;
+            if let Some(last) = ranges.last_mut()
+                && last[1] == start
+            {
+                last[1] = cursor;
+            } else {
+                ranges.push([start, cursor]);
+            }
+        }
+    }
+    ranges
+}
+
 // Work in a short-edge design space so portrait and landscape use the same scale.
 pub fn layout(raw: &V, text: &str, w: u32, h: u32) -> (V, f32, f32, f32) {
     let mut v = style(raw);
     if raw["_highlight"].is_u64() {
         v["_highlight"] = raw["_highlight"].clone();
+    }
+    let matches = keyword_ranges(text, st(&v, "keywords"));
+    if !matches.is_empty() {
+        v["_keywordRanges"] = json!(matches);
     }
     let scale = (w.min(h).max(1) as f32 / 819.).max(w.max(h) as f32 / 4096.);
     let dw = (w as f32 / scale).max(1.);
@@ -270,6 +313,13 @@ pub fn layout(raw: &V, text: &str, w: u32, h: u32) -> (V, f32, f32, f32) {
     let pad = n(&v, "padY", 8.).clamp(0., 60.);
     let inner = (width - 2. * inset).max(1.);
     let (size, line, total) = crate::render::caption_metrics(&v, text, inner);
+    // Quantize only the visual phase, after measuring. No clock or frame-rate
+    // dependence, and no extra texture variants for non-matching captions.
+    if !matches.is_empty() && matches!(st(&v, "keywordAnimation"), "pulse" | "bounce") {
+        let progress = n(raw, "_progress", 0.).clamp(0., 1.);
+        let wave = (progress * std::f32::consts::TAU).sin().powi(2);
+        v["_keywordPhase"] = json!((wave * 16.).round() as u8);
+    }
     let capacity = (n(&v, "maxLines", 3.).clamp(1., 8.) as usize)
         .min(((dh - 2. * pad) / line).floor().max(1.) as usize);
     let rows = total.min(capacity);
@@ -426,12 +476,12 @@ fn hierarchy_and_project_round_trip() -> anyhow::Result<()> {
     let mut d = crate::document::Document::open(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/stage.aaproj"),
     )?;
-    d.p["meta"]["aaSubtitles"] = json!({"fontSize":52,"color":"#aabbcc"});
+    d.p["meta"]["aaSubtitles"] =
+        json!({"fontSize":52,"color":"#aabbcc","keywords":"主角，台词","keywordSizePct":150});
     d.p["meta"]["aaSubtitlePresets"] = json!([{"name":"旁白","style":{"fontSize":48}}]);
     d.p["actors"] = json!([{"id":"hero","aaSubtitles":{"color":"#00ffee"}}]);
     d.scene_mut()["aaSubtitles"] = json!({"background":true,"color":"#000000"});
-    d.scene_mut()["script"] =
-        json!([{"type":"dialogue","actorId":"hero","text":"主角。","aaSubtitles":{"offsetX":12}}]);
+    d.scene_mut()["script"] = json!([{"type":"dialogue","actorId":"hero","text":"主角。","aaSubtitles":{"offsetX":12,"keywordAnimation":"bounce"}}]);
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join("styles.aaproj");
     d.save_copy(&path)?;
@@ -443,6 +493,9 @@ fn hierarchy_and_project_round_trip() -> anyhow::Result<()> {
     assert_eq!(v["background"], true);
     assert_eq!(v["color"], "#00ffee");
     assert_eq!(v["offsetX"], 12);
+    assert_eq!(v["keywords"], "主角，台词");
+    assert_eq!(v["keywordSizePct"], 150);
+    assert_eq!(v["keywordAnimation"], "bounce");
     let s = json!({"setup":{"objects":[{"id":"obj","extraInfo":{"actorId":"hero"}}]}});
     assert_eq!(
         resolve(&d.p, &s, &json!({"type":"dialogue","instanceId":"obj"}), 3)["color"],
@@ -493,4 +546,65 @@ fn overflow_pages_and_highlight_follow_time() {
             .pixels()
             .any(|p| p.0 == [255, 204, 55, 255])
     );
+}
+
+#[test]
+fn keyword_utf8_repeats_and_longest_match() {
+    let text = "😀重点！重点重点，重。A+B";
+    let ranges = keyword_ranges(text, " 重 ，重点、重点；；\n A+B ");
+    let actual: Vec<_> = ranges.iter().map(|&[a, b]| &text[a..b]).collect();
+    assert_eq!(actual, ["重点", "重点重点", "重", "A+B"]);
+    assert!(keyword_ranges(text, "  ，;\n、").is_empty());
+    assert!(keyword_ranges(text, "陌生词").is_empty());
+}
+
+#[test]
+fn keyword_pixels_repeat_scale_and_respect_speech_highlight() {
+    let text = "重点 普通 重点";
+    let mut raw = json!({"keywords":"重点","keywordColor":"#ff0000","keywordSizePct":160,"strokeThickness":0});
+    let draw = |v: &V| crate::render::text_image(&layout(v, text, 1280, 720).0, text);
+    let large = draw(&raw);
+    let red = |p: &image::Rgba<u8>| p.0 == [255, 0, 0, 255];
+    for left in [true, false] {
+        assert!(
+            large
+                .enumerate_pixels()
+                .any(|(x, _, p)| (x < large.width() / 2) == left && red(p))
+        );
+    }
+    assert!(large.pixels().any(|p| p.0 == [255; 4]));
+    raw["keywordSizePct"] = json!(100);
+    let small = draw(&raw);
+    assert!(large.height() > small.height());
+    assert!(large.pixels().filter(|p| red(p)).count() > small.pixels().filter(|p| red(p)).count());
+    raw["_highlight"] = json!(0);
+    let spoken = draw(&raw);
+    assert!(spoken.pixels().any(|p| p.0 == [255, 204, 55, 255]));
+    assert!(spoken.pixels().any(red));
+}
+
+#[test]
+fn keyword_animation_is_seekable_and_layout_stable() {
+    let text = "明天见，明天见";
+    for mode in ["pulse", "bounce"] {
+        let mut raw = json!({"keywords":"明天见","keywordAnimation":mode,"keywordSizePct":140});
+        let start = layout(&raw, text, 720, 1280).0;
+        raw["_progress"] = json!(0.25);
+        let peak = layout(&raw, text, 720, 1280).0;
+        for key in ["width", "height", "fontSize", "_rows", "_skipRows"] {
+            assert_eq!(start[key], peak[key]);
+        }
+        let frame = crate::render::text_image(&start, text);
+        assert_ne!(frame, crate::render::text_image(&peak, text));
+        raw["_progress"] = json!(0.0);
+        assert_eq!(start, layout(&raw, text, 720, 1280).0);
+        raw["keywords"] = json!("不匹配");
+        let unmatched = layout(&raw, text, 720, 1280).0;
+        assert!(unmatched["_keywordPhase"].is_null());
+        let plain = layout(&V::Null, text, 720, 1280).0;
+        assert_eq!(
+            crate::render::text_image(&unmatched, text),
+            crate::render::text_image(&plain, text)
+        );
+    }
 }

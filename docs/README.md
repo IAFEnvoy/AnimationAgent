@@ -3,6 +3,7 @@
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 安装与启动 | [项目 README](../README.md) · [使用指南](../packaging/windows/user-guide.md) |
+| 离线验证 | [双角色两集成片](production-smoke.md) · [运行时升级与 OpenVINO 分设备验证](openvino.md) |
 | 跨工程素材与验收 | [全局素材库设计](global-library.md) · [GPU 与视频回归](qa-batch.md) |
 | 工程格式、分享和差量协作 | [工程与分享](project-files.md) |
 | 分章改编、审校与导入剧本 | [剧本工作台](screenplay-workbench.md) |

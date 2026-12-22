@@ -1,5 +1,5 @@
 use super::*;
-const FIELDS: [&str; 9] = [
+pub(super) const FIELDS: [&str; 9] = [
     "props",
     "backgrounds",
     "sounds",
@@ -25,7 +25,7 @@ fn reference(k: &str) -> bool {
             | "backgroundId"
     )
 }
-fn refs(v: &mut V, f: &mut impl FnMut(&str, &mut String) -> Result<()>) -> Result<()> {
+pub(super) fn refs(v: &mut V, f: &mut impl FnMut(&str, &mut String) -> Result<()>) -> Result<()> {
     match v {
         V::Object(o) => {
             for (k, val) in o {
@@ -54,7 +54,8 @@ fn clean(v: &mut V) {
             o.retain(|k, _| {
                 !matches!(
                     k.to_ascii_lowercase().as_str(),
-                    "voice"
+                    "aalibrarysource"
+                        | "voice"
                         | "apikey"
                         | "api_key"
                         | "token"
@@ -199,13 +200,24 @@ pub(super) fn merge(mut m: V, p: &mut V) -> Result<V> {
     ensure!(m["schema"] == 1, "不支持的库版本");
     let project = m["kind"] == "project";
     ensure!(project == p.is_null(), "工程模板仅用于新建工程");
+    let group = m["replaceGroup"]
+        .as_str()
+        .map(String::from)
+        .unwrap_or_else(uid);
+    let prior = if m["replaceGroup"].is_string() {
+        update::bindings(p, &m, &group)?
+    } else {
+        BTreeMap::new()
+    };
     let mut ids = BTreeMap::new();
     for e in arr(&m["data"], "entries") {
         let id = st(&e["item"], "id");
         ensure!(
             !id.is_empty()
                 && FIELDS.contains(&st(e, "kind"))
-                && ids.insert(id.to_owned(), uid()).is_none(),
+                && ids
+                    .insert(id.to_owned(), prior.get(id).cloned().unwrap_or_else(uid))
+                    .is_none(),
             "无效条目"
         );
     }
@@ -229,11 +241,25 @@ pub(super) fn merge(mut m: V, p: &mut V) -> Result<V> {
         let old = st(&item, "id").to_owned();
         let new = &ids[&old];
         item["id"] = json!(new);
+        if !project {
+            update::mark(&mut item, &m["source"], &group, &old, old == m["key"]);
+        }
         if old == m["key"] {
             root = item.clone()
         }
         if field == "expressions" {
             next[field][new] = item
+        } else if prior.contains_key(&old) {
+            let owner = if FIELDS[..4].contains(&field) {
+                &mut next["assets"]
+            } else {
+                &mut next
+            };
+            let slot = owner[field]
+                .as_array_mut()
+                .and_then(|a| a.iter_mut().find(|v| v["id"] == *new))
+                .context("本地素材已移除")?;
+            *slot = item;
         } else if FIELDS[..4].contains(&field) {
             push(&mut next["assets"], field, item)
         } else {

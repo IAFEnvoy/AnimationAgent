@@ -1,7 +1,7 @@
 use super::*;
 use std::{sync::mpsc, time::Duration};
 
-fn test_wav(root: &Path) -> Result<()> {
+pub(super) fn test_wav(root: &Path) -> Result<()> {
     let samples = 800u32;
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + samples * 2).to_le_bytes());
@@ -375,5 +375,70 @@ fn export_only_second_scene_window_with_sound() -> Result<()> {
         Ok(())
     })?;
     assert!(peak > 0.02, "wrong audio origin: {peak}");
+    Ok(())
+}
+
+#[test]
+fn independent_duck_tracks_seek_and_match_export() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    test_wav(dir.path())?;
+    let p = json!({"assets":{"sounds":[{"id":"snd","url":"test.wav"},{"id":"empty","url":""}]}});
+    let mut ep = json!({"aaAutoDuck":true,"aaDuckGain":0.4,"scenes":[{"id":"s","script":[
+        {"type":"action","duration":200},
+        {"type":"dialogue","text":"甲","ttsConfig":{"duration":100,"audioPath":"test.wav"}},
+        {"type":"action","duration":500}
+    ]}],"bgmTracks":[
+        {"assetId":"empty","aaAutoDuck":false},
+        {"assetId":"snd","volume":0.5,"loop":true},
+        {"assetId":"missing"},
+        {"assetId":"snd","volume":1,"loop":true,"aaAutoDuck":true,"aaDuckGain":0.2,
+            "aaDuckAttackMs":100,"aaDuckReleaseMs":100},
+        {"assetId":"snd","volume":0.25,"loop":true,"aaAutoDuck":false}
+    ]});
+    let preview = Mix::prepare_preview(dir.path(), &p, &ep, |_| Ok(()))?.mix;
+    let export = Mix::episode(dir.path(), &p, &ep)?;
+    // Same source on three tracks. Unchanged track contributes 0.0625 throughout.
+    for (t, voice, inherited, custom) in [
+        (0.7, 0., 1., 1.),
+        (0.25, 0.25, 0.4, 0.2),
+        (0.15, 0., 0.9, 0.6),
+        (0.35, 0., 0.52, 0.6),
+        (0.05, 0., 1., 1.),
+        (0.25, 0.25, 0.4, 0.2),
+    ] {
+        let expected = voice + 0.125 * inherited + 0.25 * custom + 0.0625;
+        assert_eq!(preview.sample(t), export.sample(t));
+        assert!((export.sample(t)[0] - expected).abs() < 0.0001, "t={t}");
+    }
+    ep["aaAutoDuck"] = json!(false);
+    let mix = Mix::episode(dir.path(), &p, &ep)?;
+    assert!((mix.sample(0.25)[0] - (0.25 + 0.125 + 0.05 + 0.0625)).abs() < 0.0001);
+    ep["scenes"][0]["script"][1]["ttsConfig"]["volume"] = json!(0);
+    assert_eq!(Mix::episode(dir.path(), &p, &ep)?.sample(0.25), [0.4375; 2]);
+    Ok(())
+}
+
+#[test]
+fn duck_combines_with_insert_and_fades_without_touching_sfx_or_video() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    test_wav(dir.path())?;
+    fs::write(
+        dir.path().join("ramp.mov"),
+        include_bytes!("../../audio/fixtures/ramp.mov"),
+    )?;
+    let p = json!({"assets":{"sounds":[{"id":"snd","url":"test.wav"}],
+        "props":[{"type":"video","id":"v","url":"ramp.mov","durationMs":1000}]}});
+    let mut ep = json!({"aaAutoDuck":true,"aaDuckGain":0.25,"scenes":[{
+        "id":"s","aaVideoInsert":true,"aaBgmGain":0.5,
+        "setup":{"objects":[{"type":"audio","refId":"snd","id":"sfx","playbackState":"play"},
+            {"type":"prop","refId":"v","videoClip":{"audioEnabled":true,"sourceInMs":200,"sourceOutMs":300,"volume":0.5}}]},
+        "script":[{"type":"narration","text":"旁白","ttsConfig":{"duration":100,"audioPath":"test.wav"}}]
+    }],"bgmTracks":[{"assetId":"snd","volume":0.5,"fadeIn":0.1,"fadeOut":0.1}]});
+    let with_music = Mix::episode(dir.path(), &p, &ep)?.sample(0.05);
+    ep["bgmTracks"] = json!([]);
+    let dry = Mix::episode(dir.path(), &p, &ep)?.sample(0.05);
+    assert!(dry[0] > 0.5);
+    let music = 0.25 * 0.5 * 0.5 * 0.5 * 0.5 * 0.25;
+    assert!((with_music[0] - dry[0] - music).abs() < 0.0001);
     Ok(())
 }

@@ -1,8 +1,9 @@
 //! Non-destructive Animate editing. No caller-provided engine command names or file writes.
+mod keys;
 mod lips;
-pub use lips::lip_keys;
 use anicraft_engine::Session;
 use anyhow::{Context, Result, ensure};
+pub use lips::lip_keys;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{io::Write, path::Path};
@@ -26,6 +27,37 @@ pub enum Edit {
         layer: u64,
         frame: u32,
         insert: bool,
+    },
+    InsertKey {
+        layer: u64,
+        frame: u32,
+    },
+    CopyKey {
+        layer: u64,
+        from: u32,
+        frame: u32,
+    },
+    KeyTransform {
+        layer: u64,
+        frame: u32,
+        element: u64,
+        x: f32,
+        y: f32,
+        sx: f32,
+        sy: f32,
+        rotation: f32,
+    },
+    KeyColor {
+        layer: u64,
+        frame: u32,
+        element: u64,
+        mul: [f32; 4],
+        add: [f32; 4],
+    },
+    KeyDuration {
+        layer: u64,
+        frame: u32,
+        duration: u32,
     },
     Transform {
         element: u64,
@@ -110,6 +142,11 @@ impl Editor {
         use Edit::*;
         let s = &mut self.session;
         let (cmd, args) = match op {
+            InsertKey { .. }
+            | CopyKey { .. }
+            | KeyTransform { .. }
+            | KeyColor { .. }
+            | KeyDuration { .. } => return keys::edit(s, op),
             RenameSymbol { symbol, name } => {
                 ("library.rename", json!({"symbol":symbol,"name":name}))
             }
@@ -120,13 +157,26 @@ impl Editor {
                 frame,
                 insert,
             } => {
+                keys::check_layer(s, *layer)?;
                 ensure!(*frame < 100000, "帧超出编辑范围");
+                if *insert {
+                    return keys::edit(
+                        s,
+                        &InsertKey {
+                            layer: *layer,
+                            frame: *frame,
+                        },
+                    );
+                }
+                ensure!(
+                    s.timeline()
+                        .layer(anicraft_doc::LayerId(*layer))
+                        .and_then(|l| l.keyframe_starting_at(*frame))
+                        .is_some(),
+                    "需要关键帧起点"
+                );
                 (
-                    if *insert {
-                        "timeline.insert_keyframe"
-                    } else {
-                        "timeline.clear_keyframe"
-                    },
+                    "timeline.clear_keyframe",
                     json!({"layer":layer,"frame":frame}),
                 )
             }
@@ -167,10 +217,13 @@ impl Editor {
         for edit in edits {
             if let Err(e) = self.apply_one(edit) {
                 self.session.revert_gesture();
+                self.session.end_gesture();
+                self.session.drop_caches();
                 return Err(e);
             }
         }
         self.session.end_gesture();
+        self.frame(self.session.frame);
         self.revision += 1;
         Ok(())
     }
@@ -202,6 +255,7 @@ impl Editor {
         anicraft_engine::format::from_json(&data)?;
         temp.write_all(data.as_bytes())?;
         temp.flush()?;
+        temp.as_file().sync_all()?;
         temp.persist_noclobber(path)
             .context("无法保存，请使用新文件名")?;
         self.session.mark_saved();

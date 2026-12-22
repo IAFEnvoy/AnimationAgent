@@ -36,6 +36,8 @@ struct Scene {
     notes: std::collections::BTreeSet<String>,
     scene: V,
     assets: Catalog,
+    #[serde(default)]
+    sounds: Vec<usize>,
 }
 impl Batch {
     fn send(
@@ -79,7 +81,18 @@ impl Batch {
         }
         let mut stages = vec![];
         for s in self.stages {
+            let mut sounds = vec![];
+            for sound in &s.sounds {
+                let id = seen.len();
+                let ptr = Arc::as_ptr(sound);
+                if let std::collections::hash_map::Entry::Vacant(slot) = seen.entry(ptr) {
+                    slot.insert(id);
+                    sink(8, &sound.bytes)?;
+                }
+                sounds.push(seen[&ptr]);
+            }
             stages.push(Scene {
+                sounds,
                 selected: s.selected,
                 title: s.title,
                 fps: s.fps,
@@ -151,6 +164,11 @@ impl Batch {
                         ext,
                     }));
                 }
+                8 => pics.push(Arc::new(Picture {
+                    size: [0, 0],
+                    bytes: bytes.to_vec(),
+                    ext: "audio",
+                })),
                 _ => bail!("无法识别导入器返回的数据"),
             }
             Ok(())
@@ -195,6 +213,16 @@ impl Catalog {
                 height: s.height,
                 notes: s.notes,
                 scene: s.scene,
+                sounds: s
+                    .sounds
+                    .into_iter()
+                    .map(|i| {
+                        pics.get(i)
+                            .filter(|pic| pic.ext == "audio")
+                            .cloned()
+                            .context("错误的音频索引")
+                    })
+                    .collect::<Result<_>>()?,
                 assets: s.assets.restore(pics, thumbs)?,
             });
         }

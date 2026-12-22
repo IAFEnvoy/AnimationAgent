@@ -1,4 +1,5 @@
 use super::*;
+mod storyboard;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DeleteKind {
@@ -42,6 +43,14 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
         app.confirm = false;
     }
 
+    let mode = ui.make_persistent_id("storyboard-mode");
+    let mut board = ui.data(|d| d.get_temp::<bool>(mode).unwrap_or(false));
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut board, true, "故事板");
+        ui.selectable_value(&mut board, false, "紧凑列表");
+    });
+    ui.data_mut(|d| d.insert_temp(mode, board));
+    let mut reorder = None;
     let mut choose = None;
     for (index, ep) in arr(&app.doc.p, "episodes").iter().enumerate() {
         ui.push_id(("episode", index), |ui| {
@@ -66,6 +75,10 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
                     ui.weak(format!("{} 场", scenes.len()));
                 });
                 if app.doc.ep != index {
+                    return;
+                }
+                if board {
+                    reorder = storyboard::show(ui, &app.doc, &mut app.targets, &mut choose);
                     return;
                 }
                 for (j, s) in scenes.iter().enumerate() {
@@ -99,6 +112,12 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
                 }
             });
         });
+    }
+    if let Some(action) = reorder
+        && action.apply(&mut app.doc)
+    {
+        app.confirm = false;
+        app.invalidate_stage();
     }
     if let Some((ep, scene)) = choose {
         select(app, ep, scene);
@@ -271,8 +290,12 @@ pub(super) fn show(app: &mut Studio, ui: &mut Ui) -> Result<()> {
         });
     }
     if let Some(next) = offset {
-        episode["scenes"].as_array_mut().unwrap().swap(index, next);
-        app.doc.sc = next; // Keep the current scene/playhead attached to its ID.
+        storyboard::move_scene(
+            episode["scenes"].as_array_mut().unwrap(),
+            &mut app.doc.sc,
+            index,
+            next,
+        );
     }
     let episode_key = st(episode, "id");
     let scene_key = st(&episode["scenes"][app.doc.sc], "id");

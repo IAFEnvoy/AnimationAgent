@@ -3,7 +3,19 @@ use cosmic_text::{Align, Attrs, Buffer, Color, Family, Metrics, Shaping, Weight,
 use image::{GrayImage, Pixel};
 
 fn shape(t: &mut Typography, v: &V, text: &str, size: f32, width: f32) -> (Buffer, f32) {
-    let line = (size * 1.3 + n(v, "lineGap", 0.).clamp(-8., 60.)).max(size);
+    let ranges = arr(v, "_keywordRanges");
+    let emphasis = size * n(v, "keywordSizePct", 125.).clamp(80., 180.) / 100.;
+    let peak = if ranges.is_empty() {
+        size
+    } else {
+        size.max(emphasis)
+    };
+    let lift = if !ranges.is_empty() && v["keywordAnimation"] == "bounce" {
+        emphasis * 0.16
+    } else {
+        0.
+    };
+    let line = (peak * 1.3 + n(v, "lineGap", 0.).clamp(-8., 60.)).max(peak) + lift * 2.;
     let mut buf = Buffer::new(&mut t.system, Metrics::new(size, line));
     buf.set_size(&mut t.system, Some(width), None);
     buf.set_wrap(
@@ -30,24 +42,61 @@ fn shape(t: &mut Typography, v: &V, text: &str, size: f32, width: f32) -> (Buffe
         "right" => Align::Right,
         _ => Align::Center,
     });
-    if let Some(i) = v["_highlight"].as_u64().map(|i| i as usize)
-        && let Some(tail) = text.get(i..)
-        && let Some(ch) = tail.chars().next()
-    {
-        let len = ch.len_utf8();
-        buf.set_rich_text(
-            &mut t.system,
-            [
-                (&text[..i], attrs.clone()),
-                (&tail[..len], attrs.clone().color(Color::rgb(255, 204, 55))),
-                (&tail[len..], attrs.clone()),
-            ],
-            &attrs,
-            Shaping::Advanced,
-            align,
-        );
-    } else {
+    let active = v["_highlight"].as_u64().and_then(|i| {
+        let start = i as usize;
+        let end = start + text.get(start..)?.chars().next()?.len_utf8();
+        Some(start..end)
+    });
+    if ranges.is_empty() && active.is_none() {
         buf.set_text(&mut t.system, text, &attrs, Shaping::Advanced, align);
+    } else {
+        let keyword = attrs
+            .clone()
+            .metrics(Metrics::new(emphasis, line))
+            .letter_spacing(n(v, "letterSpacing", 0.).clamp(-4., 30.) / emphasis)
+            .color(Color::rgb(255, 0, 1));
+        let mut spans = Vec::new();
+        let mut append = |start: usize, end: usize, is_keyword: bool| {
+            let style = if is_keyword { &keyword } else { &attrs };
+            if start >= end {
+                return;
+            }
+            let mut cursor = start;
+            if let Some(hit) = &active
+                && (start..end).contains(&hit.start)
+            {
+                if cursor < hit.start {
+                    spans.push((&text[cursor..hit.start], style.clone()));
+                }
+                spans.push((
+                    &text[hit.clone()],
+                    style.clone().color(if is_keyword {
+                        Color::rgb(255, 204, 54)
+                    } else {
+                        Color::rgb(255, 204, 55)
+                    }),
+                ));
+                cursor = hit.end;
+            }
+            if cursor < end {
+                spans.push((&text[cursor..end], style.clone()));
+            }
+        };
+        let mut cursor = 0;
+        for range in ranges {
+            let (Some(start), Some(end)) = (range[0].as_u64(), range[1].as_u64()) else {
+                continue;
+            };
+            let (start, end) = (start as usize, end as usize);
+            if start < cursor || start >= end || text.get(start..end).is_none() {
+                continue;
+            }
+            append(cursor, start, false);
+            append(start, end, true);
+            cursor = end;
+        }
+        append(cursor, text.len(), false);
+        buf.set_rich_text(&mut t.system, spans, &attrs, Shaping::Advanced, align);
     }
     buf.shape_until_scroll(&mut t.system, false);
     (buf, line)
@@ -129,6 +178,13 @@ pub(super) fn draw(t: &mut Typography, v: &V, text: &str) -> RgbaImage {
     let top = ((h as f32 - rows as f32 * line) / 2.).max(0.).round() as i32;
     let mut mask = GrayImage::new(w, h);
     let mut gold = GrayImage::new(w, h);
+    let mut keywords = (!arr(v, "_keywordRanges").is_empty()).then(|| GrayImage::new(w, h));
+    let phase = n(v, "_keywordPhase", 0.).clamp(0., 16.) / 16.;
+    let lift = if v["keywordAnimation"] == "bounce" {
+        (size * n(v, "keywordSizePct", 125.).clamp(80., 180.) / 100. * 0.16 * phase).round() as i32
+    } else {
+        0
+    };
     let mut lo = w;
     let mut hi = 0;
     buf.draw(
@@ -136,6 +192,11 @@ pub(super) fn draw(t: &mut Typography, v: &V, text: &str) -> RgbaImage {
         &mut t.cache,
         Color::rgb(255, 255, 255),
         |x, y, ww, hh, c| {
+            // Internal ink tags distinguish a spoken keyword from ordinary gold:
+            // its fill stays gold but it must move together with the entire word.
+            let marked = (c.r(), c.g(), c.b()) == (255, 0, 1);
+            let spoken_keyword = (c.r(), c.g(), c.b()) == (255, 204, 54);
+            let dy = if marked || spoken_keyword { lift } else { 0 };
             for yy in y..y + hh as i32 {
                 let yy = yy - shift;
                 if yy < 0 || yy as f32 >= rows as f32 * line {
@@ -148,14 +209,16 @@ pub(super) fn draw(t: &mut Typography, v: &V, text: &str) -> RgbaImage {
                 };
                 for xx in x..x + ww as i32 {
                     let x = (xx + inset + skew) as u32;
-                    let y = (yy + top) as u32;
+                    let y = (yy + top - dy) as u32;
                     if let Some(a) = mask.get_pixel_mut_checked(x, y)
                         && c.a() > 0
                     {
                         a[0] = a[0].max(c.a());
                         lo = lo.min(x);
                         hi = hi.max(x + 1);
-                        if c.b() == 55 {
+                        if marked && let Some(k) = &mut keywords {
+                            k[(x, y)][0] = k[(x, y)][0].max(c.a());
+                        } else if spoken_keyword || (c.r(), c.g(), c.b()) == (255, 204, 55) {
                             gold[(x, y)][0] = c.a();
                         }
                     }
@@ -231,6 +294,20 @@ pub(super) fn draw(t: &mut Typography, v: &V, text: &str) -> RgbaImage {
             *a = a.saturating_sub(*g);
         }
         paint(&mut out, &gold, Rgba([255, 204, 55, ink[3]]), 0, 0);
+    }
+    if let Some(mut emphasis) = keywords {
+        for ((a, k), g) in mask.iter_mut().zip(emphasis.iter_mut()).zip(gold.iter()) {
+            *k = k.saturating_sub(*g);
+            *a = a.saturating_sub(*k);
+        }
+        let mut accent = color(v, "keywordColor", "opacity");
+        if v["keywordAnimation"] == "pulse" {
+            for i in 0..3 {
+                accent[i] = (accent[i] as f32 + (ink[i] as f32 - accent[i] as f32) * phase * 0.65)
+                    .round() as u8;
+            }
+        }
+        paint(&mut out, &emphasis, accent, 0, 0);
     }
     paint(&mut out, &mask, ink, 0, 0);
     out

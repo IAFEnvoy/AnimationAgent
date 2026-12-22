@@ -38,3 +38,7 @@ python -B tools/qa-batch.py --exe target/release/deps/aa_core-e2ae821ea121234a.e
 ## 集成后重新构建复测
 
 重新构建 Release 后执行 `python -X utf8 tools/qa-batch.py`。GPU 19 项单线程一轮、四线程三轮共 76 次通过，事件检查通过。视频 27 项通过、1 项忽略，媒体专项 3 项及真实导出通过。主库另测 478 通过、13 忽略。未复现不代表崩溃已修复；未与安装程序并发，仍需人工验证长时间轴、多 DPI、长视频代理与保调尾音。
+
+## 离屏设备复用后的回归
+
+Intel Arc 140T，驱动 `32.0.101.8826`。`python tools/qa-batch.py` 跑 21 项 × 4 轮（1 轮单线程、3 轮 4 线程），`pwsh -File tools/gpu-stability.ps1` 跑 23 项 × 6 轮（1 轮单线程、5 轮 8 线程）。含并发画面隔离、嵌套遮罩、PSD 混合和故事板。合计 222 项次通过，事件检查未发现对应崩溃。历史 Vulkan 崩溃未复现，不代表根因已排除，QA04 保持开放。

@@ -1,5 +1,7 @@
 //! PSD v1 RGB/8 planar channels, raw and PackBits.
 use super::*;
+#[cfg(test)]
+mod tests;
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -187,7 +189,30 @@ fn record(r: &mut Reader) -> Result<Record> {
         mask,
     })
 }
-fn blend_mode(key: &[u8; 4], degraded: &mut std::collections::BTreeSet<String>) -> &'static str {
+fn blend_mode(
+    key: &[u8; 4],
+    clipped: bool,
+    degraded: &mut std::collections::BTreeSet<String>,
+) -> &'static str {
+    // Clipping chains still bake their base alpha. Blending against the
+    // whole group instead of just the base would change their appearance.
+    if !clipped {
+        match key {
+            b"scrn" => return "screen",
+            b"over" => return "overlay",
+            b"hLit" => return "hardLight",
+            b"sLit" => return "softLight",
+            b"dark" => return "darken",
+            b"lite" => return "lighten",
+            b"diff" => return "difference",
+            b"smud" => return "exclusion",
+            b"lddg" => return "linearDodge",
+            b"lbrn" => return "linearBurn",
+            b"div " => return "colorDodge",
+            b"idiv" => return "colorBurn",
+            _ => {}
+        }
+    }
     let label = match key {
         b"norm" => return "normal",
         b"mul " => return "multiply",
@@ -259,6 +284,9 @@ impl Batch {
         r.block()?;
         let mut section = r.block()?;
         let start = self.items.len();
+        let note_start = self.notices.len();
+        let (mut empty, mut no_rgb, mut masks) = (0usize, 0usize, 0usize);
+        let mut group_masks = 0;
         let mut degraded = std::collections::BTreeSet::new();
         let (mut previews, mut missing, mut baked, mut orphan, mut clipped_groups) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -288,7 +316,12 @@ impl Batch {
                                         name: layer.name.chars().take(512).collect(),
                                         alpha: layer.alpha,
                                         visible: layer.visible,
-                                        blend: blend_mode(&layer.blend, &mut degraded).into(),
+                                        blend: blend_mode(
+                                            &layer.blend,
+                                            layer.clipped,
+                                            &mut degraded,
+                                        )
+                                        .into(),
                                     },
                                 );
                             }
@@ -310,7 +343,55 @@ impl Batch {
                         path.push(folder);
                     }
                     if matches!(layer.group, 1 | 2) {
+                        // Folder metadata follows its children. Store a separate alpha
+                        // asset in that folder so overlapping children are masked once.
+                        let mut plane = None;
+                        for (id, len) in &layer.channels {
+                            let raw = info.take(*len)?;
+                            if *id == -2 {
+                                plane = Some(Reader(raw));
+                            }
+                        }
+                        if let Some(mask) = layer.mask.filter(|m| m.flags & 2 == 0)
+                            && path.last().is_some_and(|folder| folder.index == index)
+                            && self.items[start..].iter().any(|item| {
+                                item.layer
+                                    .as_ref()
+                                    .is_some_and(|l| l.folders.iter().any(|f| f.index == index))
+                            })
+                        {
+                            if plane.is_none() && mask.w != 0 && mask.h != 0 {
+                                self.notices.push(format!(
+                                    "PSD：组「{}」缺少用户蒙版通道，未应用组蒙版。",
+                                    layer.name
+                                ));
+                            } else {
+                                ensure!(
+                                    self.pixels + size(w, h)? <= 256 * MB,
+                                    "PSD 组蒙版超过批次像素上限"
+                                );
+                                let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
+                                let mut mask = mask;
+                                // record() normalizes coordinates to layer space.
+                                mask.x += i64::from(layer.x);
+                                mask.y += i64::from(layer.y);
+                                mask.apply(&mut canvas, &mut plane.unwrap_or(Reader(&[])))?;
+                                let pic = self.png(canvas)?;
+                                self.still(format!("{} · 组蒙版", layer.name), pic, "PSD 组蒙版")?;
+                                self.items.last_mut().unwrap().layer = Some(Layer {
+                                    folders: path.clone(),
+                                    document: start,
+                                    title: name.clone(),
+                                    center: [0.; 2],
+                                    alpha: 1.,
+                                    visible: true,
+                                    blend: "psdGroupMask".into(),
+                                });
+                                group_masks += 1;
+                            }
+                        }
                         path.pop();
+                        continue;
                     }
                     let usable = layer.group == 0
                         && layer.w != 0
@@ -321,6 +402,12 @@ impl Batch {
                     if !usable {
                         if layer.smart && layer.group == 0 {
                             missing += 1;
+                        } else if layer.group == 0 {
+                            if layer.w == 0 || layer.h == 0 {
+                                empty += 1;
+                            } else {
+                                no_rgb += 1;
+                            }
                         }
                         for (_, len) in layer.channels {
                             info.take(len)?;
@@ -351,6 +438,7 @@ impl Batch {
                     }
                     if let (Some(mask), Some(mut data)) = (layer.mask, mask_data) {
                         mask.apply(&mut img, &mut data)?;
+                        masks += 1;
                     }
                     if layer.clipped {
                         if let Some(base) = &base {
@@ -394,15 +482,28 @@ impl Batch {
                             layer.y as f32 + (layer.h as f32 - h as f32) / 2.,
                         ],
                         alpha: layer.alpha,
-                        blend: blend_mode(&layer.blend, &mut degraded).into(),
+                        blend: blend_mode(&layer.blend, layer.clipped, &mut degraded).into(),
                         visible: layer.visible,
                     });
                 }
             }
         }
+        self.notices.insert(
+            note_start,
+            format!(
+                "PSD · {name} · {w} × {h} · 可用图层 {} · 烘入像素蒙版 {masks} 个",
+                self.items.len() - start - group_masks
+            ),
+        );
+        if group_masks > 0 {
+            self.notices.push(format!("PSD：已导入 {group_masks} 个组蒙版，按文档画布裁切。请与组内图层一起放置；隐藏蒙版层可关闭蒙版。"));
+        }
+        if empty + no_rgb > 0 {
+            self.notices.push(format!("PSD：跳过空尺寸图层 {empty} 个、缺少完整 RGB 通道的图层 {no_rgb} 个（不含智能对象）。"));
+        }
         if !degraded.is_empty() {
             self.notices.push(format!(
-                "PSD：引擎不支持 {}，已降级为正常混合。",
+                "PSD：未支持的混合模式或剪贴链混合 {}，已降级为正常混合。",
                 degraded.into_iter().collect::<Vec<_>>().join("、")
             ));
         }
@@ -445,8 +546,10 @@ impl Batch {
             }
             let pic = self.png(img)?;
             self.still(name, pic, "PSD 合成图")?;
+            self.notices
+                .push("PSD：没有可用的独立像素层，改用合成图，不能分层编辑。".into());
         } else {
-            self.notices.push("PSD 保留像素层、位置、透明度、可见性和正片叠底。分组保留，像素层用户蒙版烘入透明度；组蒙版、矢量蒙版、羽化及图层样式未还原。".into());
+            self.notices.push("PSD 保留分组、像素层、位置、透明度、可见性和支持的混合模式。像素层用户蒙版烘入透明度；矢量蒙版、蒙版密度、羽化及图层样式未还原。".into());
         }
         Ok(())
     }

@@ -245,6 +245,7 @@ fn psd_layers_and_flattened() -> Result<()> {
     flat.extend([128; 72]);
     let mut b = Batch::default();
     b.psd("flat".into(), &flat)?;
+    assert!(b.notices.iter().any(|n| n.contains("改用合成图")));
     assert_eq!(b.items[0].first().size, [6, 4]);
     Ok(())
 }
@@ -319,6 +320,7 @@ fn fla_timed_clip_and_invalid_swf() -> Result<()> {
     }
     let mut b = Batch::default();
     b.fla(&z.finish()?.into_inner())?;
+    assert!(b.notices.iter().any(|n| n.contains("2 张位图 · 1 个序列")));
     assert_eq!(b.items.len(), 3);
     assert_eq!(b.items[2].duration(), 160.);
     assert_eq!(b.items[2].frames[0].ms, 120.);
@@ -1009,6 +1011,12 @@ fn psd_nested_groups_and_offset_mask() -> Result<()> {
     let path = dir.path().join("nested.psd");
     fs::write(&path, data)?;
     let batch = Batch::load(vec![path], false)?;
+    assert!(
+        batch
+            .notices
+            .iter()
+            .any(|n| n.contains("烘入像素蒙版 1 个"))
+    );
     let pixels = image::load_from_memory(&batch.items[0].first().bytes)?.into_rgba8();
     assert_eq!([pixels[(0, 0)][3], pixels[(1, 0)][3]], [0, 64]);
     batch.commit(&mut doc, "prop", true, 10.)?;
@@ -1090,9 +1098,83 @@ fn psd_smart_preview_blends_and_clip_chain() -> Result<()> {
         assert_eq!([pixels[(0, 0)][3], pixels[(1, 0)][3]], [0, alpha]);
     }
     let notices = batch.notices.join("\n");
+    assert!(notices.contains("可用图层 4"));
     assert_eq!(notices.matches("scrn").count(), 1);
     for msg in ["降级为正常", "缺少可用 RGB 预览", "默认隐藏", "2 个剪贴层"] {
         assert!(notices.contains(msg), "{notices}");
+    }
+    Ok(())
+}
+
+#[test]
+fn xfl_report_distinguishes_library_and_scene_losses() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("LIBRARY"))?;
+    fs::write(
+        dir.path().join("LIBRARY/group.xml"),
+        r#"<DOMSymbolItem name="group"/>"#,
+    )?;
+    fs::write(
+        dir.path().join("DOMDocument.xml"),
+        r#"<DOMDocument>
+        <Include href="lost.xml"/><Include href="group.xml"/>
+        <DOMBitmapItem name="eye" href="eye.png"/>
+        <timelines><DOMTimeline name="opening"><layers><DOMLayer><frames>
+        <DOMFrame index="0" soundName="voice"><elements>
+        <DOMBitmapInstance libraryItemName="eye"/><DOMBitmapInstance libraryItemName="eye"/>
+        <DOMSymbolInstance libraryItemName="lost"/>
+        </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timelines>
+        </DOMDocument>"#,
+    )?;
+    let batch = Batch::load(vec![dir.path().into()], false)?;
+    let notes = batch.notices.join("\n");
+    for message in [
+        "1 个场景",
+        "元件 XML 缺失",
+        "lost.xml",
+        "eye.png",
+        "素材模式不展开",
+        "group",
+    ] {
+        assert!(notes.contains(message), "{notes}");
+    }
+    assert!(batch.items.is_empty());
+    let stage = &batch.stages[0];
+    assert!(stage.notes.contains("缺失位图，已跳过对应实例 2 个"));
+    assert!(stage.notes.contains("缺失元件，已跳过对应实例 1 个"));
+    assert!(stage.notes.contains("音轨未导入"));
+    Ok(())
+}
+
+#[test]
+fn swf_report_preserves_timing_and_counts_ignored_tags() -> Result<()> {
+    fn tag(out: &mut Vec<u8>, id: u16, body: &[u8]) {
+        out.extend(((id << 6) | body.len().min(63) as u16).to_le_bytes());
+        if body.len() >= 63 {
+            out.extend((body.len() as u32).to_le_bytes());
+        }
+        out.extend(body);
+    }
+    let mut file = b"FWS\x08\0\0\0\0\0\0\x0a\x02\0".to_vec();
+    let mut data = Cursor::new(vec![]);
+    color(80).write_to(&mut data, image::ImageFormat::Png)?;
+    let mut bitmap = 1u16.to_le_bytes().to_vec();
+    bitmap.extend(data.into_inner());
+    tag(&mut file, 9, &[0, 1, 2]);
+    tag(&mut file, 43, b"start\0");
+    tag(&mut file, 21, &bitmap);
+    tag(&mut file, 26, &[2, 1, 0, 1, 0]);
+    tag(&mut file, 1, &[]);
+    tag(&mut file, 1, &[]);
+    tag(&mut file, 0, &[]);
+    let size = file.len() as u32;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+    let mut batch = Batch::default();
+    batch.swf("blink".into(), &file)?;
+    assert_eq!(batch.items[0].duration(), 200.);
+    let notes = batch.notices.join("\n");
+    for message in ["SWF · blink", "2 帧 → 1 段", "背景设置 1 处", "帧标签 1 处"] {
+        assert!(notes.contains(message), "{notes}");
     }
     Ok(())
 }

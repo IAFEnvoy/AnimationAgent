@@ -167,7 +167,7 @@ impl Studio {
     fn file_menu(&mut self, ui: &mut Ui, opened: bool, has_scene: bool, dirty: bool) -> Result<()> {
         Command::New.menu(self, ui)?;
         Command::Open.menu(self, ui)?;
-        if action(ui, true, "自动保存与崩溃恢复中心", "") {
+        if action(ui, true, "版本时间线与崩溃恢复中心", "") {
             self.recovery.present();
         }
         submenu(

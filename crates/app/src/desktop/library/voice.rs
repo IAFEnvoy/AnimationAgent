@@ -239,14 +239,9 @@ pub(super) fn controls(ui: &mut Ui, cfg: &mut V, center: &mut super::super::mode
             match plan {
                 Ok(mut groups) => {
                     let allowed = if matches!(provider, Provider::Http) {
-                        rfd::MessageDialog::new()
-                            .set_title("确认 HTTP 音色试听")
-                            .set_description(format!(
+                        crate::dialog::confirm("确认 HTTP 音色试听", format!(
                                 "向 {endpoint} 发送固定试听文本及音色参数。继续吗？"
                             ))
-                            .set_buttons(rfd::MessageButtons::OkCancel)
-                            .show()
-                            == rfd::MessageDialogResult::Ok
                     } else {
                         center.confirm_groups(&groups, &endpoint)
                     };

@@ -326,6 +326,10 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
                 if !opts.is_empty() {
                     let old = o["refId"].clone();
                     choice(ui, o, "refId", "替换素材", &opts);
+                    if kind == "expression" {
+                        let changed = o["refId"] != old;
+                        crate::desktop::motion::expression::inspector(ui, o, &expressions, changed);
+                    }
                     if o["refId"] != old {
                         for field in ["videoClip", "aaVideoFreeze", "aaPreservePitch", "aaVideoFadeIn", "aaVideoFadeOut"] {
                             o.as_object_mut().unwrap().remove(field);
