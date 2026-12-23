@@ -293,7 +293,7 @@ impl Studio {
                         ui.add_space(8.);
                         ui.push_id(page as u8, |ui| match page {
                             Page::Models | Page::Runtime | Page::Api => {
-                                self.models.settings_page(ui, &mut self.doc, h, page)
+                                self.models.settings_page(ui, h, page)
                             }
                             Page::Agent => {
                                 if !self.chat.settings_open() {

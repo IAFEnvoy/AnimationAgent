@@ -340,7 +340,7 @@
 | AA15 | 长篇小说取材与证据 | 已实现 | [SP05-R1](SP05.md#sp05-r1-验收记录) 已验证分章、局部检索、资料卡与分层摘要；真实 DLL 使用本机模拟服务。 |
 | AA16 | 章节编排与连载 | 已实现 | [SP07](screenplay-workbench.md#sp07-章节编排与连载) 支持五种模式、分集索引、摘要承接、进度与版本。时长按字数估算；[索引测试](../crates/screenplay/src/index_store/serial_tests.rs)和[工作台测试](../crates/screenplay/src/app/serial_view.rs)不代替跨集生成验收。 |
 | AA17 | 本地模型与在线服务 | 已实现 | [模型中心](../crates/app/src/desktop/models.rs) 支持下载、手动导入、校验和默认服务选择；[独立 CPU 推理](local-ai-design.md)已接配音、AI04 人像抠图。目录中的占位功能不计为可用。 |
-| AA18 | 录音编排与逐字对齐 | 部分实现 | [AI03 录音追加](../crates/app/src/desktop/models/recording.rs)及撤销已接入；[AI05 时间戳](ai-api.md#逐字时间戳)可导入或估算。真实 ASR 复核与本地强制对齐仍待完成。 |
+| AA18 | 录音编排与逐字对齐 | 部分实现 | [AI03 录音追加](../crates/app/src/desktop/models/recording.rs)及撤销已接入；[AI05 时间戳](ai-api.md#逐字时间戳)可导入或估算。已接本地中文 ASR 与 CTC 强制对齐，待真实标注录音复核。 |
 
 ## 验证范围与复测
 

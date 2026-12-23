@@ -23,7 +23,9 @@ fn dispatch(r: &Value) -> Result<Value> {
     let adapters = if DML {
         json!(["modnet"])
     } else {
-        json!(["modnet", "vits-zh"])
+        json!([
+            "modnet", "vits-zh", "melo", "wav2vec", "gtcrn", "kim", "anime4x"
+        ])
     };
     match op {
         "hello" | "capabilities" => Ok(
@@ -44,6 +46,9 @@ fn dispatch(r: &Value) -> Result<Value> {
                 adapters.as_array().unwrap().contains(&r["adapter"]),
                 "不支持该适配器"
             );
+            if op != "run" {
+                adapters::unload();
+            }
             let start = Instant::now();
             progress(r, "initialize");
             let baseline = (op == "benchmark").then(metrics::memory);
@@ -51,10 +56,11 @@ fn dispatch(r: &Value) -> Result<Value> {
             let init_us = start.elapsed().as_micros();
             progress(r, "load");
             let mut result = if op == "probe" {
-                let f = if r["adapter"] == "modnet" {
-                    "model.onnx"
-                } else {
-                    "vits-aishell3.int8.onnx"
+                let f = match r["adapter"].as_str().unwrap_or_default() {
+                    "modnet" => "model.onnx",
+                    "melo" => "model.int8.onnx",
+                    "vits-zh" => "vits-aishell3.int8.onnx",
+                    a => adapters::file(a)?,
                 };
                 drop(adapters::builder(false)?.commit_from_file(
                     std::path::Path::new(r["path"].as_str().context("缺少路径")?).join(f),
@@ -70,7 +76,10 @@ fn dispatch(r: &Value) -> Result<Value> {
             result["elapsedMs"] = json!(start.elapsed().as_millis());
             Ok(result)
         }
-        "shutdown" | "unload" => Ok(Value::Null),
+        "shutdown" | "unload" => {
+            adapters::unload();
+            Ok(Value::Null)
+        }
         _ => anyhow::bail!("未知操作"),
     }
 }

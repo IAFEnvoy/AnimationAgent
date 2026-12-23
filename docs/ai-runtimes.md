@@ -80,4 +80,12 @@
 | CPU | 7070920 | `08a0195a3cb17dc837493914dba115c3036b2c968fcc8eda3c2caf71e0e21516` |
 | DirectML | 16907819 | `39a39cd42db2f156743d266feb97949046fa5d3d36f6bc49e67f4023f265189d` |
 
-云端无可用 DirectML 适配器，只验证缺设备路径。本机 MODNet 复测（CPU / 混合 DirectML）：首次 242 / 4378 ms，热运行 214 / 103 ms，释放 18 / 54 ms，工作集分别从 373 降至 42 MiB、843 降至 684 MiB，本次蒙版最大差 0。单任务内复用进程并报告进度，任务结束回收进程，不跨任务常驻；短任务不能只看热运行时间。
+云端无可用 DirectML 适配器，只验证缺设备路径。本机 MODNet 复测（CPU / 混合 DirectML）：首次 242 / 4378 ms，热运行 214 / 103 ms，释放 18 / 54 ms，工作集分别从 373 降至 42 MiB、843 降至 684 MiB，本次蒙版最大差 0。该基准及 DirectML 链路单任务内复用进程，任务结束回收，不跨任务常驻；短任务不能只看热运行时间。
+
+
+## 编辑器 CPU 模型驻留
+
+- 编辑器通过 `infer.exe --rpc` 发送 `run`，按路径、适配器和经校验的文件摘要匹配唯一会话。VITS 同时保留词典和音素表，单次请求最多 8 句，依次读取有长度前缀的 WAV。任务不按模型重新排序。模型文件仍在每个任务前校验，不以会话命中绕过验证。
+- 默认空闲 60 秒，范围 0–1800 秒。设为 0 时按 RPC 释放。后台每秒检查空闲时间，手动释放不会中断进行中的推理。取消、超时和协议错误丢弃该进程，不自动重发。`benchmark`、`probe`、`unload` 不复用已有会话。独立 DirectML 仍按任务建立会话并验证设备。
+- 完成记录区分总耗时、加载或复用开销、实际推理时间及进程工作集。工作集由推理进程在返回结果前采样，并非显存或实时峰值。旧运行时缺失指标时不估算。
+- 真实回归：先构建 release `aa_infer` 并在其旁放置 CPU ONNX Runtime。将 `AA_TEST_VITS` 指向含词典、音素表和模型的目录，`AA_TEST_MODNET` 指向包含 `model.onnx` 和 `portrait.jpg` 的目录，再执行 `cargo test --release --locked -p animation-agent --lib -- real_cpu_batch real_residency_and_release --ignored --test-threads=1`。不要把模型权重打包到发行版。

@@ -1,0 +1,361 @@
+use super::*;
+use anyhow::Context;
+use std::{fs, path::Path, sync::atomic::AtomicBool};
+use tempfile::NamedTempFile;
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct Job {
+    adapter: String,
+    repo: String,
+    revision: String,
+    input: PathBuf,
+    reference: String,
+}
+impl Center {
+    pub(super) fn local_model(&self, key: &str) -> Option<&Model> {
+        let repo = if key == "wav2vec" {
+            self.recognition.strip_prefix("local:")?
+        } else {
+            self.enhancements.get(key)?
+        };
+        self.entries
+            .iter()
+            .flatten()
+            .find(|m| m.adapter == key && m.repo == repo && self.installed_repos.contains(repo))
+    }
+    pub(super) fn local_buttons(&mut self, ui: &mut Ui, image: bool) {
+        ui.horizontal_wrapped(|ui| {
+            for (key, name, hint) in [
+                ("gtcrn", "录音降噪", "输出 16 kHz WAV"),
+                (
+                    "kim",
+                    "人声分离",
+                    "输出人声及伴奏 WAV，推理进程峰值约 2.6 GB",
+                ),
+                ("anime4x", "图片超分 ×4", "最多 210 万像素，保存为透明 PNG"),
+            ] {
+                if image == (key == "anime4x")
+                    && self.local_model(key).is_some()
+                    && ui
+                        .button(format!("{name}…"))
+                        .on_hover_text(format!("{hint}。添加到队列，在原文件旁生成副本。"))
+                        .clicked()
+                {
+                    self.choose_local(key, name, String::new());
+                }
+            }
+        });
+    }
+    pub(in crate::desktop::models) fn local_audio(&mut self, ui: &mut Ui) {
+        if self.local_model("wav2vec").is_none() {
+            ui.weak("请检查本地识别模型是否已安装");
+            return;
+        }
+        ui.strong("本地中文识别 · 最长 120 秒");
+        ui.add(
+            egui::TextEdit::multiline(&mut self.reference)
+                .desired_rows(2)
+                .char_limit(3000)
+                .hint_text("留空自动转写；粘贴对应的简体中文台词，按字强制对齐。"),
+        );
+        let name = if self.reference.trim().is_empty() {
+            "中文转写"
+        } else {
+            "强制对齐"
+        };
+        if ui
+            .button(format!("选择录音或视频 · {name}加入队列…"))
+            .clicked()
+            && self.choose_local("wav2vec", name, self.reference.trim().to_owned())
+        {
+            self.audio_open = false;
+        }
+    }
+    fn choose_local(&mut self, key: &str, name: &str, reference: String) -> bool {
+        let Some(m) = self.local_model(key) else {
+            return false;
+        };
+        let picker = rfd::FileDialog::new();
+        let input = if key == "anime4x" {
+            picker.add_filter("图片", &["png", "jpg", "jpeg", "webp"])
+        } else {
+            picker.set_title("选择音视频 · 最长 120 秒").add_filter(
+                "音视频",
+                &["wav", "mp3", "flac", "ogg", "mp4", "mkv", "mov", "webm"],
+            )
+        };
+        let Some(input) = input.pick_file() else {
+            return false;
+        };
+        let title = format!(
+            "{name} · {}",
+            input.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let job = Job {
+            adapter: key.into(),
+            repo: m.repo.clone(),
+            revision: m.revision.clone(),
+            input,
+            reference,
+        };
+        self.queue.push(title, Work::Local(job));
+        self.queue.open = true;
+        true
+    }
+    pub(super) fn dispatch_local(&mut self, j: Job) {
+        let Some(m) = self
+            .local_model(&j.adapter)
+            .filter(|m| m.repo == j.repo && m.revision == j.revision)
+            .cloned()
+        else {
+            self.queue
+                .finish(false, "模型绑定或版本已改变，请重新添加".into());
+            return;
+        };
+        self.cancel = Default::default();
+        self.stage = Default::default();
+        let cancel = self.cancel.clone();
+        let stage = self.stage.clone();
+        let asr = j.adapter == "wav2vec";
+        let run = move || execute(&m, j, &cancel, &|v| *stage.lock().unwrap() = v.to_owned());
+        if asr {
+            self.transcribing = Some(std::thread::spawn(move || match run()? {
+                Output::Transcript(src) => Ok(src),
+                _ => anyhow::bail!("未返回逐字结果"),
+            }))
+        } else {
+            self.matte = Some(std::thread::spawn(move || match run()? {
+                Output::Files(msg) => Ok(msg),
+                _ => anyhow::bail!("未生成文件"),
+            }))
+        }
+    }
+}
+enum Output {
+    Transcript(recording::Source),
+    Files(String),
+}
+fn decode(path: &Path, cancel: &AtomicBool) -> Result<(Vec<f32>, u32)> {
+    let mut pcm = vec![];
+    let mut rate = 0;
+    let mut consume = |data: &[f32], hz: u32| {
+        ensure!(!cancel.load(Ordering::Relaxed), "已取消");
+        ensure!(
+            (8000..=192000).contains(&hz)
+                && (rate == 0 || rate == hz)
+                && pcm.len() + data.len() <= hz as usize * 240,
+            "音频格式不支持或超过 120 秒"
+        );
+        rate = hz;
+        pcm.extend_from_slice(data);
+        Ok(())
+    };
+    if media::video::is_supported_path(path) {
+        media::video::audio_window(
+            &media::video_audio_executable()?,
+            path,
+            0.,
+            Some(120100.),
+            consume,
+        )?
+    } else {
+        media::stream_decode(path, &mut consume)?
+    }
+    ensure!(rate > 0 && !pcm.is_empty() && pcm.len() % 2 == 0, "无音轨");
+    Ok((pcm, rate))
+}
+// Integrate source samples over each output interval when downsampling.
+fn resample(pcm: &[f32], hz: u32, stereo: bool) -> Vec<f32> {
+    let rate = if stereo { 44100 } else { 16000 };
+    let frames = pcm.len() / 2;
+    let mut data = Vec::new();
+    let step = hz as f64 / rate as f64;
+    for i in 0..frames * rate / hz as usize {
+        let a = i as f64 * step;
+        let b = ((i + 1) as f64 * step).min(frames as f64);
+        let mut pair = [0.; 2];
+        for j in a.floor() as usize..b.ceil() as usize {
+            let weight = ((b.min((j + 1) as f64) - a.max(j as f64)) / step) as f32;
+            for k in 0..2 {
+                pair[k] += pcm[j * 2 + k] * weight;
+            }
+        }
+        if stereo {
+            data.extend(pair)
+        } else {
+            data.push((pair[0] + pair[1]) * 0.5)
+        }
+    }
+    data
+}
+fn publish(src: &Path, suffix: &str, data: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    let mut tmp = NamedTempFile::new_in(src.parent().context("缺少输出目录")?)?;
+    tmp.write_all(data)?;
+    tmp.flush()?;
+    let stem = src.file_stem().context("文件名无效")?.to_string_lossy();
+    for i in 0..1000 {
+        let path = src.with_file_name(if i == 0 {
+            format!("{stem}-{suffix}")
+        } else {
+            format!("{stem}-{i}-{suffix}")
+        });
+        match tmp.persist_noclobber(&path) {
+            Ok(_) => return Ok(path),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => tmp = e.file,
+            Err(e) => return Err(e.error.into()),
+        }
+    }
+    anyhow::bail!("同名文件过多")
+}
+fn execute(m: &Model, j: Job, cancel: &AtomicBool, progress: &dyn Fn(&str)) -> Result<Output> {
+    execute_in(m, &m.dir()?, j, cancel, progress)
+}
+fn execute_in(
+    m: &Model,
+    dir: &Path,
+    j: Job,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(&str),
+) -> Result<Output> {
+    m.verify(dir)?;
+    let raw = NamedTempFile::new()?;
+    let out = NamedTempFile::new()?;
+    let image = m.adapter == "anime4x";
+    let stereo = m.adapter == "kim";
+    let (pcm, hz) = if image {
+        (vec![], 0)
+    } else {
+        decode(&j.input, cancel)?
+    };
+    let x = if image {
+        vec![]
+    } else {
+        resample(&pcm, hz, stereo)
+    };
+    if !image {
+        fs::write(
+            raw.path(),
+            x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+        )?
+    }
+    let target: String = j
+        .reference
+        .chars()
+        .filter(|&c| recording::spoken(c))
+        .collect();
+    ensure!(
+        j.reference.is_empty() || !target.is_empty(),
+        "请输入有效台词"
+    );
+    resident::run(
+        m,
+        serde_json::json!({"op":"run","adapter":m.adapter,"path":dir,"input":if image{j.input.as_path()}else{raw.path()},"output":out.path(),"target":target}),
+        cancel,
+        progress,
+    )?;
+    ensure!(!cancel.load(Ordering::Relaxed), "已取消");
+    let data = fs::read(out.path())?;
+    let path = match m.adapter.as_str() {
+        "wav2vec" => {
+            return Ok(Output::Transcript(recording::local_source(
+                pcm,
+                hz,
+                serde_json::from_slice(&data)?,
+                j.reference,
+            )?));
+        }
+        "anime4x" => {
+            ensure!(data.starts_with(b"\x89PNG\r\n\x1a\n"), "无效 PNG");
+            publish(&j.input, "4x.png", &data)?
+        }
+        "gtcrn" | "kim" => {
+            ensure!(data.len() == x.len() * 4, "音频长度不匹配");
+            let y: Vec<_> = data
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .collect();
+            ensure!(y.iter().all(|v| v.is_finite()), "音频数据无效");
+            if stereo {
+                let backing: Vec<_> = x.iter().zip(&y).map(|(a, b)| a - b).collect();
+                let voice = publish(&j.input, "人声.wav", &recording::wave(&y, 44100))?;
+                let other = publish(&j.input, "伴奏.wav", &recording::wave(&backing, 44100))
+                    .with_context(|| format!("人声已保存至 {}，伴奏保存失败", voice.display()))?;
+                return Ok(Output::Files(format!(
+                    "{}\n{}",
+                    voice.display(),
+                    other.display()
+                )));
+            }
+            let pair: Vec<_> = y.iter().flat_map(|v| [*v, *v]).collect();
+            publish(&j.input, "降噪.wav", &recording::wave(&pair, 16000))?
+        }
+        _ => anyhow::bail!("未知任务"),
+    };
+    Ok(Output::Files(path.display().to_string()))
+}
+#[test]
+fn preserves_sources() -> Result<()> {
+    assert_eq!(resample(&[1.; 12], 48000, false), vec![1.; 2]);
+    let dir = tempfile::tempdir()?;
+    let p = dir.path().join("a.wav");
+    let a = publish(&p, "降噪.wav", b"one")?;
+    let b = publish(&p, "降噪.wav", b"two")?;
+    assert_ne!(a, b);
+    assert_eq!(fs::read(a)?, b"one");
+    Ok(())
+}
+#[test]
+#[ignore = "AA_LOCAL_FIXTURES: model folders, speech.wav and in.png; needs release infer"]
+fn real_local_jobs() -> Result<()> {
+    let root = PathBuf::from(std::env::var("AA_LOCAL_FIXTURES")?);
+    let tmp = tempfile::tempdir()?;
+    let audio = tmp.path().join("台词.wav");
+    let img = tmp.path().join("原图.png");
+    fs::copy(root.join("speech.wav"), &audio)?;
+    fs::copy(root.join("in.png"), &img)?;
+    for (a, reference) in [
+        ("wav2vec", ""),
+        ("wav2vec", "你好，中国。"),
+        ("gtcrn", ""),
+        ("kim", ""),
+        ("anime4x", ""),
+    ] {
+        let m = catalog()?.into_iter().find(|m| m.adapter == a).unwrap();
+        let j = Job {
+            adapter: a.into(),
+            repo: m.repo.clone(),
+            revision: m.revision.clone(),
+            input: if a == "anime4x" {
+                img.clone()
+            } else {
+                audio.clone()
+            },
+            reference: reference.into(),
+        };
+        match execute_in(&m, &root.join(a), j, &AtomicBool::new(false), &|_| {})? {
+            Output::Transcript(src) => {
+                assert!(!src.text.is_empty());
+                if !reference.is_empty() {
+                    assert_eq!(src.text, reference)
+                }
+                println!("{}", src.text)
+            }
+            Output::Files(files) => {
+                for path in files.lines() {
+                    if a == "anime4x" {
+                        let expected = image::image_dimensions(&img)?;
+                        assert_eq!(
+                            image::image_dimensions(path)?,
+                            (expected.0 * 4, expected.1 * 4)
+                        );
+                    } else {
+                        let (pcm, hz) = media::decode(Path::new(path))?;
+                        let (src, rate) = media::decode(&audio)?;
+                        assert!((pcm.len() as f64 / hz - src.len() as f64 / rate).abs() < 0.001);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}

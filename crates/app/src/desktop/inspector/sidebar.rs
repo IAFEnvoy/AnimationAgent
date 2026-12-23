@@ -11,18 +11,17 @@ pub(in crate::desktop) fn script_list(
     ui: &mut Ui,
     doc: &mut Document,
     search: &mut String,
+    can_speak: bool,
 ) -> (Option<ScriptSelection>, bool) {
     let (added, batch) = ui
         .horizontal(|ui| {
             let added = script::add_menu(ui, doc);
             let batch = ui
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let needs_audio = arr(doc.scene(), "script").iter().any(|block| {
-                        block["type"] != "action"
-                            && !st(block, "text").trim().is_empty()
-                            && !block["ttsConfig"]["audioPath"].is_string()
-                    });
-                    ui.add_enabled(needs_audio, Button::new("批量配音"))
+                    if !can_speak {
+                        return false;
+                    }
+                    ui.add(Button::new("批量配音入队"))
                         .on_hover_text("为本场还没有配音的台词合成语音")
                         .clicked()
                 })

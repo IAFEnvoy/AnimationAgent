@@ -1,4 +1,5 @@
 mod cutout;
+mod queue;
 pub(super) mod recording;
 mod runtimes;
 use crate::ai::{Model, Provider, catalog};
@@ -19,6 +20,13 @@ struct Task {
 #[derive(Default)]
 pub(crate) struct Center {
     pub open: bool,
+    queue: queue::Queue,
+    http_enabled: bool,
+    cutout: String,
+    enhancements: std::collections::BTreeMap<String, String>,
+    reference: String,
+    audio_open: bool,
+    audio_message: String,
     pub provider: Provider,
     pub speaker: u32,
     profiles: Vec<Profile>,
@@ -39,6 +47,7 @@ pub(crate) struct Center {
     message: String,
     filter: String,
     entries: Option<Vec<Model>>,
+    installed_repos: std::collections::HashSet<String>,
 }
 impl Center {
     pub fn new() -> Self {
@@ -49,9 +58,14 @@ impl Center {
             ),
             ..Default::default()
         };
+        state.entries = catalog().ok();
+        state.refresh_installed();
         match Settings::load() {
             Ok(cfg) => {
                 state.provider = cfg.provider;
+                state.cutout = cfg.cutout;
+                state.enhancements = cfg.enhancements;
+                state.http_enabled = cfg.http_enabled;
                 state.speaker = cfg.speaker;
                 state.profiles = cfg.profiles;
                 state.recognition = cfg.recognition;
@@ -64,11 +78,19 @@ impl Center {
         if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("api-editor") {
             state.draft = Some(PLATFORMS[0].instance());
         }
+        state.restore_queue();
         state
     }
     pub fn controls(&mut self, ui: &mut Ui, endpoint: &mut String, voice: &mut u32) {
+        if !self.bound() {
+            ui.weak("未绑定默认配音服务");
+            return;
+        }
         if let Provider::LocalCpu(repo) = &self.provider {
             ui.label(format!("本地 CPU · {repo}"));
+            if repo.ends_with("/vits-melo-tts-zh_en") {
+                return;
+            }
             ui.add(
                 egui::DragValue::new(&mut self.speaker)
                     .range(0..=173)
@@ -89,6 +111,7 @@ impl Center {
         }
         if self.task.as_ref().is_some_and(|t| t.handle.is_finished()) {
             let result = self.task.take().unwrap().handle.join();
+            self.refresh_installed();
             let ok = matches!(result, Ok(Ok(())));
             tray.send(
                 if ok {
@@ -110,30 +133,36 @@ impl Center {
                 let ok = matches!(result, Ok(Ok(_)));
                 tray.send(
                     if ok {
-                        "本地抠图完成。"
+                        "本地素材处理完成。"
                     } else {
-                        "本地抠图失败。"
+                        "本地素材处理失败。"
                     },
                     !ok,
                 );
-                self.message = match result {
+                let msg = match result {
                     Ok(Ok(msg)) => msg,
-                    Ok(Err(e)) => format!("抠图失败：{e:#}"),
-                    Err(_) => "抠图线程中断".into(),
+                    Ok(Err(e)) => format!("素材处理失败：{e:#}"),
+                    Err(_) => "素材处理线程中断".into(),
                 };
+                self.queue.finish(ok, msg);
             } else {
-                self.message = format!("本地抠图：{}…", self.stage.lock().unwrap());
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(150));
             }
         }
     }
-    pub(super) fn profile_count(&self) -> usize { self.profiles.len() }
+    pub(super) fn profile_count(&self) -> usize {
+        self.profiles.len()
+    }
     pub(super) fn requested_page(&self) -> super::settings::Page {
         use super::settings::Page;
-        if self.draft.is_some() { Page::Api } else { Page::Models }
+        if self.draft.is_some() {
+            Page::Api
+        } else {
+            Page::Models
+        }
     }
-    pub(super) fn settings_page(&mut self, ui:&mut Ui, doc:&mut super::Document,height:f32,page:super::settings::Page) {
+    pub(super) fn settings_page(&mut self, ui: &mut Ui, height: f32, page: super::settings::Page) {
         use super::settings::Page;
         if self.entries.is_none() {
             match catalog() {
@@ -141,149 +170,158 @@ impl Center {
                 Err(e) => self.message = e.to_string(),
             }
         }
-        let w=ui.available_width();
-        let h=(height-48.).max(180.);
-                ui.horizontal_top(|ui| {
-                    let left = (w * 0.32).min(268.);
-                    ui.vertical(|ui| {
-                        ui.set_width(left);
-                        egui::ScrollArea::vertical()
-                            .id_salt("defaults")
-                            .max_height(h)
-                            .show(ui, |ui| self.defaults(ui,doc));
-                    });
-                    ui.add_sized([1., h], egui::Separator::default().vertical());
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width());
-                        if self.matte.is_some() && ui.button("取消抠图").clicked(){self.cancel.store(true,Ordering::Relaxed);}
-                        if page == Page::Runtime {egui::ScrollArea::vertical().max_height(h-38.).show(ui,|ui|self.runtimes.show(ui,self.entries.as_deref().unwrap_or_default(),self.matte.is_some()));return;}
-                        if page == Page::Api {
-                            egui::ScrollArea::vertical()
-                                .id_salt("apis")
-                                .max_height(h - 38.)
-                                .show(ui, |ui| self.services(ui));
-                            return;
-                        }
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.filter)
-                                .hint_text("搜索名称、功能或 Hugging Face ID")
-                                .desired_width(f32::INFINITY),
-                        );
-                        if let Some(t) = &self.task {
-                            ui.add(
-                                egui::ProgressBar::new(
-                                    t.done.load(Ordering::Relaxed) as f32 / t.total as f32,
-                                )
-                                .show_percentage(),
-                            );
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_millis(150));
-                        }
+        let w = ui.available_width();
+        let h = (height - 48.).max(180.);
+        ui.horizontal_top(|ui| {
+            let left = (w * 0.32).min(268.);
+            ui.vertical(|ui| {
+                ui.set_width(left);
+                egui::ScrollArea::vertical()
+                    .id_salt("defaults")
+                    .max_height(h)
+                    .show(ui, |ui| self.defaults(ui));
+            });
+            ui.add_sized([1., h], egui::Separator::default().vertical());
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                if page == Page::Runtime {
+                    egui::ScrollArea::vertical()
+                        .max_height(h - 38.)
+                        .show(ui, |ui| {
+                            self.runtimes.show(
+                                ui,
+                                self.entries.as_deref().unwrap_or_default(),
+                                self.matte.is_some(),
+                            )
+                        });
+                    return;
+                }
+                if page == Page::Api {
+                    egui::ScrollArea::vertical()
+                        .id_salt("apis")
+                        .max_height(h - 38.)
+                        .show(ui, |ui| self.services(ui));
+                    return;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text("搜索名称、功能或 Hugging Face ID")
+                        .desired_width(f32::INFINITY),
+                );
+                if let Some(t) = &self.task {
+                    ui.add(
+                        egui::ProgressBar::new(
+                            t.done.load(Ordering::Relaxed) as f32 / t.total as f32,
+                        )
+                        .show_percentage(),
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(150));
+                }
 
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .max_height(h - 70.)
-                            .show(ui, |ui| {
-                                for m in self.entries.iter().flatten() {
-                                    if !format!("{} {} {}", m.name, m.category, m.repo)
-                                        .to_lowercase()
-                                        .contains(&self.filter.to_lowercase())
-                                    {
-                                        continue;
-                                    }
-                                    ui.push_id(&m.repo, |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.strong(&m.name);
-                                            ui.weak(&m.category);
-                                            let (r, _) = ui.allocate_exact_size(
-                                                egui::vec2(77., 16.),
-                                                egui::Sense::hover(),
-                                            );
-                                            for i in 0..5 {
-                                                let center = r.left_center()
-                                                    + egui::vec2(8. + 15. * i as f32, 0.);
-                                                let color = if i < m.stars {
-                                                    Color32::from_rgb(247, 191, 83)
-                                                } else {
-                                                    Color32::DARK_GRAY
-                                                };
-                                                let points: Vec<_> = (0..5)
-                                                    .map(|j| {
-                                                        center
-                                                            + egui::Vec2::angled(
-                                                                j as f32 * std::f32::consts::TAU
-                                                                    / 5.
-                                                                    - std::f32::consts::FRAC_PI_2,
-                                                            ) * 7.
-                                                    })
-                                                    .collect();
-                                                for j in 0..5 {
-                                                    ui.painter().add(egui::Shape::convex_polygon(
-                                                        vec![
-                                                            center,
-                                                            points[j],
-                                                            points[(j + 2) % 5],
-                                                        ],
-                                                        color,
-                                                        egui::Stroke::NONE,
-                                                    ));
-                                                }
-                                            }
-                                        });
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.hyperlink_to(&m.repo, m.url());
-                                            ui.weak(&m.license);
-                                            if !matches!(m.adapter.as_str(),"vits-zh"|"modnet") {
-                                                ui.weak("候选 · 未适配");
-                                            }
-                                        });
-                                        if matches!(m.adapter.as_str(),"vits-zh"|"modnet")
-                                            && let Ok(dir) = m.dir()
-                                        {
-                                            let total = m.files.iter().map(|a| a.size).sum::<u64>();
-                                            let ready = m.files.iter().all(|a| {
-                                                dir.join(&a.name)
-                                                    .metadata()
-                                                    .is_ok_and(|f| f.len() == a.size)
-                                            });
-                                            ui.add_enabled_ui(self.task.is_none(), |ui| {
-                                                ui.horizontal_wrapped(|ui| {
-                                        let download = ui
-                                            .button(format!(
-                                                "下载 / 修复 · {:.1} MB",
-                                                total as f32 / 1e6
-                                            ))
-                                            .clicked();
-                                        let folder = if ui.button("从文件夹导入…").clicked()
-                                        {
-                                            rfd::FileDialog::new().pick_folder()
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(h - 70.)
+                    .show(ui, |ui| {
+                        for m in self.entries.iter().flatten() {
+                            if !format!("{} {} {}", m.name, m.category, m.repo)
+                                .to_lowercase()
+                                .contains(&self.filter.to_lowercase())
+                            {
+                                continue;
+                            }
+                            ui.push_id(&m.repo, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&m.name);
+                                    ui.weak(&m.category);
+                                    let (r, _) = ui.allocate_exact_size(
+                                        egui::vec2(77., 16.),
+                                        egui::Sense::hover(),
+                                    );
+                                    for i in 0..5 {
+                                        let center =
+                                            r.left_center() + egui::vec2(8. + 15. * i as f32, 0.);
+                                        let color = if i < m.stars {
+                                            Color32::from_rgb(247, 191, 83)
                                         } else {
-                                            None
+                                            Color32::DARK_GRAY
                                         };
-                                        let verify = ui.button("校验目录").clicked();
-                                        if m.adapter=="modnet" && ui.add_enabled(ready && self.matte.is_none() && !self.runtimes.busy(),egui::Button::new("选择图片抠图…")).clicked(){self.cancel=Default::default();self.stage=Default::default();self.matte=cutout::start(m.clone(),self.cancel.clone(),self.stage.clone());}
-                                        if m.adapter=="vits-zh" && ui
-                                            .add_enabled(ready, egui::Button::new("选为配音"))
-                                            .clicked()
-                                        {
-                                            self.provider = Provider::LocalCpu(m.repo.clone());
-                                            self.message =
-                                                "已选择本地音色，点击左侧保存默认设置".into();
+                                        let points: Vec<_> = (0..5)
+                                            .map(|j| {
+                                                center
+                                                    + egui::Vec2::angled(
+                                                        j as f32 * std::f32::consts::TAU / 5.
+                                                            - std::f32::consts::FRAC_PI_2,
+                                                    ) * 7.
+                                            })
+                                            .collect();
+                                        for j in 0..5 {
+                                            ui.painter().add(egui::Shape::convex_polygon(
+                                                vec![center, points[j], points[(j + 2) % 5]],
+                                                color,
+                                                egui::Stroke::NONE,
+                                            ));
                                         }
-                                        if verify || download || folder.is_some() {
-                                            let done = Arc::new(AtomicU64::new(0));
-                                            let count = done.clone();
-                                            let m = m.clone();
-                                            let dir = dir.clone();
-                                            self.message = String::new();
-                                            self.task = Some(Task {
-                                                done,
-                                                total,
-                                                handle: std::thread::spawn(move || {
-                                                    if verify {
-                                                        return m.verify(&dir);
-                                                    }
-                                                    tokio::runtime::Builder::new_current_thread()
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.hyperlink_to(&m.repo, m.url());
+                                    ui.weak(&m.license);
+                                    if !m.adapted() {
+                                        ui.weak("候选 · 未适配");
+                                    }
+                                });
+                                if m.adapted()
+                                    && let Ok(dir) = m.dir()
+                                {
+                                    let total = m.files.iter().map(|a| a.size).sum::<u64>();
+                                    let ready = m.files.iter().all(|a| {
+                                        dir.join(&a.name)
+                                            .metadata()
+                                            .is_ok_and(|f| f.len() == a.size)
+                                    });
+                                    ui.add_enabled_ui(self.task.is_none(), |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let download = ui
+                                                .button(format!(
+                                                    "下载 / 修复 · {:.1} MB",
+                                                    total as f32 / 1e6
+                                                ))
+                                                .clicked();
+                                            let folder = if ui.button("从文件夹导入…").clicked()
+                                            {
+                                                rfd::FileDialog::new().pick_folder()
+                                            } else {
+                                                None
+                                            };
+                                            let verify = ui.button("校验目录").clicked();
+                                            if m.is_tts()
+                                                && ui
+                                                    .add_enabled(
+                                                        ready,
+                                                        egui::Button::new("选为配音"),
+                                                    )
+                                                    .clicked()
+                                            {
+                                                self.provider = Provider::LocalCpu(m.repo.clone());
+                                                self.message =
+                                                    "已选择本地音色，点击左侧保存默认设置".into();
+                                            }
+                                            if verify || download || folder.is_some() {
+                                                let done = Arc::new(AtomicU64::new(0));
+                                                let count = done.clone();
+                                                let m = m.clone();
+                                                let dir = dir.clone();
+                                                self.message = String::new();
+                                                self.task = Some(Task {
+                                                    done,
+                                                    total,
+                                                    handle: std::thread::spawn(move || {
+                                                        if verify {
+                                                            return m.verify(&dir);
+                                                        }
+                                                        tokio::runtime::Builder::new_current_thread(
+                                                        )
                                                         .enable_all()
                                                         .build()?
                                                         .block_on(m.install(
@@ -291,36 +329,36 @@ impl Center {
                                                             folder.as_deref(),
                                                             count,
                                                         ))
-                                                }),
-                                            });
-                                            ui.ctx().request_repaint();
-                                        }
+                                                    }),
+                                                });
+                                                ui.ctx().request_repaint();
+                                            }
+                                        });
                                     });
-                                            });
-                                            ui.collapsing(
-                                                "手动放入文件 · 查看路径和哈希",
-                                                |ui| {
-                                                    ui.label(dir.display().to_string());
-                                                    for f in &m.files {
-                                                        ui.label(&f.name);
-                                                        ui.small(&f.sha256);
-                                                    }
-                                                },
-                                            );
-                                        }
-                                        ui.add_space(5.);
-                                        ui.separator();
-                                    });
+                                    ui.collapsing(
+                                        "手动放入文件 · 查看路径和哈希",
+                                        |ui| {
+                                            ui.label(dir.display().to_string());
+                                            for f in &m.files {
+                                                ui.label(&f.name);
+                                                ui.small(&f.sha256);
+                                            }
+                                        },
+                                    );
                                 }
+                                ui.add_space(5.);
+                                ui.separator();
                             });
+                        }
                     });
-                });
-                ui.separator();
-                if self.message.is_empty() {
-                    ui.weak("星级表示动画制作推荐度 · 云端任务需确认 · 本地失败不自动转云");
-                } else {
-                    ui.label(&self.message);
-                }
+            });
+        });
+        ui.separator();
+        if self.message.is_empty() {
+            ui.weak("星级表示动画制作推荐度 · 云端任务需确认 · 本地失败不自动转云");
+        } else {
+            ui.label(&self.message);
+        }
     }
 }
 impl Center {
@@ -328,8 +366,12 @@ impl Center {
         if self.load_error {
             return false;
         }
+        self.refresh_installed();
         let cfg = Settings {
             provider: self.provider.clone(),
+            http_enabled: self.http_enabled,
+            cutout: self.cutout.clone(),
+            enhancements: self.enhancements.clone(),
             speaker: self.speaker,
             recognition: self.recognition.clone(),
             profiles: self.profiles.clone(),
@@ -349,6 +391,7 @@ impl Center {
         anyhow::ensure!(!self.load_error, "AI 服务配置读取失败，请先修复设置");
         let id = cfg["aaService"].as_str().unwrap_or("");
         let provider = match id {
+            "" if !self.bound() => anyhow::bail!("请先在模型与服务中绑定配音服务"),
             "" => self.provider.clone(),
             "http" => Provider::Http,
             _ if id.starts_with("local:") => Provider::LocalCpu(id[6..].into()),
@@ -386,14 +429,16 @@ impl Center {
                 p,
                 &format!("{} 段台词及配音参数，音色：{}", g.lines.len(), p.voice),
             ),
-            Provider::Http if !matches!(self.provider, Provider::Http) => crate::dialog::confirm(
-                "确认人物 HTTP 配音",
-                format!(
-                    "人物设置将覆盖全局服务，发送 {} 段台词至 {}。继续吗？",
-                    g.lines.len(),
-                    endpoint
-                ),
-            ),
+            Provider::Http if !self.http_enabled || !matches!(self.provider, Provider::Http) => {
+                crate::dialog::confirm(
+                    "确认人物 HTTP 配音",
+                    format!(
+                        "人物设置将覆盖全局服务，发送 {} 段台词至 {}。继续吗？",
+                        g.lines.len(),
+                        endpoint
+                    ),
+                )
+            }
             _ => true,
         })
     }
@@ -408,12 +453,7 @@ impl Center {
         if self.entries.is_none() {
             self.entries = catalog().ok();
         }
-        for m in self
-            .entries
-            .iter()
-            .flatten()
-            .filter(|m| m.adapter == "vits-zh")
-        {
+        for m in self.entries.iter().flatten().filter(|m| m.is_tts()) {
             if let Ok(dir) = m.dir()
                 && m.files.iter().all(|f| {
                     dir.join(&f.name)
@@ -447,7 +487,9 @@ impl Center {
                 cfg.as_object_mut().unwrap().remove(k);
             }
         }
-        if let Err(e) = self.resolve_voice(cfg) {
+        if (!id.is_empty() || self.bound())
+            && let Err(e) = self.resolve_voice(cfg)
+        {
             ui.colored_label(Color32::LIGHT_RED, e.to_string());
         }
         if let Some(name) = id.strip_prefix("api:")
@@ -486,7 +528,7 @@ impl Center {
                 }
             }
         }
-        if id.starts_with("local:") {
+        if id.starts_with("local:") && !id.ends_with("/vits-melo-tts-zh_en") {
             let mut speaker = cfg["aaSpeaker"].as_u64().unwrap_or(self.speaker as u64);
             if ui
                 .add(
@@ -501,12 +543,13 @@ impl Center {
         }
         id == "http" || (id.is_empty() && matches!(self.provider, Provider::Http))
     }
-    fn defaults(&mut self, ui: &mut Ui, doc: &mut super::Document) {
-        ui.strong("默认服务");
+    fn defaults(&mut self, ui: &mut Ui) {
+        ui.strong("功能绑定");
         ui.add_space(12.);
         ui.label("语音合成");
         let label = match &self.provider {
-            Provider::Http => "原有 HTTP 配音".into(),
+            Provider::Http if !self.http_enabled => "未启用".into(),
+            Provider::Http => "HTTP 配音".into(),
             Provider::LocalCpu(repo) => self
                 .entries
                 .iter()
@@ -521,13 +564,19 @@ impl Center {
             .truncate()
             .selected_text(label)
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.provider, Provider::Http, "原有 HTTP 配音");
-                for m in self
-                    .entries
-                    .iter()
-                    .flatten()
-                    .filter(|m| m.adapter == "vits-zh")
-                {
+                for (enabled, name) in [(false, "未启用"), (true, "HTTP 配音")] {
+                    if ui
+                        .selectable_label(
+                            matches!(self.provider, Provider::Http) && self.http_enabled == enabled,
+                            name,
+                        )
+                        .clicked()
+                    {
+                        self.provider = Provider::Http;
+                        self.http_enabled = enabled;
+                    }
+                }
+                for m in self.entries.iter().flatten().filter(|m| m.is_tts()) {
                     if let Ok(dir) = m.dir()
                         && m.files.iter().all(|f| {
                             dir.join(&f.name)
@@ -552,7 +601,8 @@ impl Center {
                     );
                 }
             });
-        if matches!(self.provider, Provider::LocalCpu(_)) {
+        if matches!(&self.provider, Provider::LocalCpu(repo) if !repo.ends_with("/vits-melo-tts-zh_en"))
+        {
             ui.add(
                 egui::DragValue::new(&mut self.speaker)
                     .range(0..=173)
@@ -560,28 +610,118 @@ impl Center {
             );
         }
         ui.add_space(12.);
-        ui.label("语音转文字");
+        ui.label("语音转文字 / 中文强制对齐");
         egui::ComboBox::from_id_salt("stt-default")
             .width(ui.available_width())
             .truncate()
             .selected_text(if self.recognition.is_empty() {
                 "未启用"
+            } else if self.recognition.starts_with("local:") {
+                "本地 · Wav2Vec2 中文"
             } else {
                 &self.recognition
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.recognition, String::new(), "未启用");
+                for m in self
+                    .entries
+                    .iter()
+                    .flatten()
+                    .filter(|m| m.adapter == "wav2vec" && Self::installed(m))
+                {
+                    ui.selectable_value(
+                        &mut self.recognition,
+                        format!("local:{}", m.repo),
+                        &m.name,
+                    );
+                }
                 for p in self.profiles.iter().filter(|p| p.recognition()) {
                     ui.selectable_value(&mut self.recognition, p.name.clone(), &p.name);
                 }
             });
         ui.add_space(10.);
+        ui.label("智能抠图");
+        let choices = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|m| m.adapter == "modnet" && Self::installed(m))
+            .collect::<Vec<_>>();
+        let label = choices.iter().find(|m| m.repo == self.cutout).map_or(
+            if self.cutout.is_empty() {
+                "未启用"
+            } else {
+                "模型不可用"
+            },
+            |m| m.name.as_str(),
+        );
+        egui::ComboBox::from_id_salt("cutout-default")
+            .width(ui.available_width())
+            .truncate()
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.cutout, String::new(), "未启用");
+                for m in choices {
+                    ui.selectable_value(&mut self.cutout, m.repo.clone(), &m.name);
+                }
+            });
+        ui.add_space(10.);
+        for (key, label) in [
+            ("gtcrn", "音频降噪"),
+            ("kim", "人声分离"),
+            ("anime4x", "图片超分辨率"),
+        ] {
+            ui.add_space(8.);
+            ui.label(label);
+            let binding = self.enhancements.entry(key.into()).or_default();
+            let choices = self
+                .entries
+                .iter()
+                .flatten()
+                .filter(|m| m.adapter == key && Self::installed(m));
+            let name = choices.clone().find(|m| m.repo == *binding).map_or(
+                if binding.is_empty() {
+                    "未启用"
+                } else {
+                    "模型缺失"
+                },
+                |m| m.name.as_str(),
+            );
+            egui::ComboBox::from_id_salt(key)
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(binding, String::new(), "未启用");
+                    for m in choices {
+                        ui.selectable_value(binding, m.repo.clone(), &m.name);
+                    }
+                });
+        }
+        ui.add_space(10.);
         if ui.button("保存默认设置").clicked() {
             self.save();
         }
         ui.add_space(8.);
-        ui.weak("下拉列表只显示已安装的模型和已配置的服务。配音前将校验模型文件。");
-        if let Some(p) = self
+        ui.weak("绑定后在剧本、配音或素材面板添加任务，从底栏 AI 队列统一开始处理。");
+        ui.separator();
+        ui.strong("更多 AI 能力");
+        for (name, description) in [
+            ("动作姿态识别", "真人视频转人物动作参考"),
+            ("AI 补帧", "提高低帧率动画流畅度"),
+            ("AI 视频生成", "生成背景、镜头及特殊素材"),
+        ] {
+            ui.label(name).on_hover_text(description);
+            ui.add_enabled(
+                false,
+                egui::Button::new("暂未实现").min_size(egui::vec2(ui.available_width(), 22.)),
+            );
+        }
+    }
+    fn audio(&mut self, ui: &mut Ui, doc: &mut super::Document) {
+        if self.recognition.starts_with("local:") {
+            self.local_audio(ui);
+        } else if let Some(p) = self
             .profiles
             .iter()
             .find(|p| p.name == self.recognition)
@@ -615,41 +755,15 @@ impl Center {
                         .desired_width(f32::INFINITY),
                 );
             }
-            let what = file
-                .as_ref()
-                .map(|f| format!("录音文件：{}", f.display()))
-                .unwrap_or_else(|| "填写的音频链接及其查询参数".into());
             if ui
                 .add_enabled(
-                    self.transcribing.is_none()
-                        && (file.is_some() || remote && !self.url.is_empty()),
-                    egui::Button::new("提交转写"),
+                    file.is_some() || remote && !self.url.trim().is_empty(),
+                    egui::Button::new("转写加入队列"),
                 )
                 .clicked()
-                && confirm_api(&p, &what)
             {
-                let url = self.url.clone();
-                self.transcript.clear();
-                self.recording = Default::default();
-                self.transcribing = Some(std::thread::spawn(move || {
-                    recording::recognize(p, url, file)
-                }));
-            }
-        }
-        if let Some(t) = &self.transcribing {
-            if t.is_finished() {
-                match self.transcribing.take().unwrap().join() {
-                    Ok(Ok(src)) => {
-                        self.transcript = src.text.clone();
-                        self.recording.source = Some(src);
-                    }
-                    Ok(Err(e)) => self.message = format!("{e:#}"),
-                    Err(_) => self.message = "转写任务中断".into(),
-                }
-            } else {
-                ui.spinner();
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(200));
+                self.enqueue_asr(p, file);
+                self.audio_open = false;
             }
         }
         if self.recording.source.is_some() {
@@ -664,26 +778,10 @@ impl Center {
             ui,
             doc,
             &mut self.transcript,
-            &mut self.message,
+            &mut self.audio_message,
             self.transcribing.is_none(),
         );
-        ui.weak("智能抠图：右侧模型列表 → MODNet → 选择图片抠图");
-        ui.separator();
-        ui.strong("更多 AI 能力");
-        for (name, description) in [
-            ("人声分离", "从已有视频提取对白"),
-            ("音频降噪", "清理录音噪声"),
-            ("图片超分辨率", "修复低清素材"),
-            ("动作姿态识别", "真人视频转人物动作参考"),
-            ("AI 补帧", "提高低帧率动画流畅度"),
-            ("AI 视频生成", "生成背景、镜头及特殊素材"),
-        ] {
-            ui.label(name).on_hover_text(description);
-            ui.add_enabled(
-                false,
-                egui::Button::new("暂未实现").min_size(egui::vec2(ui.available_width(), 22.)),
-            );
-        }
+        ui.label(&self.audio_message);
     }
     fn services(&mut self, ui: &mut Ui) {
         if let Some(p) = &mut self.draft {
@@ -864,16 +962,21 @@ impl Center {
         }
         if let Some(i) = remove {
             let p = self.profiles.remove(i);
-            let old = (self.provider.clone(), self.recognition.clone());
+            let old = (
+                self.provider.clone(),
+                self.recognition.clone(),
+                self.http_enabled,
+            );
             if self.recognition == p.name {
                 self.recognition.clear();
             }
             if matches!(&self.provider,Provider::ThirdPartyApi{service} if service==&p.name) {
                 self.provider = Provider::Http;
+                self.http_enabled = false;
             }
             if !self.save() {
                 self.profiles.insert(i, p);
-                (self.provider, self.recognition) = old;
+                (self.provider, self.recognition, self.http_enabled) = old;
             }
         }
     }
@@ -894,7 +997,10 @@ mod voice_tests {
     use serde_json::json;
     #[test]
     fn mixed_cast_keeps_script_indices_and_service_defaults() -> anyhow::Result<()> {
-        let mut center = Center::default();
+        let mut center = Center {
+            http_enabled: true,
+            ..Default::default()
+        };
         let mut profile = PLATFORMS[2].instance();
         profile.name = "cloud".into();
         profile.key = "dummy".into();

@@ -75,8 +75,26 @@ pub(super) fn recognize(p: Profile, url: String, file: Option<PathBuf>) -> Resul
     }
     Ok(src)
 }
-fn spoken(c: char) -> bool {
-    !crate::timeline::subtitles::separator(c) && !c.is_whitespace() && !"，,。.!！?？、；;：:…—“”‘’（）()《》\"".contains(c)
+pub(super) fn local_source(pcm: Vec<f32>, rate: u32, out: V, reference: String) -> Result<Source> {
+    let src = Source {
+        text: if reference.is_empty() {
+            st(&out, "text").into()
+        } else {
+            reference
+        },
+        marks: out["characters"].clone(),
+        ms: (pcm.len() as u64 * 500) / rate as u64,
+        pcm,
+        rate,
+    };
+    ensure!(src.marks.is_array(), "缺少逐字结果");
+    split(&src, &src.text)?;
+    Ok(src)
+}
+pub(super) fn spoken(c: char) -> bool {
+    !crate::timeline::subtitles::separator(c)
+        && !c.is_whitespace()
+        && !"，,。.!！?？、；;：:…—“”‘’（）()《》\"".contains(c)
 }
 fn estimate(src: &Source, chars: &[char]) -> Result<Vec<Mark>> {
     let spans = if src.pcm.is_empty() {
@@ -230,7 +248,7 @@ fn validate(lines: &[Line], ms: u64) -> Result<()> {
     }
     Ok(())
 }
-fn wave(samples: &[f32], rate: u32) -> Vec<u8> {
+pub(super) fn wave(samples: &[f32], rate: u32) -> Vec<u8> {
     let len = samples.len() as u32 * 2;
     let mut out = b"RIFF".to_vec();
     out.extend((36 + len).to_le_bytes());

@@ -450,7 +450,7 @@ impl Studio {
             let stats_width = stats
                 .as_deref()
                 .map_or(0., |text| text_width(ui, text, body_font.clone()));
-            let full_width = (ui.available_width() - 88.).max(0.);
+            let full_width = (ui.available_width() - 200.).max(0.);
             let show_stats = stats.is_some()
                 && full_width >= stats_width + gap + task_width + gap + TASK_STATUS_MIN_WIDTH;
             let left_width = if show_stats {
@@ -505,6 +505,7 @@ impl Studio {
             );
             ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
                 self.mcp_status.button(ui, &self.doc.path, false);
+                self.models.queue_button(ui);
                 if show_stats && let Some(stats) = stats {
                     ui.weak(stats);
                 }
@@ -525,8 +526,14 @@ impl Studio {
                 self.preview_panel(ui);
                 return Ok(());
             }
-            let (selection, batch) =
-                inspector::sidebar::script_list(ui, &mut self.doc, &mut self.script_search);
+            self.models.audio_button(ui);
+            let can_speak = self.models.can_speak(&self.doc, None);
+            let (selection, batch) = inspector::sidebar::script_list(
+                ui,
+                &mut self.doc,
+                &mut self.script_search,
+                can_speak,
+            );
             if let Some(selection) = selection {
                 self.stop();
                 self.doc.block = selection.index;
@@ -764,6 +771,7 @@ impl Studio {
         }
         self.stop_at_boundary();
         self.tick(ui)?;
+        self.poll_queue(ui);
         self.chat_tick(ui);
         self.preview_tick();
         if !self.doc.warnings.is_empty() {
@@ -842,6 +850,7 @@ impl Studio {
             || self.settings_dialog(ui)
             || self.video_overlay_dialog(ui)
             || self.export_dialog(ui)?
+            || self.models.queue_dialog(ui, &mut self.doc)
             || self.markdown_dialog(ui)
             || self.about_dialog(ui)
             || self.palette_ui(ui)?;

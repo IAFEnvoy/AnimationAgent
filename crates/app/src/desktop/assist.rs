@@ -155,7 +155,7 @@ impl Studio {
         }
     }
     pub(super) fn range_menu(&mut self, ui: &mut Ui) {
-        if ui.button("跳转到帧…").clicked() {
+        if ui.button((menu::mark(false), "跳转到帧…")).clicked() {
             self.open_jump();
             ui.close();
         }
@@ -170,7 +170,10 @@ impl Studio {
                 commands::Action::Out
             };
             if ui
-                .add(e::Button::new(text).shortcut_text(self.keymap.label(ui.ctx(), action)))
+                .add(
+                    e::Button::new((menu::mark(false), text))
+                        .shortcut_text(self.keymap.label(ui.ctx(), action)),
+                )
                 .clicked()
             {
                 self.mark(first);
@@ -192,7 +195,7 @@ impl Studio {
             self.tools.range.enabled ^= true;
             self.player.looping = false;
         }
-        if ui.button("清除入点和出点").clicked() {
+        if ui.button((menu::mark(false), "清除入点和出点")).clicked() {
             self.stop();
             self.tools.reset_scene();
             ui.close();

@@ -7,11 +7,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-pub(super) fn start(
-    m: Model,
-    cancel: Arc<AtomicBool>,
-    stage: Arc<Mutex<String>>,
-) -> Option<JoinHandle<Result<String>>> {
+pub(super) fn select() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let image = rfd::FileDialog::new()
         .add_filter("人物图片", &["png", "jpg", "jpeg", "webp"])
         .pick_file()?;
@@ -20,7 +16,16 @@ pub(super) fn start(
         .add_filter("透明 PNG", &["png"])
         .save_file()?
         .with_extension("png");
-    Some(std::thread::spawn(move || {
+    Some((image, output))
+}
+pub(super) fn start(
+    m: Model,
+    image: std::path::PathBuf,
+    output: std::path::PathBuf,
+    cancel: Arc<AtomicBool>,
+    stage: Arc<Mutex<String>>,
+) -> JoinHandle<Result<String>> {
+    std::thread::spawn(move || {
         ensure!(!output.exists(), "请选择新的文件名，不覆盖已有素材");
         *stage.lock().unwrap() = "校验模型".into();
         let dir = m.dir()?;
@@ -28,8 +33,6 @@ pub(super) fn start(
         let tmp = tempfile::NamedTempFile::new_in(output.parent().context("无效目录")?)?;
         let settings = Settings::load()?;
         let policy = settings.choice(&m);
-        let cpu = std::env::current_exe()?
-            .with_file_name(format!("infer{}", std::env::consts::EXE_SUFFIX));
         let profile = tempfile::tempdir()?;
         let progress = |s: &str| {
             *stage.lock().unwrap() = match s {
@@ -47,13 +50,19 @@ pub(super) fn start(
             .into();
         };
         progress("verify");
-        let run = |worker: &mut Worker, op: &str, out: &std::path::Path| -> Result<Value> {
+        let run = |worker: Option<&mut Worker>, op: &str, out: &std::path::Path| -> Result<Value> {
             let request = json!({
                 "op":op, "adapter":"modnet", "image":image, "path":dir,
                 "output":out, "profileDir":profile.path(),
                 "allowPartial":policy==Policy::Auto && settings.fallback
             });
-            let result = worker.call(request, &cancel, &progress)?;
+            let result = if let Some(worker) = worker {
+                let result = worker.call(request, &cancel, &progress)?;
+                crate::ai::resident::record(&result, &m.adapter);
+                result
+            } else {
+                crate::ai::resident::run(&m, request, &cancel, &progress)?
+            };
             ensure!(
                 image::ImageReader::open(out)?
                     .with_guessed_format()?
@@ -63,12 +72,12 @@ pub(super) fn start(
             );
             Ok(result)
         };
-        let cpu_run = |out: &std::path::Path| run(&mut Worker::spawn(&cpu, &cancel)?, "run", out);
+        let cpu_run = |out: &std::path::Path| run(None, "run", out);
         let notice = if policy == Policy::DirectML {
             ensure!(m.supports_dml(), "没有兼容 DirectML 变体");
             let mut worker = settings.worker(&settings.active, &cancel)?;
             ensure!(
-                run(&mut worker, "run", tmp.path())?["execution"] == "directml",
+                run(Some(&mut worker), "run", tmp.path())?["execution"] == "directml",
                 "未确认纯 DirectML 执行"
             );
             "DirectML · 禁止 CPU 回落".to_string()
@@ -96,7 +105,7 @@ pub(super) fn start(
                         .map(|(_, v)| v.clone())
                 });
                 let result = run(
-                    &mut worker,
+                    Some(&mut worker),
                     if cached.is_some() { "run" } else { "benchmark" },
                     tmp.path(),
                 )?;
@@ -183,7 +192,7 @@ pub(super) fn start(
             size.1,
             output.display()
         ))
-    }))
+    })
 }
 
 // Session-local: never trust a writable on-disk record to bypass CPU verification.

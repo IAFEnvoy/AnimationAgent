@@ -40,6 +40,12 @@ impl Platform {
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    #[serde(default)]
+    pub http_enabled: bool,
+    #[serde(default)]
+    pub cutout: String,
+    #[serde(default)]
+    pub enhancements: std::collections::BTreeMap<String, String>,
     pub provider: Provider,
     pub speaker: u32,
     pub recognition: String,

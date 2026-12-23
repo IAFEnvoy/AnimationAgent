@@ -1,3 +1,4 @@
+pub(crate) mod resident;
 pub mod runtime;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -12,7 +13,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Clone, Deserialize)]
 pub struct Asset {
@@ -66,25 +66,17 @@ pub fn catalog() -> Result<Vec<Model>> {
             "模型目录无效：{}",
             m.repo
         );
-        if m.adapter == "modnet" {
+        if let Some(names) = m.required_files() {
             ensure!(
-                m.files.len() == 1
-                    && m.files[0].name == "model.onnx"
-                    && m.files[0].size > 0
-                    && m.files[0].sha256.len() == 64,
-                "抠图模型清单错误"
-            );
-        }
-        if m.adapter == "vits-zh" {
-            ensure!(
-                m.files.len() == 3
-                    && ["lexicon.txt", "tokens.txt", "vits-aishell3.int8.onnx"]
+                m.files.len() == names.len()
+                    && names
                         .iter()
-                        .all(|name| m
-                            .files
-                            .iter()
-                            .any(|f| &f.name == name && f.size > 0 && f.sha256.len() == 64)),
-                "模型文件清单错误"
+                        .all(|name| m.files.iter().any(|f| f.name == *name
+                            && f.size > 0
+                            && f.sha256.len() == 64
+                            && f.sha256.bytes().all(|b| b.is_ascii_hexdigit()))),
+                "模型文件清单错误：{}",
+                m.repo
             );
         }
     }
@@ -96,6 +88,25 @@ fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 impl Model {
+    fn required_files(&self) -> Option<&'static [&'static str]> {
+        Some(match self.adapter.as_str() {
+            "modnet" => &["model.onnx"],
+            "vits-zh" => &["lexicon.txt", "tokens.txt", "vits-aishell3.int8.onnx"],
+            "melo" => &["lexicon.txt", "tokens.txt", "model.int8.onnx"],
+            "wav2vec" => &["vocab.json", "model_int8.onnx"],
+            "kim" => &["Kim_Vocal_2.onnx"],
+            "gtcrn" => &["gtcrn_simple.onnx"],
+            "anime4x" => &["realesrgan_anime6b.onnx"],
+            _ => return None,
+        })
+    }
+    pub fn adapted(&self) -> bool {
+        self.required_files().is_some()
+    }
+    pub fn is_tts(&self) -> bool {
+        matches!(self.adapter.as_str(), "melo" | "vits-zh")
+    }
+
     pub fn supports_dml(&self) -> bool {
         self.adapter == "modnet"
             && self.variants.iter().any(|v| {
@@ -121,10 +132,7 @@ impl Model {
         )
     }
     pub fn verify(&self, dir: &Path) -> Result<()> {
-        ensure!(
-            matches!(self.adapter.as_str(), "vits-zh" | "modnet"),
-            "模型尚未适配"
-        );
+        ensure!(self.adapted(), "模型尚未适配");
         for f in &self.files {
             f.check(&dir.join(&f.name))?;
         }
@@ -136,10 +144,7 @@ impl Model {
         source: Option<&Path>,
         progress: Arc<AtomicU64>,
     ) -> Result<()> {
-        ensure!(
-            matches!(self.adapter.as_str(), "vits-zh" | "modnet"),
-            "模型尚未适配"
-        );
+        ensure!(self.adapted(), "模型尚未适配");
         fs::create_dir_all(dir)?;
         let mut missing = vec![];
         for f in &self.files {
@@ -165,6 +170,8 @@ impl Model {
                     self.revision,
                     if self.adapter == "modnet" {
                         "onnx/model.onnx"
+                    } else if self.adapter == "wav2vec" && f.name == "model_int8.onnx" {
+                        "onnx/model_int8.onnx"
                     } else {
                         &f.name
                     }
@@ -231,78 +238,43 @@ pub fn synth(
         Provider::LocalCpu(repo) => {
             let m = catalog()?
                 .into_iter()
-                .find(|m| m.repo == repo && m.adapter == "vits-zh")
+                .find(|m| m.repo == repo && m.is_tts())
                 .context("未找到本地模型")?;
             let dir = m.dir()?;
             m.verify(&dir)?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?
-                .block_on(execute(&m, &dir, &lines, &mut sink))
+            execute(&m, &dir, &lines, &mut sink)
         }
     }
 }
-async fn execute(
+fn execute(
     m: &Model,
     dir: &Path,
     lines: &[Value],
     sink: &mut impl FnMut(u32, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    use std::process::Stdio;
-    let exe = std::env::current_exe()?;
-    let folder = exe.parent().context("程序目录无效")?;
-    #[cfg(test)]
-    let folder = if folder.ends_with("deps") {
-        folder.parent().unwrap()
-    } else {
-        folder
-    };
-    let mut cmd =
-        tokio::process::Command::new(folder.join(format!("infer{}", std::env::consts::EXE_SUFFIX)));
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    let mut child = cmd
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("无法启动 infer")?;
-    let mut err = child.stderr.take().unwrap();
-    let errors = tokio::spawn(async move {
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s).await;
-        s
-    });
-    let mut stdin = child.stdin.take().unwrap();
-    stdin
-        .write_all(&serde_json::to_vec(
-            &json!({"path":dir,"adapter":m.adapter,"lines":lines}),
-        )?)
-        .await?;
-    drop(stdin);
-    let mut out = child.stdout.take().unwrap();
-    let limit = std::time::Duration::from_secs(240);
-    for _ in lines {
-        let size = match tokio::time::timeout(limit, out.read_u32_le())
-            .await
-            .context("配音超时")?
-        {
-            Ok(n) => n,
-            Err(_) => break,
-        };
-        ensure!((44..=32_000_000).contains(&size), "异常音频长度");
-        let mut data = vec![0; size as usize];
-        tokio::time::timeout(limit, out.read_exact(&mut data)).await??;
-        sink(1, &data)?;
+    use std::io::Read;
+    // Bound temporary audio and timeout exposure; the ONNX session survives chunk boundaries.
+    for chunk in lines.chunks(8) {
+        let tmp = tempfile::NamedTempFile::new()?;
+        resident::run(
+            m,
+            json!({"op":"run","path":dir,"adapter":m.adapter,"lines":chunk,"output":tmp.path()}),
+            &std::sync::atomic::AtomicBool::new(false),
+            &|_| {},
+        )?;
+        let mut input = tmp.reopen()?;
+        for _ in chunk {
+            let mut header = [0; 4];
+            input.read_exact(&mut header)?;
+            let size = u32::from_le_bytes(header);
+            ensure!((44..=32_000_000).contains(&size), "异常音频长度");
+            let mut bytes = vec![0; size as usize];
+            input.read_exact(&mut bytes)?;
+            ensure!(bytes.starts_with(b"RIFF"), "音频格式错误");
+            sink(1, &bytes)?;
+        }
+        ensure!(input.read(&mut [0])? == 0, "多余的语音响应");
     }
-    let status = tokio::time::timeout(limit, child.wait()).await??;
-    ensure!(
-        status.success(),
-        "本地配音失败：{} {}",
-        status,
-        errors.await?
-    );
     Ok(())
 }
 
@@ -371,8 +343,7 @@ mod tests {
                 ensure!(ms > 100);
                 Ok(())
             },
-        )
-        .await?;
+        )?;
         assert_eq!(n, 2);
         Ok(())
     }

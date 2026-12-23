@@ -1,4 +1,3 @@
-use super::job::Job;
 use super::*;
 use crate::{
     ai::Provider,
@@ -19,7 +18,6 @@ struct Preview {
     gender: &'static str,
     endpoint: String,
     status: String,
-    job: Option<Job<()>>,
 }
 impl Default for Preview {
     fn default() -> Self {
@@ -28,7 +26,6 @@ impl Default for Preview {
             gender: "",
             endpoint: HTTP_ENDPOINT.into(),
             status: String::new(),
-            job: None,
         }
     }
 }
@@ -98,7 +95,11 @@ fn metadata(provider: &Provider) -> Vec<Voice> {
             gender,
         })
         .collect(),
-        Provider::LocalCpu(_) => (0..=173)
+        Provider::LocalCpu(repo) => (0..=if repo.ends_with("/vits-melo-tts-zh_en") {
+            0
+        } else {
+            173
+        })
             .map(|id| Voice {
                 id: id.to_string(),
                 name: format!("本地说话人 {id}"),
@@ -141,11 +142,9 @@ pub(super) fn controls(ui: &mut Ui, cfg: &mut V, center: &mut super::super::mode
     let mut state = ui
         .ctx()
         .data_mut(|d| d.get_temp::<Preview>(id).unwrap_or_default());
-    if let Some(result) = state.job.as_ref().and_then(Job::poll) {
-        state.job = None;
-        state.status = result.map_or_else(|e| format!("试听失败：{e:#}"), |()| "试听完成".into());
-    }
-    if let Ok(provider) = center.resolve_voice(cfg) {
+    if center.voice_available(cfg)
+        && let Ok(provider) = center.resolve_voice(cfg)
+    {
         let voices = metadata(&provider);
         let inactive =
             matches!(&provider, Provider::Approved(_)) && st(cfg, "aaService").is_empty();
@@ -222,10 +221,7 @@ pub(super) fn controls(ui: &mut Ui, cfg: &mut V, center: &mut super::super::mode
                     .hint_text("HTTP 试听地址（不修改主配音配置）"),
             );
         }
-        if ui
-            .add_enabled(state.job.is_none(), egui::Button::new("合成并试听当前音色"))
-            .clicked()
-        {
+        if ui.button("音色试听加入队列").clicked() {
             let endpoint = state.endpoint.trim().to_owned();
             let plan = plan_speech(
                 &json!({"script":[{"type":"narration","text":SAMPLE}]}),
@@ -238,28 +234,12 @@ pub(super) fn controls(ui: &mut Ui, cfg: &mut V, center: &mut super::super::mode
             );
             match plan {
                 Ok(mut groups) => {
-                    let allowed = if matches!(provider, Provider::Http) {
-                        crate::dialog::confirm("确认 HTTP 音色试听", format!(
-                                "向 {endpoint} 发送固定试听文本及音色参数。继续吗？"
-                            ))
-                    } else {
-                        center.confirm_groups(&groups, &endpoint)
-                    };
-                    if allowed {
-                        let group = groups.remove(0);
-                        let line = group.lines.into_iter().next().unwrap().2;
-                        state.job = Some(Job::spawn(ui.ctx(), move || {
-                            audition(group.provider, endpoint, line)
-                        }));
-                        state.status = "正在合成或播放试听…".into();
-                    }
+                    center.enqueue_preview(cfg.clone(), endpoint, groups.remove(0));
+                    state.status = "试听已加入 AI 队列".into();
                 }
                 Err(e) => state.status = format!("试听失败：{e:#}"),
             }
         }
-    }
-    if state.job.is_some() {
-        ui.spinner();
     }
     if !state.status.is_empty() {
         ui.weak(&state.status);
@@ -267,7 +247,7 @@ pub(super) fn controls(ui: &mut Ui, cfg: &mut V, center: &mut super::super::mode
     ui.ctx().data_mut(|d| d.insert_temp(id, state));
 }
 
-fn audition(provider: Provider, endpoint: String, line: V) -> Result<()> {
+pub(in crate::desktop) fn audition(provider: Provider, endpoint: String, line: V) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut audio = None;
     crate::ai::synth(provider, endpoint, vec![line], |tag, bytes| {

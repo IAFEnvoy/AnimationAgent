@@ -17,7 +17,7 @@ mod config;
 mod expression;
 mod job;
 mod sync;
-mod voice;
+pub(super) mod voice;
 
 #[path = "lip_ui.rs"]
 mod lip_ui;

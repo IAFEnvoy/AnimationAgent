@@ -83,35 +83,6 @@ impl Studio {
         }));
     }
 
-    pub(super) fn synth(&mut self, batch: bool) -> Result<()> {
-        let groups = media::plan_speech(
-            self.doc.scene(),
-            (!batch).then_some(self.doc.block),
-            &self.doc.p["actors"],
-            &self.doc.p["narrator"],
-            self.voice,
-            self.models.speaker,
-            |cfg| self.models.resolve_voice(cfg),
-        )?;
-        if !self.models.confirm_groups(&groups, &self.endpoint) {
-            return Ok(());
-        }
-        self.doc.convert()?;
-        self.doc.save()?;
-        let path = self.doc.path.clone();
-        let root = self.doc.root().to_owned();
-        let before = self.doc.scene().clone();
-        let endpoint = self.endpoint.clone();
-        self.job_as(TaskKind::Speech, move || {
-            Ok(Finished::Edit(media::synthesize(
-                (&path, &root),
-                before,
-                groups,
-                endpoint,
-            )?))
-        });
-        Ok(())
-    }
     pub(super) fn export(&mut self) -> Result<()> {
         self.doc.save()?;
         self.export_options.open = true;
@@ -583,6 +554,9 @@ impl Studio {
             match rx.try_recv() {
                 Ok(r) => {
                     self.finish_task();
+                    if let Err(err) = &r {
+                        self.models.finish_speech(Err(anyhow::anyhow!("{err:#}")));
+                    }
                     match r? {
                         Finished::Mounted(path, picker) => self.mounted(path, picker)?,
                         Finished::Placed(item) => self.finish_placement(item)?,
@@ -595,7 +569,14 @@ impl Studio {
                             self.status = "请确认导入的素材".into();
                         }
                         Finished::Edit(changes) => {
-                            self.doc.accepted(&changes)?;
+                            let applied = self.doc.accepted(&changes);
+                            self.models.finish_speech(
+                                applied
+                                    .as_ref()
+                                    .map(|_| ())
+                                    .map_err(|e| anyhow::anyhow!("{e:#}")),
+                            );
+                            applied?;
                             self.status = format!("已更新 {} 个场景，可以撤销", changes.len());
                             self.invalidate_stage();
                         }
@@ -609,6 +590,8 @@ impl Studio {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.finish_task();
+                    self.models
+                        .finish_speech(Err(anyhow::anyhow!("后台任务异常结束")));
                     self.status = "后台任务异常结束".into();
                 }
                 _ => {}

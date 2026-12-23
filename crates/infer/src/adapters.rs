@@ -1,4 +1,6 @@
+mod extra;
 use anyhow::{Context, Result, ensure};
+pub use extra::file;
 use ort::{session::Session, value::Tensor};
 use serde_json::Value;
 use std::{
@@ -8,53 +10,103 @@ use std::{
     path::Path,
 };
 
-fn phonemes(root: &Path, text: &str) -> Result<Vec<i64>> {
-    let tokens = fs::read_to_string(root.join("tokens.txt"))?;
-    let ids: HashMap<_, _> = tokens
-        .lines()
-        .filter_map(|l| {
-            let (a, b) = l.split_once(' ')?;
-            Some((a, b.trim().parse::<i64>().ok()?))
-        })
-        .collect();
-    let dictionary = fs::read_to_string(root.join("lexicon.txt"))?;
-    let mut lex = HashMap::new();
-    for line in dictionary.lines() {
-        if let Some((word, phones)) = line.split_once(' ') {
-            lex.insert(word, phones);
-        }
-    }
-    let mut out = vec![ids["sil"]];
-    let mut s = text;
-    while let Some(ch) = s.chars().next() {
-        if ch.is_whitespace() || "，。？！；：、…,.:;!?—“”‘’（）()《》#".contains(ch)
-        {
-            if out.last() != ids.get("sp") {
-                out.push(ids["sp"]);
-            }
-            s = &s[ch.len_utf8()..];
-            continue;
-        }
-        let mut ends = s
-            .char_indices()
-            .take(8)
-            .map(|(i, c)| i + c.len_utf8())
-            .collect::<Vec<_>>();
-        let (len, phones) = ends
-            .drain(..)
-            .rev()
-            .find_map(|i| lex.get(&s[..i]).map(|p| (i, *p)))
-            .with_context(|| format!("字典不支持「{ch}」，请改写为中文"))?;
-        for phone in phones.split_whitespace() {
-            out.push(*ids.get(phone).context("未知音素")?);
-        }
-        s = &s[len..];
-    }
-    ensure!(out.len() > 2, "请输入中文台词");
-    out.push(ids["eos"]);
-    Ok(out)
+struct Dictionary {
+    ids: HashMap<String, i64>,
+    lex: HashMap<String, String>,
 }
-fn wav(audio: &[f32]) -> Result<Vec<u8>> {
+impl Dictionary {
+    fn load(root: &Path, melo: bool) -> Result<Self> {
+        let tokens = fs::read_to_string(root.join("tokens.txt"))?;
+        let ids: HashMap<_, _> = tokens
+            .lines()
+            .filter_map(|l| {
+                let (a, b) = l.split_once(' ')?;
+                Some((a.to_owned(), b.trim().parse::<i64>().ok()?))
+            })
+            .collect();
+        let dictionary = fs::read_to_string(root.join("lexicon.txt"))?;
+        let mut lex = HashMap::new();
+        for line in dictionary.lines() {
+            if let Some((word, phones)) = line.split_once(' ') {
+                lex.insert(word.to_owned(), phones.to_owned());
+            }
+        }
+        ensure!(
+            melo || ["sil", "sp", "eos"].iter().all(|k| ids.contains_key(*k)),
+            "音素表缺少必需标记"
+        );
+        Ok(Self { ids, lex })
+    }
+    fn phonemes(&self, text: &str) -> Result<Vec<i64>> {
+        let Self { ids, lex } = self;
+        let mut out = vec![ids["sil"]];
+        let mut s = text;
+        while let Some(ch) = s.chars().next() {
+            if ch.is_whitespace() || "，。？！；：、…,.:;!?—“”‘’（）()《》#".contains(ch)
+            {
+                if out.last() != ids.get("sp") {
+                    out.push(ids["sp"]);
+                }
+                s = &s[ch.len_utf8()..];
+                continue;
+            }
+            let mut ends = s
+                .char_indices()
+                .take(8)
+                .map(|(i, c)| i + c.len_utf8())
+                .collect::<Vec<_>>();
+            let (len, phones) = ends
+                .drain(..)
+                .rev()
+                .find_map(|i| lex.get(&s[..i]).map(|p| (i, p.as_str())))
+                .with_context(|| format!("字典不支持「{ch}」，请改写为中文"))?;
+            for phone in phones.split_whitespace() {
+                out.push(*ids.get(phone).context("未知音素")?);
+            }
+            s = &s[len..];
+        }
+        ensure!(out.len() > 2, "请输入中文台词");
+        out.push(ids["eos"]);
+        Ok(out)
+    }
+}
+// The RPC loop is single threaded. Move the session out during a request:
+// errors discard it, and switching models releases the previous weights first.
+struct Resident {
+    key: String,
+    session: Session,
+    dictionary: Option<Dictionary>,
+}
+thread_local! {static SLOT:std::cell::RefCell<Option<Resident>>=const{std::cell::RefCell::new(None)};}
+pub fn unload() {
+    SLOT.with(|slot| slot.take());
+}
+fn acquire(req: &Value, build: impl FnOnce() -> Result<Session>) -> Result<(Resident, bool)> {
+    let key = if !crate::DML
+        && req["op"] == "run"
+        && req["retain"] == true
+        && req["digest"].is_string()
+    {
+        serde_json::json!([req["path"], req["adapter"], req["digest"]]).to_string()
+    } else {
+        String::new()
+    };
+    if let Some(old) = SLOT.with(|slot| slot.take())
+        && !key.is_empty()
+        && old.key == key
+    {
+        return Ok((old, true));
+    }
+    Ok((
+        Resident {
+            key,
+            session: build()?,
+            dictionary: None,
+        },
+        false,
+    ))
+}
+fn wav(audio: &[f32], rate: u32) -> Result<Vec<u8>> {
     ensure!(
         !audio.is_empty()
             && audio.iter().all(|x| x.is_finite())
@@ -66,7 +118,7 @@ fn wav(audio: &[f32]) -> Result<Vec<u8>> {
     v.extend(b"RIFF");
     v.extend((36 + n).to_le_bytes());
     v.extend(b"WAVEfmt ");
-    for x in [16u32, 65537, 8000, 16000, 1048578] {
+    for x in [16u32, 65537, rate, rate * 2, 1048578] {
         v.extend(x.to_le_bytes());
     }
     v.extend(b"data");
@@ -85,9 +137,24 @@ pub fn run(req: &Value) -> Result<Value> {
     if req["adapter"] == "modnet" {
         return matte(root, req);
     }
-    ensure!(req["adapter"] == "vits-zh", "未知模型适配器");
+    let melo = req["adapter"] == "melo";
+    if !melo && req["adapter"] != "vits-zh" {
+        return extra::run(root, req);
+    }
     let start = std::time::Instant::now();
-    let mut session = builder(false)?.commit_from_file(root.join("vits-aishell3.int8.onnx"))?;
+    let (mut resident, reused) = acquire(req, || {
+        Ok(builder(false)?.commit_from_file(root.join(if melo {
+            "model.int8.onnx"
+        } else {
+            "vits-aishell3.int8.onnx"
+        }))?)
+    })?;
+    if resident.dictionary.is_none() {
+        resident.dictionary = Some(Dictionary::load(root, melo)?);
+    }
+    let dictionary = resident.dictionary.as_ref().unwrap();
+    let session = &mut resident.session;
+    let mut inference_us = 0u128;
     let load = start.elapsed();
     let mut first = None;
     let mut steady = None;
@@ -105,18 +172,39 @@ pub fn run(req: &Value) -> Result<Value> {
         let sid = line["voiceType"].as_u64().context("无效音色")?;
         ensure!(sid < 174, "本地音色 ID 应为 0–173");
         let speed = line["speed"].as_f64().unwrap_or(1.).clamp(0.25, 3.) as f32;
-        let x = phonemes(root, text)?;
+        let (x, tones) = if melo {
+            extra::phones(dictionary, text)?
+        } else {
+            (dictionary.phonemes(text)?, vec![])
+        };
         let len = x.len();
-        let inputs = ort::inputs![
-            Tensor::from_array(([1, len], x))?,
-            Tensor::from_array(([1], vec![len as i64]))?,
-            Tensor::from_array(([1], vec![0.667f32]))?,
-            Tensor::from_array(([1], vec![1f32 / speed]))?,
-            Tensor::from_array(([1], vec![0.8f32]))?,
-            Tensor::from_array(([1], vec![sid as i64]))?
-        ];
+        let inputs = if melo {
+            ort::inputs![
+                Tensor::from_array(([1, len], x))?,
+                Tensor::from_array(([1], vec![len as i64]))?,
+                Tensor::from_array(([1, len], tones))?,
+                Tensor::from_array(([1], vec![1i64]))?,
+                Tensor::from_array(([1], vec![0.667f32]))?,
+                Tensor::from_array(([1], vec![1f32 / speed]))?,
+                Tensor::from_array(([1], vec![0.8f32]))?
+            ]
+            .into_iter()
+            .collect::<Vec<_>>()
+        } else {
+            ort::inputs![
+                Tensor::from_array(([1, len], x))?,
+                Tensor::from_array(([1], vec![len as i64]))?,
+                Tensor::from_array(([1], vec![0.667f32]))?,
+                Tensor::from_array(([1], vec![1f32 / speed]))?,
+                Tensor::from_array(([1], vec![0.8f32]))?,
+                Tensor::from_array(([1], vec![sid as i64]))?
+            ]
+            .into_iter()
+            .collect::<Vec<_>>()
+        };
         let start = std::time::Instant::now();
         let mut output = session.run(inputs.as_slice())?;
+        inference_us += start.elapsed().as_micros();
         if first.is_none() {
             first = Some(start.elapsed().as_micros());
             if req["op"] == "benchmark" {
@@ -127,7 +215,10 @@ pub fn run(req: &Value) -> Result<Value> {
                 steady = Some(start.elapsed().as_micros());
             }
         }
-        let bytes = wav(output[0].try_extract_tensor::<f32>()?.1)?;
+        let bytes = wav(
+            output[0].try_extract_tensor::<f32>()?.1,
+            if melo { 44100 } else { 8000 },
+        )?;
         stdout.write_all(&(bytes.len() as u32).to_le_bytes())?;
         stdout.write_all(&bytes)?;
         stdout.flush()?;
@@ -135,8 +226,8 @@ pub fn run(req: &Value) -> Result<Value> {
     ensure!(req["op"] != "benchmark" || first.is_some(), "缺少基准输入");
     Ok(finish(
         req,
-        session,
-        serde_json::json!({"execution":"cpu","loadUs":load.as_micros(),"firstUs":first,"steadyUs":steady}),
+        resident,
+        serde_json::json!({"reused":reused,"inferenceUs":inference_us,"execution":"cpu","loadUs":load.as_micros(),"firstUs":first,"steadyUs":steady}),
     ))
 }
 fn matte(root: &Path, req: &Value) -> Result<Value> {
@@ -171,14 +262,17 @@ fn matte(root: &Path, req: &Value) -> Result<Value> {
         .as_str()
         .filter(|_| cfg!(feature = "directml"));
     crate::progress(req, "compile");
-    let mut options = builder(mixed)?;
-    if let Some(dir) = profile {
-        options = options
-            .with_profiling(Path::new(dir).join("ort"))
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-    }
     let start = std::time::Instant::now();
-    let mut session = options.commit_from_file(root.join("model.onnx"))?;
+    let (mut resident, reused) = acquire(req, || {
+        let mut options = builder(mixed)?;
+        if let Some(dir) = profile {
+            options = options
+                .with_profiling(Path::new(dir).join("ort"))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(options.commit_from_file(root.join("model.onnx"))?)
+    })?;
+    let session = &mut resident.session;
     let load = start.elapsed();
     let input = Tensor::from_array(([1, 3, y as usize, x as usize], data))?;
     crate::progress(req, "infer");
@@ -232,11 +326,16 @@ fn matte(root: &Path, req: &Value) -> Result<Value> {
     };
     Ok(finish(
         req,
-        session,
-        serde_json::json!({"execution":execution,"loadUs":load.as_micros(),"firstUs":first.as_micros(),"steadyUs":steady}),
+        resident,
+        serde_json::json!({"reused":reused,"inferenceUs":first.as_micros(),"execution":execution,"loadUs":load.as_micros(),"firstUs":first.as_micros(),"steadyUs":steady}),
     ))
 }
-fn finish(req: &Value, session: Session, mut result: Value) -> Value {
+fn finish(req: &Value, session: Resident, mut result: Value) -> Value {
+    result["memory"] = crate::metrics::memory();
+    if !session.key.is_empty() {
+        SLOT.with(|slot| slot.replace(Some(session)));
+        return result;
+    }
     if req["op"] == "benchmark" {
         crate::progress(req, "release");
         result["beforeRelease"] = crate::metrics::memory();

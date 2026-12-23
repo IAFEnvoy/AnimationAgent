@@ -90,6 +90,7 @@ pub(in crate::desktop) fn script_detail(
     egui::CollapsingHeader::new("字幕 · 自动生成与样式")
         .default_open(std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("inspector-script"))
         .show(ui, |ui| subtitle_panel(ui, d, idx));
+    let can_speak = center.can_speak(d, Some(idx));
     let blocks = d.scene_mut()["script"].as_array_mut().unwrap();
     let mut edited = false;
     let mut destination = idx;
@@ -212,7 +213,7 @@ pub(in crate::desktop) fn script_detail(
             b.as_object_mut().unwrap().remove("ttsConfig");
         }
         ui.horizontal(|ui| {
-            if ui.add(elegance::Button::new("合成配音")).clicked() {
+            if can_speak && ui.add(elegance::Button::new("配音入队")).clicked() {
                 tts = true;
             }
             ui.weak(if b["ttsConfig"]["audioPath"].is_string() {

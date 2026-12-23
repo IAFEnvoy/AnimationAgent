@@ -28,12 +28,12 @@ pub(crate) fn check_audio_module() -> Result<()> {
 }
 #[path = "media/animate_audio.rs"]
 mod animate_audio;
-#[path = "media/video_audio.rs"]
-mod video_audio;
 #[path = "media/dynamics.rs"]
 mod dynamics;
-pub(crate) use dynamics::DuckProfile;
+#[path = "media/video_audio.rs"]
+mod video_audio;
 pub(crate) use decoder::{decode, stream_decode};
+pub(crate) use dynamics::DuckProfile;
 struct Clip {
     samples: Arc<[f32]>,
     offset: f64,
@@ -282,13 +282,18 @@ impl Mix {
                 continue;
             }
             let mut gain = clip.gain;
-            if let Some(&profile) = index.checked_sub(self.2.first_track)
+            if let Some(&profile) = index
+                .checked_sub(self.2.first_track)
                 .and_then(|i| self.2.tracks.get(i))
             {
                 gain *= insert_gain * profile.map_or(1., |p| p.gain(gaps));
             }
             if clip.fade_in > 0. {
-                let elapsed = if clip.video_period.is_some() { t - clip.start } else { x };
+                let elapsed = if clip.video_period.is_some() {
+                    t - clip.start
+                } else {
+                    x
+                };
                 gain *= (elapsed / clip.fade_in).min(1.) as f32
             }
             if clip.fade_out > 0. {
@@ -669,7 +674,10 @@ pub fn export(
 // Episode-relative milliseconds, with an exclusive end for both audio and video.
 fn export_span(full: f32, window: Option<(f32, f32)>) -> Result<(f32, f32)> {
     let (start, end) = window.unwrap_or((0., full));
-    ensure!(full.is_finite() && start >= 0. && start < end && end <= full, "导出区间无效");
+    ensure!(
+        full.is_finite() && start >= 0. && start < end && end <= full,
+        "导出区间无效"
+    );
     Ok((start, end - start))
 }
 
@@ -677,7 +685,13 @@ fn export_span(full: f32, window: Option<(f32, f32)>) -> Result<(f32, f32)> {
 fn export_span_validates_episode_bounds() {
     assert_eq!(export_span(900., None).unwrap(), (0., 900.));
     assert_eq!(export_span(900., Some((860., 900.))).unwrap(), (860., 40.));
-    for bad in [(-1., 40.), (40., 40.), (30., 20.), (0., 901.), (f32::NAN, 10.)] {
+    for bad in [
+        (-1., 40.),
+        (40., 40.),
+        (30., 20.),
+        (0., 901.),
+        (f32::NAN, 10.),
+    ] {
         assert!(export_span(900., Some(bad)).is_err());
     }
 }
@@ -757,7 +771,9 @@ pub(crate) fn export_controlled(
         if i % 4096 == 0 {
             control.check()?;
         }
-        file.write_all(bytemuck::bytes_of(&mix.sample(f64::from(origin) / 1000. + i as f64 / 48000.)))?;
+        file.write_all(bytemuck::bytes_of(
+            &mix.sample(f64::from(origin) / 1000. + i as f64 / 48000.),
+        ))?;
     }
     file.flush()?;
     drop(file);
@@ -826,7 +842,8 @@ pub(crate) fn export_controlled(
                 ensure!(r.warning.is_empty(), "{}", r.warning);
                 let pixels = fit_frame(r.pixels()?, source, pipe, settings.fit)?;
                 let caption = r.deferred_subtitle.as_ref().filter(|s| !s.0.is_empty());
-                let clock = video_overlay::Clock::sample(ms, full_frames, fps).for_scene(&scenes[index]);
+                let clock =
+                    video_overlay::Clock::sample(ms, full_frames, fps).for_scene(&scenes[index]);
                 let layers = video_overlay::layout(p, &art, (pipe.0 as f32, pipe.1 as f32), &clock);
                 if caption.is_none() && layers.is_empty() {
                     input.write_all(&pixels)?;
@@ -890,9 +907,22 @@ pub(crate) fn export_controlled(
     })
 }
 use crate::ai::Provider;
+#[derive(PartialEq)]
 pub(crate) struct SpeechGroup {
     pub provider: Provider,
     pub lines: Vec<(usize, u32, V)>,
+}
+pub(crate) fn speech_config<'a>(before: &V, b: &V, actors: &'a V, narrator: &'a V) -> &'a V {
+    if b["type"] == "narration" {
+        &narrator["voice"]
+    } else {
+        let actor = crate::project::cast::speaker_actor(&before, b);
+        actors
+            .as_array()
+            .and_then(|list| list.iter().find(|a| !actor.is_empty() && a["id"] == actor))
+            .map(|a| &a["voice"])
+            .unwrap_or(&V::Null)
+    }
 }
 pub(crate) fn plan_speech(
     before: &V,
@@ -917,16 +947,7 @@ pub(crate) fn plan_speech(
         }
         let text = st(b, "text");
         ensure!(!text.trim().is_empty(), "请先输入台词");
-        let config = if b["type"] == "narration" {
-            &narrator["voice"]
-        } else {
-            let actor = crate::project::cast::speaker_actor(&before, b);
-            actors
-                .as_array()
-                .and_then(|list| list.iter().find(|a| !actor.is_empty() && a["id"] == actor))
-                .map(|a| &a["voice"])
-                .unwrap_or(&V::Null)
-        };
+        let config = speech_config(before, b, actors, narrator);
         let provider = resolve(config).with_context(|| format!("第 {} 段配音设置错误", i + 1))?;
         let voice = match &provider {
             Provider::LocalCpu(_) => config["aaSpeaker"]

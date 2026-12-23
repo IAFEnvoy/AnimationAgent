@@ -21,7 +21,7 @@
 
 ## 已接入：本地人像抠图
 
-文件 → 设置 → 模型与服务 → 右侧搜索 MODNet。可在线下载 `Xenova/modnet` 的 `onnx/model.onnx`，或选择直接包含 `model.onnx` 的文件夹。版本、大小和 SHA-256 固定在 `crates/app/data/models.json`；安装包不带权重。点击「选择图片抠图」并指定新的 PNG 路径，不覆盖原图。通过原有素材导入流程放入场景。
+文件 → 设置 → 模型与服务 → 右侧搜索 MODNet。可在线下载 `Xenova/modnet` 的 `onnx/model.onnx`，或选择直接包含 `model.onnx` 的文件夹。版本、大小和 SHA-256 固定在 `crates/app/data/models.json`；安装包不带权重。在「智能抠图」中绑定模型并保存，再到素材面板点击「图片抠图 · 加入队列」，指定新的 PNG 路径。底栏「AI 队列 → 开始处理」后执行，不覆盖原图。通过原有素材导入流程放入场景。
 
 `infer.exe` 独立 CPU 推理，接受 PNG/JPEG/WebP。保持比例缩放到 32 的倍数，短边目标 512，长边上限 1024；蒙版恢复到原图尺寸并与原透明度相乘。属于人像前景提取，不是逐对象选择器，手持物、运动器材等可能一并保留。输入限制单边 12000、总计 3200 万像素。
 
@@ -49,14 +49,24 @@ python -X utf8 research/local-ai/probe.py
 Python ORT 1.28 CPU，4 线程，加载 1.396 s，首条 2.764 s，后 5 次中位 2.766 s，音频 5.952–6.912 s。固定句子但时长采样有随机性，需按最终 WAV 对齐。模型元数据 174 个说话人、8 kHz。仅做逐字词表输入、波形非静音与有限值检查；未做听评、多音字、数字规范化、GPU 或 Rust 性能验证。并行尝试普通 HTTP 35 秒超时，HF CLI 成功，下载需允许重试。验收应再测断网续传、损坏恢复、进程释放、批量错序、无模型重开项目和打包后离线运行。
 
 ## 首期交付约束
-主程序持有 JSON 推荐目录（1–5 星）、固定版本与逐文件 SHA256。支持从文件夹补齐离线文件，错误文件不得覆盖可用版本。安装包只含代码、目录和 CPU 运行库，不含模型。独立 infer.exe 仅本地 CPU 推理，不联网。首期按请求退出释放资源，后续再优化连续生成。候选与已适配必须分别标注。
+主程序持有 JSON 推荐目录（1–5 星）、固定版本与逐文件 SHA256。支持从文件夹补齐离线文件，错误文件不得覆盖可用版本。安装包只含代码、目录和 CPU 运行库，不含模型。独立 infer.exe 仅本地 CPU 推理，不联网。单进程串行执行，默认空闲 60 秒释放。候选与已适配必须分别标注。
 
 ## 服务提供方与扩展边界
 统一任务入口按 provider 分为 LocalCpu、已有远程配音服务和预留的 ThirdPartyApi。第三方适配器未来按服务商声明能力、计价单位、鉴权引用与超时；密钥不进入模型目录、项目、日志或子进程。发起付费请求前展示服务商、外发内容和费用估计并确认；离线失败绝不自动转云。模型目录推荐星级为产品适用度，不是速度实测，候选模型不得伪装成可运行。
 
 ## 首期使用与验收
-文件 → 设置 → 模型与服务 → VITS 中文 AISHELL-3。下载或从文件夹导入 lexicon.txt、tokens.txt、vits-aishell3.int8.onnx。可分次导入；已通过校验的文件跳过，失败的单文件下次从头下载。也可以展开路径手工复制到 `%LOCALAPPDATA%/AnimationAgent/AI/models/{repo}/{revision}` 并校验。选择使用本地配音后，在当前会话用统一音色 0–173 合成；重启恢复原 HTTP 设置。首版 8 kHz，单条最多 300 字，不支持的字符请改写为中文。批量共用一个进程与会话。第三方 API 仅预留并拒绝实际发送。
+文件 → 设置 → 模型与服务 → VITS 中文 AISHELL-3。下载或从文件夹导入 lexicon.txt、tokens.txt、vits-aishell3.int8.onnx。可分次导入；已通过校验的文件跳过，失败的单文件下次从头下载。也可以展开路径手工复制到 `%LOCALAPPDATA%/AnimationAgent/AI/models/{repo}/{revision}` 并校验。选择使用本地配音后，可选音色 0–173；保存默认设置后跨会话生效。首版 8 kHz，单条最多 300 字，不支持的字符请改写为中文。批量共用一个进程与会话。第三方 API 另见 [API 文档](ai-api.md)。
 
 可编辑程序旁的 models.json，重启读取；开发版缺省取 crates/app/data/models.json。repo、revision、name、category、license、stars、adapter、files 为必填。preview 仅展示；vits-zh 要求与当前图签名、固定三个文件名、词典格式、说话人范围和采样率一致。新架构必须实现适配器。推荐度不代表已完成适配。
 
 构建后可设置 AA_TEST_VITS 为外部模型文件夹运行 `cargo test --release --locked -p animation-agent --lib real_cpu_batch -- --ignored`。在线小文件校验用 `cargo test --release --locked -p animation-agent --lib download_missing_dictionary -- --ignored`。
+
+## 本地增强适配器与验证
+
+使用方法见[内置帮助](../packaging/windows/help/08-services.md)。新增权重的版本及 SHA-256 见 [models.json](../crates/app/data/models.json)，不随程序分发。CPU 工作进程用本地临时文件交换音频、逐字 JSON 和图像，不在 RPC 行中携带二进制。队列只保存模型标识、版本、输入路径及可选参考文本；执行时检查绑定、安装文件与哈希。
+
+- `wav2vec`：16 kHz 单声道，约 15 秒分块；无参考文本时贪心 CTC 解码，有参考文本时按空白、重复字约束做 Viterbi 回溯。字幕显示向相邻空白适量延展，不跨过相邻字中点。不是音素边界标注；分块处、错稿与噪声会影响结果。
+- `gtcrn`：16 kHz，512 点平方根 Hann 窗，步长 256，状态仅在同一任务内传递。`kim`：44.1 kHz 双声道，7680 点 Hann 窗、步长 1024，256 帧分块，两端各留 8 帧上下文。输出人声，残差作伴奏。致谢 UVR 开发者 Anjok07、aufr33、KimberleyJensen 以及 MDX-Net 的 kuielab / Woosung Choi。权重授权需另行确认。
+- `anime4x`：128 像素分块，边缘保留 12 像素上下文，RGB 与透明度分开处理。`melo`：词典最长匹配、音素与声调并行输入，单音色、44.1 kHz。
+
+构建 `aa_infer` 后，将 `AA_LOCAL_FIXTURES` 指向包含 `speech.wav`（内容“你好，中国。”）、`in.png` 和按适配器命名的权重子目录的文件夹，执行 `cargo test --release --locked -p animation-agent --lib real_local_jobs -- --ignored --nocapture`。这是接口、时间戳和尺寸验证，不代替听评与人工标注误差测试。

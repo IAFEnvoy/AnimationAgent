@@ -888,7 +888,10 @@ impl Studio {
                     .show(ui, |ui| -> Result<()> {
                         match p {
                             Project => self.project(ui)?,
-                            Assets => self.assets(ui)?,
+                            Assets => {
+                                self.models.image_button(ui);
+                                self.assets(ui)?;
+                            }
                             Character => crate::library::model_panel(ui, &mut self.doc),
                             Actors => {
                                 if ui.button("人物模型工作台 ↗").clicked() {
@@ -903,7 +906,10 @@ impl Studio {
                                 ui.heading("场景配音");
                                 self.models
                                     .controls(ui, &mut self.endpoint, &mut self.voice);
-                                if ui.button("批量合成本场配音").clicked() {
+                                self.models.audio_button(ui);
+                                if self.models.can_speak(&self.doc, None)
+                                    && ui.button("本场配音加入队列").clicked()
+                                {
                                     self.synth(true)?;
                                 }
                                 if ui.button("编辑台词与单句配音").clicked() {

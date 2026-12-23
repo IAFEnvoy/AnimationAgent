@@ -26,6 +26,101 @@
     ]
   },
   {
+    "repo": "onnx-community/wav2vec2-large-xlsr-53-chinese-zh-cn-ONNX",
+    "revision": "269b21c2b6ea9bebaa5d6b17bfeebf5a23beaa7b",
+    "license": "未声明 · 使用前核对上游",
+    "name": "Wav2Vec2 中文 · 逐字对齐",
+    "category": "中文转写与强制对齐",
+    "stars": 3,
+    "adapter": "wav2vec",
+    "files": [
+      {
+        "name": "model_int8.onnx",
+        "sha256": "b67e0efa3d8118c393888063a271a18e8d161b1ff794fadd3ad7968d4796857f",
+        "size": 320943648
+      },
+      {
+        "name": "vocab.json",
+        "sha256": "029f7b0629e8ee64c42b1e8b4a0d3c4b0438910ff06b55cd74f81ef410be7d66",
+        "size": 51366
+      }
+    ]
+  },
+  {
+    "repo": "OpenVoiceOS-Model-Exports/gtcrn",
+    "revision": "eeba5e9636e7e0aad93b25fad17471a9646d2640",
+    "license": "MIT",
+    "name": "GTCRN",
+    "category": "音频降噪",
+    "stars": 4,
+    "adapter": "gtcrn",
+    "files": [
+      {
+        "name": "gtcrn_simple.onnx",
+        "sha256": "e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534",
+        "size": 535638
+      }
+    ]
+  },
+  {
+    "repo": "aaatmy/uvr-mdx-net-onnx",
+    "revision": "1d1cf7c799e578a6ba1167c6ecbb010fe4c92649",
+    "license": "其他 · 商用前核对上游",
+    "name": "UVR · Kim Vocal 2",
+    "category": "人声分离",
+    "stars": 3,
+    "adapter": "kim",
+    "files": [
+      {
+        "name": "Kim_Vocal_2.onnx",
+        "sha256": "ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b",
+        "size": 66759214
+      }
+    ]
+  },
+  {
+    "repo": "RekluzLabs/realesrgan_anime6b.onnx",
+    "revision": "d5377ec6204295bca15f0a7967579dc5e25e2ae6",
+    "license": "BSD-3-Clause",
+    "name": "Real-ESRGAN Anime 6B ×4",
+    "category": "图片超分辨率",
+    "stars": 4,
+    "adapter": "anime4x",
+    "files": [
+      {
+        "name": "realesrgan_anime6b.onnx",
+        "sha256": "45bd54934aeabe8df744c8fdacb9e8846c9b55cb4e60c499db77405d1625a667",
+        "size": 18352469
+      }
+    ]
+  },
+  {
+    "repo": "csukuangfj/vits-melo-tts-zh_en",
+    "revision": "a0d5c6a264c0ef92d70d8661d8cc502d79627cd6",
+    "license": "MIT",
+    "name": "MeloTTS 中文 · 单音色",
+    "category": "中文配音",
+    "stars": 4,
+    "adapter": "melo",
+    "files": [
+      {
+        "name": "model.int8.onnx",
+        "sha256": "f085f5079e05f039b800aeb542f5253c26a303211b0c6465d0d9387977855a63",
+        "size": 53517430
+      },
+      {
+        "name": "tokens.txt",
+        "sha256": "d18664a7e12bd7ea1022ddaf951e534e136815016c5a809d6b64156bffb4369d",
+        "size": 655
+      },
+      {
+        "name": "lexicon.txt",
+        "sha256": "7236884b02435ac5d10cf69b4be40a61b45aa676b5300f0e412f185748fee528",
+        "size": 6837671
+      }
+    ]
+  },
+  {
     "repo": "gradium/phonon-voices",
     "revision": "48cc4f312168a83651a71485b58640f09ad4bc36",
     "license": "apache-2.0",
@@ -256,10 +351,31 @@
     "files": []
   },
   {
-    "repo":"Xenova/modnet", "revision":"fa2fa546052fba4c08921230a26cc69a333fca12",
-    "name":"MODNet · 智能人像抠图", "category":"透明 PNG · CPU / DirectML", "stars":4,
-    "license":"Apache-2.0", "adapter":"modnet",
-    "variants":[{"format":"onnx","precision":"fp32","shape":"dynamic-32","preprocessing":"modnet-rgb","providers":["cpu","directml"]}],
-    "files":[{"name":"model.onnx","size":25888640,"sha256":"07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"}]
+    "repo": "Xenova/modnet",
+    "revision": "fa2fa546052fba4c08921230a26cc69a333fca12",
+    "name": "MODNet · 智能人像抠图",
+    "category": "透明 PNG · CPU / DirectML",
+    "stars": 4,
+    "license": "Apache-2.0",
+    "adapter": "modnet",
+    "variants": [
+      {
+        "format": "onnx",
+        "precision": "fp32",
+        "shape": "dynamic-32",
+        "preprocessing": "modnet-rgb",
+        "providers": [
+          "cpu",
+          "directml"
+        ]
+      }
+    ],
+    "files": [
+      {
+        "name": "model.onnx",
+        "size": 25888640,
+        "sha256": "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"
+      }
+    ]
   }
 ]
