@@ -252,7 +252,7 @@ async fn run(
                     Ok(mcp::Outcome::Write(after)) => {
                         ensure!(calls.len() == 1, "请将修改合为一次工具调用");
                         let count =
-                            args[if matches!(name, "apply_track_edits" | "apply_video_edits") {
+                            args[if name=="apply_scene_batch" {"steps"} else if matches!(name, "apply_track_edits" | "apply_video_edits") {
                                 "edits"
                             } else {
                                 "commands"
@@ -266,7 +266,7 @@ async fn run(
                     Err(e) => {
                         if matches!(
                             name,
-                            "apply_commands" | "apply_track_edits" | "apply_video_edits"
+                            "apply_commands" | "apply_track_edits" | "apply_video_edits" | "apply_scene_batch"
                         ) {
                             rejected_write = Some(e.to_string());
                         }

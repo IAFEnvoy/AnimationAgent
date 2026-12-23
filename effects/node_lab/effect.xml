@@ -1,3 +1,3 @@
-<effect api="3" kind="graph" editable="true" id="org.animationagent.node_lab" name="节点合成" version="1.0.0">
+<effect api="1" profile="graph" kind="graph" editable="true" id="org.animationagent.node_lab" name="节点合成" version="1.0.0">
   <pass id="stage1" inputs="source" op="0"/>
 </effect>

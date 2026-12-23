@@ -135,41 +135,127 @@ fn contours(lines: &[Segment]) -> Vec<V> {
     }
     paths
 }
+const RADII: [&str; 4] = [
+    "topLeftRadius",
+    "topRightRadius",
+    "bottomRightRadius",
+    "bottomLeftRadius",
+];
+pub(super) fn custom(el: Node) -> bool {
+    RADII.iter().any(|&k| el.has_attribute(k))
+        || [
+            "radius",
+            "startAngle",
+            "endAngle",
+            "angleStart",
+            "angleEnd",
+            "innerRadius",
+            "closePath",
+        ]
+        .iter()
+        .any(|&k| el.has_attribute(k))
+}
+fn line(a: Point, b: Point) -> Segment {
+    Segment(a, Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), b)
+}
+// Intersections of adjacent tangents give editable quadratic handles. Reuse
+// exact endpoints at seams so large coordinates do not open closed contours.
+fn arc(center: Point, rx: f32, ry: f32, start: f32, sweep: f32, full: bool) -> Vec<Segment> {
+    let count = (sweep.abs() / 22.5).ceil().clamp(1., 16.) as usize;
+    let step = sweep.to_radians() / count as f32;
+    let point = |i: f32, r: f32| {
+        let (sin, cos) = (start.to_radians() + i * step).sin_cos();
+        Point::new(center.x + rx * r * cos, center.y + ry * r * sin)
+    };
+    (0..count)
+        .map(|i| {
+            Segment(
+                point(i as f32, 1.),
+                point(i as f32 + 0.5, 1. / (step * 0.5).cos()),
+                point(
+                    if full && i + 1 == count {
+                        0.
+                    } else {
+                        (i + 1) as f32
+                    },
+                    1.,
+                ),
+            )
+        })
+        .collect()
+}
 fn primitive(el: Node) -> Vec<Segment> {
     let x = num(el, "x", 0.);
     let y = num(el, "y", 0.);
     let w = num(el, "objectWidth", num(el, "width", 1.));
     let h = num(el, "objectHeight", num(el, "height", 1.));
     if el.has_tag_name("DOMOvalObject") {
-        let step = std::f32::consts::TAU / 16.;
-        let pt = |i: f32, r: f32| {
-            Point::new(
-                x + w * 0.5 * (1. + r * (i * step).cos()),
-                y + h * 0.5 * (1. + r * (i * step).sin()),
-            )
-        };
-        return (0..16)
-            .map(|i| {
-                Segment(
-                    pt(i as f32, 1.),
-                    pt(i as f32 + 0.5, 1. / (step * 0.5).cos()),
-                    pt(((i + 1) % 16) as f32, 1.),
-                )
-            })
-            .collect();
+        let center = Point::new(x + w * 0.5, y + h * 0.5);
+        let start = num(el, "startAngle", num(el, "angleStart", 0.)).rem_euclid(360.);
+        let end = num(el, "endAngle", num(el, "angleEnd", 360.));
+        let mut sweep = (end - start).rem_euclid(360.);
+        let full = sweep < 0.0001;
+        if full {
+            sweep = 360.;
+        }
+        let inner = (num(el, "innerRadius", 0.) / 100.).clamp(0., 1.);
+        let close = !matches!(el.attribute("closePath"), Some("0" | "false"));
+        let mut lines = arc(center, w * 0.5, h * 0.5, start, sweep, full);
+        let a = lines[0].0;
+        let b = lines.last().unwrap().2;
+        if inner > 0. {
+            let hole = arc(
+                center,
+                w * 0.5 * inner,
+                h * 0.5 * inner,
+                start + sweep,
+                -sweep,
+                full,
+            );
+            let end = hole.last().unwrap().2;
+            if !full && close {
+                lines.push(line(b, hole[0].0));
+            }
+            lines.extend(hole);
+            if !full && close {
+                lines.push(line(end, a));
+            }
+        } else if !full && close {
+            lines.extend([line(b, center), line(center, a)]);
+        }
+        return lines;
     }
-    let pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)];
-    pts.windows(2)
-        .map(|p| {
-            let (x, y) = p[0];
-            let (u, v) = p[1];
-            Segment(
-                Point::new(x, y),
-                Point::new((x + u) * 0.5, (y + v) * 0.5),
-                Point::new(u, v),
-            )
-        })
-        .collect()
+    let default = num(el, "radius", num(el, "topLeftRadius", 0.));
+    let radii = RADII.map(|k| num(el, k, default).clamp(0., 0.5 * w.abs().min(h.abs())));
+    let mut lines = Vec::new();
+    let mut prev = Point::new(x + radii[0], y);
+    for (idx, px, py, dx, dy, angle) in [
+        (1, x + w, y, -1., 1., -90.),
+        (2, x + w, y + h, -1., -1., 0.),
+        (3, x, y + h, 1., -1., 90.),
+        (0, x, y, 1., 1., 180.),
+    ] {
+        let r = radii[idx];
+        let center = Point::new(px + dx * r, py + dy * r);
+        let horizontal = Point::new(center.x, py);
+        let vertical = Point::new(px, center.y);
+        let (a, b) = if idx % 2 == 1 {
+            (horizontal, vertical)
+        } else {
+            (vertical, horizontal)
+        };
+        if prev.x != a.x || prev.y != a.y {
+            lines.push(line(prev, a));
+        }
+        if r > 0. {
+            let mut corner = arc(center, r, r, angle, 90., false);
+            corner[0].0 = a;
+            corner.last_mut().unwrap().2 = b;
+            lines.extend(corner);
+        }
+        prev = b;
+    }
+    lines
 }
 fn paint(el: Node, stroke: bool) -> Option<V> {
     let fill = el.descendants().find(|n| {
@@ -212,16 +298,24 @@ impl Builder<'_> {
             let simple = !el.has_tag_name("DOMShape");
             if simple {
                 let lines = primitive(el);
-                self.spend(lines.len())?;
+                self.geometry(lines.len())?;
                 groups.insert((true, 1), lines.clone());
-                groups.insert((false, 1), lines);
+                if !el.has_tag_name("DOMOvalObject")
+                    || !matches!(el.attribute("closePath"), Some("0" | "false"))
+                    || lines
+                        .first()
+                        .zip(lines.last())
+                        .is_some_and(|(a, b)| a.0 == b.2)
+                {
+                    groups.insert((false, 1), lines);
+                }
             }
             for edge in el.descendants().filter(|e| e.has_attribute("edges")) {
                 let Some(lines) = segments(edge) else {
                     self.warn("部分矢量边无法解析");
                     continue;
                 };
-                self.spend(lines.len())?;
+                self.geometry(lines.len())?;
                 for (field, stroke, reverse) in [
                     ("fillStyle1", false, false),
                     ("fillStyle0", false, true),
@@ -491,4 +585,34 @@ fn routes(lines: &[Segment], start: [f32; 2], end: [f32; 2]) -> Option<Vec<V>> {
         }
     }
     (!result.is_empty()).then_some(result)
+}
+
+#[cfg(test)]
+mod primitive_tests {
+    use super::*;
+    fn paths(xml: &str) -> Vec<V> {
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        contours(&primitive(doc.root_element()))
+    }
+    #[test]
+    fn arc_seams_holes_and_independent_radii() {
+        let rect = paths(
+            "<DOMRectangleObject width='80' height='40' topLeftRadius='4' topRightRadius='10' bottomRightRadius='6' bottomLeftRadius='0'/>",
+        );
+        assert_eq!(rect.len(), 1);
+        assert_eq!(rect[0]["closed"], true);
+        assert_eq!(rect[0]["points"][0]["x"], 4.);
+        assert_eq!(rect[0]["points"][1]["x"], 70.);
+        let sector = paths(
+            "<DOMOvalObject width='80' height='40' startAngle='315' endAngle='45' innerRadius='50'/>",
+        );
+        assert_eq!(sector.len(), 1);
+        assert_eq!(sector[0]["closed"], true);
+        assert_eq!(arr(&sector[0], "points").len(), 11);
+        let ring = paths("<DOMOvalObject width='80' height='40' innerRadius='50'/>");
+        assert_eq!(ring.len(), 2);
+        assert!(ring.iter().all(|p| p["closed"] == true));
+        let open = paths("<DOMOvalObject width='80' height='40' endAngle='90' closePath='false'/>");
+        assert_eq!(open[0]["closed"], false);
+    }
 }

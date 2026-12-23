@@ -319,7 +319,42 @@ fn fla_timed_clip_and_invalid_swf() -> Result<()> {
         z.write_all(png.get_ref())?;
     }
     let mut b = Batch::default();
-    b.fla(&z.finish()?.into_inner())?;
+    let data = z.finish()?.into_inner();
+    b.fla(&data)?;
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("selection.zip");
+    let mut pack = zip::ZipWriter::new(fs::File::create(&file)?);
+    pack.start_file("dir/clip.fla", opts)?;
+    pack.write_all(&data)?;
+    drop(pack.finish()?);
+    let src = media_index::Source::open(file)?;
+    let entries = Batch::list_media(&src.path)?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "blink");
+    let mut request = media_index::Selection {
+        partial: false,
+        path: src.path.clone(),
+        index: 0,
+        entry: entries[0].clone(),
+        start: 0,
+        end: 1,
+    };
+    let selected = Batch::extract_media(&request)?;
+    assert_eq!(selected.items.len(), 1);
+    assert_eq!(selected.items[0].duration(), 120.);
+    assert!(selected.stages.is_empty());
+    request.start = 1;
+    request.end = 2;
+    let last = Batch::extract_media(&request)?;
+    assert_eq!(last.items[0].duration(), 40.);
+    assert_ne!(last.items[0].first().bytes, selected.items[0].first().bytes);
+    request.end = 3;
+    assert!(Batch::extract_media(&request).is_err());
+    request.end = 2;
+    request.entry.name.clear();
+    assert!(Batch::extract_media(&request).is_err());
+    drop(src);
+    assert!(!request.path.exists());
     assert!(b.notices.iter().any(|n| n.contains("2 张位图 · 1 个序列")));
     assert_eq!(b.items.len(), 3);
     assert_eq!(b.items[2].duration(), 160.);
@@ -1029,6 +1064,7 @@ fn psd_nested_groups_and_offset_mask() -> Result<()> {
     }
     assert_eq!(objects[1]["blendMode"], "multiply");
     assert_eq!(objects[2]["blendMode"], "normal");
+    assert_eq!(objects[2]["compositeMode"], "union");
     assert_eq!(objects[1]["visible"], false);
     assert!((objects[1]["alpha"].as_f64().unwrap() - 128. / 255.).abs() < 0.001);
     Ok(())
@@ -1176,5 +1212,91 @@ fn swf_report_preserves_timing_and_counts_ignored_tags() -> Result<()> {
     for message in ["SWF · blink", "2 帧 → 1 段", "背景设置 1 处", "帧标签 1 处"] {
         assert!(notes.contains(message), "{notes}");
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "AA_ANIMATE_SAMPLE: local FLA or downloaded ZIP; never bundled"]
+fn animate_sample_roundtrip() -> Result<()> {
+    let path = PathBuf::from(std::env::var_os("AA_ANIMATE_SAMPLE").context("AA_ANIMATE_SAMPLE")?);
+    let batch = Batch::load(vec![path], false)?;
+    let stage = batch.stages.first().context("没有场景")?;
+    let dir = tempfile::tempdir()?;
+    let mut doc = new_doc(dir.path())?;
+    batch.commit_stages(&mut doc, stage.exportable())?;
+    drop(batch);
+    let objects = doc.objs().len();
+    ensure!(objects > 1, "仅有背景");
+    doc.save()?;
+    let path = doc.path.clone();
+    drop(doc);
+    let mut doc = Document::open(&path)?;
+    let last = arr(&doc.p["episodes"][0], "scenes").len() - 1;
+    doc.select(0, last);
+    assert_eq!(objects, doc.objs().len());
+    let mut gpu = Renderer::headless(640, 360)?;
+    gpu.draw_scene(doc.root(), &doc.p, doc.scene(), 0., false);
+    ensure!(gpu.warning.is_empty(), "{}", gpu.warning);
+    let px = gpu.pixels()?;
+    ensure!(px.chunks_exact(4).any(|p| p != &px[..4]), "首帧单色");
+    println!("objects={objects}, bytes={}", fs::metadata(path)?.len());
+    Ok(())
+}
+#[test]
+fn library_symbol_subset() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("test.fla");
+    let mut z = zip::ZipWriter::new(fs::File::create(&file)?);
+    let opts = zip::write::SimpleFileOptions::default();
+    z.start_file("DOMDocument.xml", opts)?;
+    z.write_all(br#"<DOMDocument frameRate="25"><Include href="s.xml"/><DOMBitmapItem name="unused" href="missing.png"/><DOMBitmapItem name="a" href="a.png"/></DOMDocument>"#)?;
+    z.start_file("LIBRARY/s.xml", opts)?;
+    z.write_all(br#"<DOMSymbolItem name="A&amp;B"><timeline><DOMTimeline><layers><DOMLayer><frames><DOMFrame index="0" duration="10"><elements><DOMBitmapInstance libraryItemName="a"/></elements></DOMFrame><DOMFrame index="10"><elements><DOMBitmapInstance libraryItemName="unused"/></elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>"#)?;
+    z.start_file("LIBRARY/a.png", opts)?;
+    let mut buf = Cursor::new(vec![]);
+    image::RgbaImage::new(4, 4).write_to(&mut buf, image::ImageFormat::Png)?;
+    z.write_all(buf.get_ref())?;
+    drop(z.finish()?);
+    let entries = Batch::list_media(&file)?;
+    let (index, entry) = entries.iter().enumerate().find(|(_, v)| v.symbol).unwrap();
+    assert_eq!(entry.count, 11);
+    let mut req = media_index::Selection {
+        partial: false,
+        path: file,
+        index,
+        entry: entry.clone(),
+        start: 3,
+        end: 6,
+    };
+    assert!(Batch::extract_media(&req).is_err());
+    req.partial = true;
+    let b = Batch::extract_media(&req)?;
+    assert_eq!(b.stages[0].frames, 3);
+    assert_eq!(b.stages[0].title, "A&B");
+    assert_eq!(b.stages[0].assets.items.len(), 1);
+    let mut doc = new_doc(dir.path())?;
+    let original = doc.p.clone();
+    let before = doc.objs().len();
+    b.place_symbol(&mut doc, [321., 456.])?;
+    assert_eq!(doc.sc, 0);
+    let root = &doc.objs()[doc.selected().unwrap()];
+    assert_eq!(root["aaSymbol"], "A&B");
+    assert_eq!(
+        (root["x"].as_f64(), root["y"].as_f64()),
+        (Some(321.), Some(456.))
+    );
+    assert!(
+        !doc.objs()[before..]
+            .iter()
+            .any(|o| o["type"] == "background")
+    );
+    doc.history(false)?;
+    assert_eq!(doc.p, original);
+    doc.history(true)?;
+    assert!(doc.objs().len() > before);
+    let other = tempfile::tempdir()?;
+    let mut doc = new_doc(other.path())?;
+    b.commit_stages(&mut doc, true)?;
+    assert!(doc.objs().iter().any(|o| o["aaSymbol"] == "A&B"));
     Ok(())
 }

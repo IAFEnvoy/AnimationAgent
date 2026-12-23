@@ -202,7 +202,7 @@ impl Stage {
             .any(|v| {
                 let mut found = false;
                 let _ = crate::effects::visit(v, &mut |q| {
-                    if q["api"] == 3
+                    if q["profile"] == "graph"
                         && crate::effects::snapshot()
                             .resolve(q)
                             .is_ok_and(|fx| fx.graph.plan(&q["nodes"]).is_ok_and(|g| g.feedback))

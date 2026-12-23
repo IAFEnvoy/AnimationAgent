@@ -231,7 +231,14 @@ fn animate(
     registry: &crate::effects::Registry,
 ) {
     let mut tracks = vec![];
+    // Frame-local: equal clocks can share a sample, but a pinned lip pose or
+    // different start time must never affect another symbol or a later seek.
+    let mut clocks = HashMap::new();
+    let mut shared = HashMap::<&V, &V>::new();
     for (i, o) in objects.iter().enumerate() {
+        if arr(o, "initialAnimations").is_empty() {
+            continue;
+        }
         let a = asset(p, o);
         for (animation_index, anim) in arr(o, "initialAnimations").iter().enumerate() {
             let name = st(anim, "name");
@@ -259,7 +266,11 @@ fn animate(
                 if elapsed < 0. {
                     continue;
                 }
-                elapsed = symbol_time(def, elapsed);
+                if def["aaClock"].is_array() {
+                    elapsed = *clocks
+                        .entry((&def["aaClock"], elapsed.to_bits()))
+                        .or_insert_with(|| symbol_time(def, elapsed));
+                }
                 let target = match st(track, "targetObjectId") {
                     "" | "_self" => i,
                     id => {
@@ -334,9 +345,18 @@ fn animate(
                 } else {
                     elapsed
                 };
-                let mut sample = track.clone();
+                // Borrow the original immutable track when still identical. The
+                // mutable playback objects can be edited independently below.
+                let original = scene_objects
+                    .get(i)
+                    .and_then(|source| arr(&source["animations"]["xfl"], "tracks").get(track_index))
+                    .filter(|v| *v == track);
+                let mut sample = match original {
+                    Some(v) => std::borrow::Cow::Borrowed(*shared.entry(v).or_insert(v)),
+                    None => std::borrow::Cow::Owned(track.clone()),
+                };
                 if sequence && anim["loop"].is_boolean() {
-                    sample["loop"] = json!(repeat);
+                    sample.to_mut()["loop"] = json!(repeat);
                 }
                 tracks.push((target, sample, u, ms, (i, animation_index, track_index)));
             }
@@ -387,7 +407,7 @@ fn animate(
                 };
                 let mut params = e.clone();
                 if let Some(fx) = package
-                    && fx.api == 3
+                    && fx.profile == "graph"
                 {
                     if params["nodes"].is_null() {
                         params["nodes"] = fx.graph.defaults.clone();
@@ -455,6 +475,23 @@ pub(crate) fn sample_track(o: &mut V, tr: &V, u: f32) {
         }
     } else {
         f += n(left, "aaEase", 0.).clamp(-100., 100.) * 0.01 * f * (1. - f);
+    }
+    if tr["aaXfl"] == true {
+        let interpolate = |field: &str, i: usize| {
+            let a = left[field][i].as_f64().unwrap_or(0.) as f32;
+            let b = right[field][i].as_f64().map_or(a, |x| x as f32);
+            a + (b - a) * f
+        };
+        if left["aaXflPivot"].is_array() {
+            o["_pivot"] = json!({"x":interpolate("aaXflPivot",0),"y":interpolate("aaXflPivot",1)});
+        }
+        if left["aaXflGrade"].is_array() {
+            o["aaColorGrade"] = json!({"enabled":true,"brightness":interpolate("aaXflGrade",0),"contrast":interpolate("aaXflGrade",1),"saturation":interpolate("aaXflGrade",2)});
+        }
+        if left["aaXflColor"].is_array() {
+            let values = [0, 1, 2, 3, 4, 5].map(|i| interpolate("aaXflColor", i));
+            o["_xflColor"] = json!(values);
+        }
     }
     if left["aaPose"].is_number() {
         o["_vectorFrom"] = left["aaPose"].clone();

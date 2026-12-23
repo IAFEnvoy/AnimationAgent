@@ -5,15 +5,18 @@
   !define CLASSES "${AA_TEST_ROOT}\Classes"
 !endif
 
-!macro DropType EXT ID
-  ReadRegStr $2 HKCU "${CLASSES}\${EXT}" ""
-  ${If} $2 == "${ID}"
-    DeleteRegValue HKCU "${CLASSES}\${EXT}" ""
+!macro DropType EXT ID EXE MODE
+  ReadRegStr $3 HKCU "${CLASSES}\${ID}\shell\open\command" ""
+  ${If} $3 == '"$INSTDIR\${EXE}" ${MODE} "%1"'
+    ReadRegStr $2 HKCU "${CLASSES}\${EXT}" ""
+    ${If} $2 == "${ID}"
+      DeleteRegValue HKCU "${CLASSES}\${EXT}" ""
+    ${EndIf}
+    DeleteRegValue HKCU "${CLASSES}\${EXT}\OpenWithProgids" "${ID}"
+    DeleteRegKey /ifempty HKCU "${CLASSES}\${EXT}\OpenWithProgids"
+    DeleteRegKey /ifempty HKCU "${CLASSES}\${EXT}"
+    DeleteRegKey HKCU "${CLASSES}\${ID}"
   ${EndIf}
-  DeleteRegValue HKCU "${CLASSES}\${EXT}\OpenWithProgids" "${ID}"
-  DeleteRegKey /ifempty HKCU "${CLASSES}\${EXT}\OpenWithProgids"
-  DeleteRegKey /ifempty HKCU "${CLASSES}\${EXT}"
-  DeleteRegKey HKCU "${CLASSES}\${ID}"
 !macroend
 
 !macro Associate SECTION EXT ID NAME EXE MODE
@@ -35,7 +38,7 @@
     !endif
   ${Else}
     WriteRegDWORD HKCU "${UNKEY}" "Associate${EXT}" 0
-    !insertmacro DropType "${EXT}" "${ID}"
+    !insertmacro DropType "${EXT}" "${ID}" "${EXE}" "${MODE}"
   ${EndIf}
 !macroend
 
@@ -66,9 +69,9 @@
 !macroend
 
 !macro RemoveAssociations
-  !insertmacro DropType .aaproj AnimationAgent.Project
-  !insertmacro DropType .aapack AnimationAgent.Package
-  !insertmacro DropType .aascript AnimationAgent.Screenplay
-  !insertmacro DropType .anime AnimationAgent.Legacy
+  !insertmacro DropType .aaproj AnimationAgent.Project animation-agent.exe desktop
+  !insertmacro DropType .aapack AnimationAgent.Package animation-agent.exe desktop
+  !insertmacro DropType .aascript AnimationAgent.Screenplay screenplay.exe --open
+  !insertmacro DropType .anime AnimationAgent.Legacy animation-agent.exe desktop
   !insertmacro RefreshTypes
 !macroend

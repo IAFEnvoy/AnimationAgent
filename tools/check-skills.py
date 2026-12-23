@@ -45,7 +45,7 @@ def check(root):
                 require(f'```{ext}\n{files[-1]}\n```' in body, f'example drift: {path}')
         xml, shader = files
         effect = ET.fromstring(xml)
-        require(effect.tag == 'effect' and effect.get('api') == str(api) and effect.get('kind') == kind, name)
+        require(effect.tag == 'effect' and effect.get('api') == '1' and effect.get('profile','basic') == ('basic','extended','graph')[api-1] and effect.get('kind') == kind, name)
         ident = effect.attrib['id']
         require(ident and ident not in ids and effect.get('version'), name)
         ids.add(ident)
@@ -68,12 +68,16 @@ def check(root):
                 nodes[key] = inputs.union(*(nodes[i] for i in inputs))
             require(nodes[key] == nodes.keys() - {key}, f'{name}: disconnected pass')
     examples = [json.loads(x) for x in re.findall(r'```json\n(.*?)\n```', mcp_doc, re.S)]
+    batches = [ex for ex in examples if 'steps' in ex]
+    require(len(batches) == 1 and batches[0]['steps'][0]['commands'][0]['id'] in batches[0]['scope']['blocks']
+            and batches[0]['scope']['time_range']['end_ms'] > batches[0]['scope']['time_range']['start_ms'], 'batch scope')
+    examples = [ex for ex in examples if 'steps' not in ex]
     require(len(examples) == 3 and examples[0]['commands'][0]['op'] == 'title'
             and set(examples[1]) == {'scene', 'revision'}
             and len({e['object'] for e in examples[2]['edits']}) == 2, 'MCP fenced examples')
     videos = [json.loads(x) for x in re.findall(r'`(\{"scene".*?\})`', mcp_doc)]
     require([v['op'] for v in videos] == ['edit', 'insert_scene'], 'video examples')
-    print('OK: skills, three templates and five JSON examples', flush=True)
+    print('OK: skills, three templates and six JSON examples', flush=True)
     return examples, videos
 
 

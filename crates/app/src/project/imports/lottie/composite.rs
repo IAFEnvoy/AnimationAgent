@@ -5,9 +5,11 @@ use super::*;
 use rasterlottie::{AnimatedValue, Layer, LayerType, PositionValue, PreparedAnimation};
 use tiny_skia as sk;
 
+mod effects;
 type Images = HashMap<String, sk::Pixmap>;
 
 pub(super) struct Plan<'a> {
+    pub(super) notices: std::collections::BTreeSet<String>,
     root: Stack<'a>,
     images: Images,
 }
@@ -27,6 +29,7 @@ struct Pass<'a> {
 enum Content<'a> {
     Vector(Box<PreparedAnimation>),
     Bitmap {
+        effects: Vec<effects::Effect>,
         index: usize,
         as_matte: bool,
         child: Option<Stack<'a>>,
@@ -158,14 +161,21 @@ impl<'a> Plan<'a> {
                 "图片 ID 重复"
             );
         }
-        // Leave vector-only precomps on the native path (no intermediate
+        // Leave vector-only precomps without mattes on the native path (no intermediate
         // raster scaling or loss of precomp effects). Validate recursion first.
-        if images.is_empty() {
+        if images.is_empty()
+            && !anim
+                .layers
+                .iter()
+                .chain(anim.assets.iter().flat_map(|a| &a.layers))
+                .any(|l| l.track_matte.unwrap_or(0) != 0)
+        {
             validate_tree(anim, &anim.layers, &assets, 0, &mut 0)?;
             let prepared = Renderer::default()
                 .prepare(anim)
                 .context("Lottie 含不支持的功能或资源")?;
             return Ok(Self {
+                notices: Default::default(),
                 images,
                 root: Stack {
                     width: anim.width,
@@ -186,9 +196,14 @@ impl<'a> Plan<'a> {
             passes: 0,
             work: 0,
             vector_bytes: 0,
+            notices: Default::default(),
         };
         let root = builder.stack(&anim.layers, &raw["layers"], (anim.width, anim.height), 0)?;
-        Ok(Self { root, images })
+        Ok(Self {
+            root,
+            notices: builder.notices,
+            images,
+        })
     }
 
     pub(super) fn frame(&self, anim: &Animation, t: f32) -> Result<RgbaImage> {
@@ -238,6 +253,7 @@ struct Builder<'a, 'b> {
     passes: usize,
     work: usize,
     vector_bytes: usize,
+    notices: std::collections::BTreeSet<String>,
 }
 
 fn rectangle(
@@ -253,14 +269,13 @@ fn rectangle(
     ]}]))?)
 }
 
-fn matte_index(layers: &[Layer], i: usize) -> Result<Option<usize>> {
-    let layer = &layers[i];
+fn matte_index(layer: &Layer, i: usize, indices: &HashMap<i64, usize>) -> Result<Option<usize>> {
     if layer.track_matte.unwrap_or(0) == 0 {
         return Ok(None);
     }
     ensure!(layer.track_matte_mode().is_some(), "不支持的轨道遮罩模式");
     let source = match layer.matte_parent {
-        Some(id) => layers.iter().position(|l| l.index == Some(id)),
+        Some(id) => indices.get(&id).copied(),
         None => i.checked_sub(1),
     }
     .context("轨道遮罩来源缺失")?;
@@ -302,14 +317,21 @@ impl<'a> Builder<'a, '_> {
             }
             ensure!(parent.is_none(), "图层父级循环或嵌套过深");
         }
+        let sources = layers
+            .iter()
+            .enumerate()
+            .map(|(i, l)| matte_index(l, i, &indices))
+            .collect::<Result<Vec<_>>>()?;
         let mut consumed = vec![false; layers.len()];
         for i in 0..layers.len() {
-            if let Some(j) = matte_index(layers, i)? {
-                ensure!(
-                    layers[j].track_matte.unwrap_or(0) == 0,
-                    "循环或串联轨道遮罩暂不支持"
-                );
+            // Validate even components with no visible sink (all sources consumed).
+            let mut current = i;
+            let mut links = 0;
+            while let Some(j) = sources[current] {
+                links += 1;
+                ensure!(j != i && links <= 16, "轨道遮罩循环或超过 16 级");
                 consumed[j] = true;
+                current = j;
             }
         }
         let standalone = |i: usize| {
@@ -333,11 +355,17 @@ impl<'a> Builder<'a, '_> {
                 }
             }
             let mut pass = self.pass(&stack, raw, begin..end, depth, false)?;
-            if let Some(j) = matte_index(layers, i)? {
+            let mut tail = &mut pass;
+            let mut current = i;
+            while let Some(j) = sources[current] {
                 self.work += 2 * area;
                 ensure!(self.work <= 64 * MB, "遮罩临时画布超限");
                 let source = self.pass(&stack, raw, j..j + 1, depth, true)?;
-                pass.matte = Some((layers[i].track_matte.unwrap(), Box::new(source)));
+                tail = &mut tail
+                    .matte
+                    .insert((layers[current].track_matte.unwrap(), Box::new(source)))
+                    .1;
+                current = j;
             }
             stack.passes.push(pass);
             end = begin;
@@ -358,7 +386,9 @@ impl<'a> Builder<'a, '_> {
         let index = range.start;
         let layer = &stack.layers[index];
         let content = if matches!(layer.layer_type, LayerType::IMAGE | LayerType::PRECOMP) {
-            ensure!(layer.effects.is_empty(), "图片或预合成特效暂不支持");
+            let effects = effects::parse(&layer.effects, &mut self.notices)?;
+            self.work += effects.len() * size(stack.width, stack.height)?;
+            ensure!(self.work <= 64 * MB, "图片特效画布超限");
             let id = layer.ref_id.as_deref().context("缺少图层资源引用")?;
             let (child, w, h) = if layer.layer_type == LayerType::IMAGE {
                 let image = self.images.get(id).context("Lottie 图片引用缺失")?;
@@ -400,6 +430,7 @@ impl<'a> Builder<'a, '_> {
                 Some(self.vector(stack, raw, range, Some((w, h)), as_matte)?)
             };
             Content::Bitmap {
+                effects,
                 index,
                 child,
                 mask,
@@ -487,6 +518,7 @@ impl<'a> Builder<'a, '_> {
                         rectangle(w as u32, h as u32, 0, [channel(16), channel(8), channel(0)])?;
                 }
                 if let Some((w, h)) = mask {
+                    l.effects.clear();
                     // Use the native animated Bezier/mask implementation on an
                     // opaque carrier. Pad its edges to avoid double filtering.
                     l.layer_type = LayerType::SHAPE;
@@ -544,35 +576,45 @@ impl Stack<'_> {
         }
         let mut dst = self.canvas()?;
         for pass in &self.passes {
-            if let Some((mode, source)) = &pass.matte {
-                let mut target = self.canvas()?;
-                self.draw(&pass.content, images, t, fps, &mut target)?;
-                let mut matte = self.canvas()?;
-                self.draw(&source.content, images, t, fps, &mut matte)?;
-                let kind = if *mode <= 2 {
-                    sk::MaskType::Alpha
-                } else {
-                    sk::MaskType::Luminance
-                };
-                let mut mask = sk::Mask::from_pixmap(matte.as_ref(), kind);
-                if *mode == 2 || *mode == 4 {
-                    mask.invert();
-                }
-                dst.draw_pixmap(
-                    0,
-                    0,
-                    target.as_ref(),
-                    &Default::default(),
-                    sk::Transform::identity(),
-                    Some(&mask),
-                );
-            } else {
-                self.draw(&pass.content, images, t, fps, &mut dst)?;
-            }
+            self.draw_pass(pass, images, t, fps, &mut dst)?;
         }
         Ok(dst)
     }
-
+    fn draw_pass(
+        &self,
+        pass: &Pass<'_>,
+        images: &Images,
+        t: f32,
+        fps: f32,
+        dst: &mut sk::Pixmap,
+    ) -> Result<()> {
+        if let Some((mode, source)) = &pass.matte {
+            let mut target = self.canvas()?;
+            self.draw(&pass.content, images, t, fps, &mut target)?;
+            let mut matte = self.canvas()?;
+            self.draw_pass(source, images, t, fps, &mut matte)?;
+            let kind = if *mode <= 2 {
+                sk::MaskType::Alpha
+            } else {
+                sk::MaskType::Luminance
+            };
+            let mut mask = sk::Mask::from_pixmap(matte.as_ref(), kind);
+            if *mode == 2 || *mode == 4 {
+                mask.invert();
+            }
+            dst.draw_pixmap(
+                0,
+                0,
+                target.as_ref(),
+                &Default::default(),
+                sk::Transform::identity(),
+                Some(&mask),
+            );
+        } else {
+            self.draw(&pass.content, images, t, fps, dst)?;
+        }
+        Ok(())
+    }
     fn draw(
         &self,
         content: &Content<'_>,
@@ -596,6 +638,7 @@ impl Stack<'_> {
                 );
             }
             Content::Bitmap {
+                effects,
                 index,
                 child,
                 mask,
@@ -649,7 +692,23 @@ impl Stack<'_> {
                     quality: sk::FilterQuality::Bilinear,
                     ..Default::default()
                 };
-                dst.draw_pixmap(0, 0, src.as_ref(), &paint, m, mask.as_ref());
+                if effects.is_empty() {
+                    dst.draw_pixmap(0, 0, src.as_ref(), &paint, m, mask.as_ref());
+                } else {
+                    let mut surface = self.canvas()?;
+                    surface.draw_pixmap(0, 0, src.as_ref(), &paint, m, mask.as_ref());
+                    for effect in effects {
+                        effect.apply(&mut surface, t)?;
+                    }
+                    dst.draw_pixmap(
+                        0,
+                        0,
+                        surface.as_ref(),
+                        &Default::default(),
+                        sk::Transform::identity(),
+                        None,
+                    );
+                }
             }
         }
         Ok(())

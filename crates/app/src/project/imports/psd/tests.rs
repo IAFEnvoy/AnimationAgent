@@ -8,6 +8,9 @@ fn block(out: &mut Vec<u8>, data: &[u8]) {
 // Bottom blue layer, then two opaque overlapping layers under an offset RLE
 // user mask. The folder uses a section-divider blend key, not the record key.
 fn sample(flags: u8, blend: &[u8; 4]) -> Vec<u8> {
+    fixture(flags, blend, false, false, &[0, 0])
+}
+fn fixture(flags: u8, blend: &[u8; 4], clip_group: bool, tail: bool, params: &[u8]) -> Vec<u8> {
     let mut out = b"8BPS\x00\x01".to_vec();
     out.extend([0; 6]);
     out.extend(3u16.to_be_bytes());
@@ -15,9 +18,13 @@ fn sample(flags: u8, blend: &[u8; 4]) -> Vec<u8> {
     out.extend(8u32.to_be_bytes());
     out.extend([0, 8, 0, 3]);
     out.extend([0; 8]);
-    let mut info = 5u16.to_be_bytes().to_vec();
+    let mut kinds = vec![0u32, 3, 0, 0, 1];
+    if tail {
+        kinds.push(0);
+    }
+    let mut info = (kinds.len() as u16).to_be_bytes().to_vec();
     let mut planes = Vec::new();
-    for (i, kind) in [0u32, 3, 0, 0, 1].into_iter().enumerate() {
+    for (i, kind) in kinds.into_iter().enumerate() {
         let mut mask = vec![];
         if kind == 0 {
             for v in [0u32, 0, 4, 8] {
@@ -52,12 +59,18 @@ fn sample(flags: u8, blend: &[u8; 4]) -> Vec<u8> {
             for v in [0i32, 2, 4, 6] {
                 mask.extend(v.to_be_bytes());
             }
-            mask.extend([0, flags, 0, 0]);
+            mask.extend([0, flags]);
+            mask.extend_from_slice(params);
         } else {
             info.extend([0; 18]);
         }
         info.extend(b"8BIMnorm");
-        info.extend([255, 0, 0, 0]);
+        info.extend([
+            if clip_group && i == 0 { 128 } else { 255 },
+            u8::from((clip_group && kind == 1) || i == 5),
+            0,
+            0,
+        ]);
         let mut extra = vec![];
         block(&mut extra, &mask);
         extra.extend([0, 0, 0, 0, 1, b'A' + i as u8, 0, 0]);
@@ -213,5 +226,61 @@ fn isolated_blends_preserve_source_over_transparent_backdrop() -> Result<()> {
             assert!(got.abs_diff(want) <= 1, "{mode}: {:?}", &pixels[144..148]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn group_clip_chain_restores_sibling_base_and_bakes_group_mask() -> Result<()> {
+    for clip in [false, true] {
+        let mut batch = Batch::default();
+        batch.psd("chain".into(), &fixture(0, b"pass", clip, true, &[0, 0]))?;
+        let tail = batch.items.last().unwrap();
+        let img = image::load_from_memory(&tail.first().bytes)?.to_rgba8();
+        let layer = tail.layer.as_ref().unwrap();
+        assert!(layer.visible && layer.folders.is_empty());
+        if clip {
+            assert_eq!(img[(0, 0)][3], 255);
+            assert_eq!(layer.alpha, 128. / 255.);
+            assert_eq!(
+                batch.items[1].layer.as_ref().unwrap().folders[0].alpha,
+                layer.alpha
+            );
+        } else {
+            assert_eq!([img[(0, 0)][3], img[(3, 2)][3]], [0, 128]);
+        }
+        assert!(batch.notices.join(" ").contains("隔离组"));
+    }
+    let mut batch = Batch::default();
+    batch.psd("pass".into(), &sample(2, b"pass"))?;
+    assert_eq!(
+        batch.items[1].layer.as_ref().unwrap().folders[0].blend,
+        "passThrough"
+    );
+    Ok(())
+}
+
+#[test]
+fn density_feather_across_mask_boundary_and_invalid_parameters() -> Result<()> {
+    let mut params = vec![3, 128];
+    params.extend(1f64.to_be_bytes());
+    let mut batch = Batch::default();
+    batch.psd("soft".into(), &fixture(16, b"norm", false, false, &params))?;
+    let img = image::load_from_memory(&batch.items.last().unwrap().first().bytes)?.to_rgba8();
+    assert!(img[(1, 2)][3] > 127 && img[(1, 2)][3] < img[(2, 2)][3]);
+    assert!(img[(3, 2)][3] <= 192);
+    for f in [f64::NAN, -1.] {
+        params.truncate(2);
+        params.extend(f.to_be_bytes());
+        assert!(
+            Batch::default()
+                .psd("bad".into(), &fixture(16, b"norm", false, false, &params))
+                .is_err()
+        );
+    }
+    assert!(
+        Batch::default()
+            .psd("bad".into(), &fixture(16, b"norm", false, false, &[2]))
+            .is_err()
+    );
     Ok(())
 }

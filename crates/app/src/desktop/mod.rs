@@ -18,6 +18,7 @@ pub(crate) mod motion;
 mod nodes;
 mod notices;
 mod panels;
+mod performance;
 mod playback;
 mod plugins;
 mod recovery;
@@ -29,11 +30,11 @@ mod stage_smoke;
 mod startup;
 mod startup_view;
 mod taskbar;
-mod tray;
 mod timeline_panel;
 mod tool_column;
 mod tool_icons;
 mod transport;
+mod tray;
 mod video_overlay;
 mod waveform;
 pub(crate) mod workbench;
@@ -156,6 +157,9 @@ fn anime_dialog() -> rfd::FileDialog {
         .add_filter("FAA工程文件", &["anime"])
 }
 enum Finished {
+    MediaIndex(import::Picker),
+    Mounted(PathBuf, import::Picker),
+    Placed(import::Placement),
     Import(crate::project::imports::Batch),
     Edit(Vec<(V, V)>),
     Video(PathBuf, media::Encoder),
@@ -179,6 +183,7 @@ struct Studio {
     personal: assets::personal::Panel,
     edit: edit_tools::EditTools,
     tools: assist::Tools,
+    performance: performance::Panel,
     notices: notices::Notices,
     recovery: recovery::Center,
     taskbar: taskbar::Taskbar,
@@ -192,6 +197,8 @@ struct Studio {
     timings: startup::Timings,
     doc: Document,
     importing: Option<import::Dialog>,
+    mounts: import::Mounts,
+    media_picker: Option<import::Picker>,
     import_report: import_report::State,
     import_screenplay: Option<import_screenplay::State>,
     pending_screenplay_import: Option<PathBuf>,
@@ -642,7 +649,9 @@ impl Studio {
                                 {
                                     self.open_example()?;
                                 }
-                                if ui.button("从模板新建…").clicked(){self.personal.welcome=true;}
+                                if ui.button("从模板新建…").clicked() {
+                                    self.personal.welcome = true;
+                                }
                                 ui.label(
                                     R::new("也可拖入 .aaproj / .aapack / .anime")
                                         .size(11.)
@@ -959,8 +968,11 @@ impl eframe::App for Studio {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ui_started = Instant::now();
         self.timings.first_ui();
-        if !self.smoke { self.tray.attach(frame); }
+        if !self.smoke {
+            self.tray.attach(frame);
+        }
         self.notices.init(ui.ctx());
         if self.tools.diagnostics.is_empty() {
             let gpu = frame
@@ -1002,7 +1014,10 @@ impl eframe::App for Studio {
             return;
         }
         self.models.poll_tasks(ui, &self.tray);
-        if let Err(err)=self.personal_windows(ui){self.status=format!("素材库：{err:#}"); self.personal.error=self.status.clone();}
+        if let Err(err) = self.personal_windows(ui) {
+            self.status = format!("素材库：{err:#}");
+            self.personal.error = self.status.clone();
+        }
         let loading = self.poll_startup(ui);
         if !self.smoke && (!loading || self.startup.as_ref().is_some_and(|s| s.failed())) {
             self.recovery.show(ui.ctx());
@@ -1024,6 +1039,8 @@ impl eframe::App for Studio {
             self.timings.interactive();
         }
         self.tools.windows(ui.ctx(), &self.doc.path);
+        self.performance.record(ui_started.elapsed());
+        self.performance_window(ui.ctx());
         self.notices.show(ui.ctx(), &self.status);
         if std::mem::take(&mut self.notices.recovery_requested) {
             self.recovery.present();

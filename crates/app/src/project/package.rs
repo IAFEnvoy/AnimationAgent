@@ -1,4 +1,6 @@
 //! ZIP/XML project storage. Media remains on disk.
+#[path = "geometry.rs"]
+mod geometry;
 use crate::render::resolve;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value as V, json};
@@ -10,6 +12,7 @@ use std::{
 };
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
+const PROJECT_FORMAT: u32 = 1;
 const MAX_XML: u64 = 128 << 20;
 pub(super) const MAX_TOTAL: u64 = 32 << 30;
 pub fn native(path: &Path) -> bool {
@@ -177,15 +180,20 @@ pub fn read(path: &Path) -> Result<V> {
 pub(crate) fn read_local(path: &Path) -> Result<V> {
     let mut zip = ZipArchive::new(File::open(path)?)?;
     let mut budget = MAX_XML;
+    let mut geometry_budget = MAX_XML;
     let mut m = entry(&mut zip, "project.xml", &mut budget)?;
     ensure!(
-        m["format"] == "AnimationAgent" && m["version"] == 2,
+        m["format"] == "AnimationAgent" && m["version"] == PROJECT_FORMAT,
         "不支持的工程版本"
     );
     let mut p = m["project"].take();
     for ep in p["episodes"].as_array_mut().context("缺少分集")? {
         for s in ep["scenes"].as_array_mut().context("缺少场景")? {
-            let obj = entry(&mut zip, &scene_name(s)?, &mut budget)?;
+            let mut obj = entry(&mut zip, &scene_name(s)?, &mut budget)?;
+            if s["vectorTable"] == true {
+                let table = entry(&mut zip, &geometry::name(s)?, &mut budget)?;
+                geometry::restore(&mut obj, table, &mut geometry_budget)?;
+            }
             ensure!(obj["id"] == s["id"], "场景索引错误");
             *s = obj;
         }
@@ -201,6 +209,7 @@ pub fn encode<W: Write + io::Seek>(
 ) -> Result<W> {
     let mut zip = ZipWriter::new(out);
     let mut budget = MAX_XML;
+    let mut geometry_budget = MAX_XML;
     let mut seen = HashSet::new();
     let mut add = |name: &str, s: String| -> Result<()> {
         ensure!(seen.insert(name.to_owned()), "重复场景");
@@ -244,17 +253,28 @@ pub fn encode<W: Write + io::Seek>(
             .context("缺少场景")?
             .chunks_mut(8)
         {
+            let mut tables = vec![];
+            for s in batch.iter_mut() {
+                let table = geometry::split(s, &mut geometry_budget)?;
+                tables.push(table.is_some());
+                if let Some(text) = table {
+                    add(&geometry::name(s)?, text)?;
+                }
+            }
             let encoded = batch.par_iter().map(xml::encode).collect::<Vec<_>>();
-            for (s, text) in batch.iter_mut().zip(encoded) {
+            for ((s, text), has_table) in batch.iter_mut().zip(encoded).zip(tables) {
                 add(&scene_name(s)?, text)?;
                 *s = json!({"id":s["id"]});
+                if has_table {
+                    s["vectorTable"] = json!(true);
+                }
             }
         }
     }
     data["episodes"] = episodes;
     add(
         "project.xml",
-        xml::encode(&json!({"format":"AnimationAgent","version":2,"project":data})),
+        xml::encode(&json!({"format":"AnimationAgent","version":PROJECT_FORMAT,"project":data})),
     )?;
     add("references.xml", xml::encode(&serde_json::to_value(index)?))?;
     Ok(zip.finish()?)
@@ -304,4 +324,48 @@ pub(crate) fn persist_local(path: &Path, p: &V, files: &Index, replace: bool) ->
         temp.persist_noclobber(path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn all_shipped_projects_use_first_format_and_resolve_plugins() -> Result<()> {
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let registry = crate::effects::Registry::scan(None);
+        let mut count = 0;
+        for item in std::fs::read_dir(examples)? {
+            let file = item?.path();
+            if !native(&file) {
+                continue;
+            }
+            let project = read_local(&file).with_context(|| file.display().to_string())?;
+            ensure!(project["meta"]["version"] == "1.0.0", "{}", file.display());
+            registry
+                .check(&project)
+                .with_context(|| file.display().to_string())?;
+            count += 1;
+        }
+        ensure!(count >= 7, "缺少内置工程样例");
+        Ok(())
+    }
+
+    #[test]
+    fn reject_pre_release_container_before_reading_scene_data() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("unsupported.aaproj");
+        let mut zip = ZipWriter::new(File::create(&file)?);
+        zip.start_file("project.xml", SimpleFileOptions::default())?;
+        let header = json!({"format":"AnimationAgent", "version":2, "project":{"episodes":[]}});
+        zip.write_all(xml::encode(&header).as_bytes())?;
+        drop(zip.finish()?);
+        assert!(
+            read_local(&file)
+                .unwrap_err()
+                .to_string()
+                .contains("不支持的工程版本")
+        );
+        Ok(())
+    }
 }

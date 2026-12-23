@@ -1,7 +1,12 @@
 use super::*;
+use crate::project::imports::media_index::{Entry, Selection, Source};
 use crate::project::imports::{Batch, Item, ZipDirectory};
 use std::num::NonZeroU32;
-
+mod library;
+pub(super) use library::{
+    Picker,
+    mounts::{Mounts, Placement, SymbolDrag},
+};
 pub(super) fn advanced(path: &Path) -> bool {
     match path
         .extension()
@@ -250,6 +255,7 @@ impl Studio {
         self.job(move || Ok(Finished::Import(Batch::load(paths, sequence)?)));
     }
     pub(super) fn import_dialog(&mut self, ui: &mut Ui) -> Result<()> {
+        self.media_dialog(ui);
         let Some(d) = self.importing.as_mut() else {
             return Ok(());
         };

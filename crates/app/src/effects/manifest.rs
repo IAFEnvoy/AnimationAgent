@@ -58,7 +58,7 @@ pub struct Geometry {
     pub grid: [u32; 2],
 }
 pub struct Plugin {
-    pub api: u32,
+    pub profile: &'static str,
     pub kind: String,
     pub passes: usize,
     pub graph: graph::Graph,
@@ -114,7 +114,13 @@ impl Plugin {
         let wgsl = wgsl.replace("\r\n", "\n");
         let doc = roxmltree::Document::parse(&xml)?;
         let root = doc.root_element();
-        let api = root.attribute("api").unwrap_or("").parse::<u32>()?;
+        ensure!(root.attribute("api") == Some("1"), "仅支持特效 API 1");
+        let profile = match root.attribute("profile").unwrap_or("basic") {
+            "basic" => "basic",
+            "extended" => "extended",
+            "graph" => "graph",
+            _ => anyhow::bail!("未知特效配置"),
+        };
         let kind = root.attribute("kind").unwrap_or_default().to_string();
         let mut passes = root.attribute("passes").unwrap_or("1").parse::<usize>()?;
         let duration = root
@@ -127,20 +133,21 @@ impl Plugin {
         );
         ensure!(
             root.has_tag_name("effect")
-                && (matches!(api, 1 | 2)
+                && (matches!(profile, "basic" | "extended")
                     && matches!(kind.as_str(), "pixel" | "mesh" | "transform")
-                    || api == 3 && kind == "graph"),
+                    || profile == "graph" && kind == "graph"),
             "未知特效接口"
         );
         ensure!(
-            api != 1 || (kind == "pixel" && root.attribute("padding") == Some("0") && passes == 1),
-            "v1 仅支持零扩边单遍像素效果"
+            profile != "basic"
+                || (kind == "pixel" && root.attribute("padding") == Some("0") && passes == 1),
+            "basic 仅支持零扩边单遍像素效果"
         );
         ensure!(
             (1..=8).contains(&passes) && (kind == "pixel" || passes == 1),
             "像素效果可用 1 到 8 遍"
         );
-        let graph = if api == 3 {
+        let graph = if profile == "graph" {
             ensure!(
                 root.attribute("passes").is_none()
                     && root.attribute("padding").unwrap_or("0") == "0",
@@ -162,7 +169,7 @@ impl Plugin {
         );
         let mut fields = Vec::<Param>::new();
         for tag in root.children().filter(|n| n.is_element()) {
-            if api == 3 && !tag.has_tag_name("param") {
+            if profile == "graph" && !tag.has_tag_name("param") {
                 continue;
             }
             if kind == "transform" && tag.has_tag_name("output") {
@@ -182,7 +189,7 @@ impl Plugin {
                 default: attr("default")?.parse()?,
                 options: tag
                     .attribute("options")
-                    .filter(|_| api >= 2)
+                    .filter(|_| profile != "basic")
                     .map(|v| v.split(',').map(String::from).collect())
                     .unwrap_or_default(),
             };
@@ -252,7 +259,7 @@ impl Plugin {
         let mut fx = Self {
             graph,
             expanded,
-            api,
+            profile,
             kind,
             passes,
             duration,
@@ -271,7 +278,7 @@ impl Plugin {
             wgsl,
         };
         if fx.kind != "transform" && !fx.validate_shader()? {
-            ensure!(api >= 2, "v1 不支持循环或 discard");
+            ensure!(profile != "basic", "basic 不支持循环或 discard");
             fx.expanded = graph::expand(&fx.wgsl)?;
             ensure!(
                 fx.validate_shader()?,
@@ -287,9 +294,9 @@ impl Plugin {
         ensure!(
             module.entry_points.len() == 2
                 && module.global_variables.len()
-                    == match self.api {
-                        1 => 2,
-                        3 => 6,
+                    == match self.profile {
+                        "basic" => 2,
+                        "graph" => 6,
                         _ => 3,
                     }
                 && module.overrides.is_empty(),
@@ -305,10 +312,10 @@ impl Plugin {
             || bundled::trusted_loops(&self.xml, &self.wgsl))
     }
     pub fn shader(&self) -> String {
-        if self.api == 1 {
+        if self.profile == "basic" {
             return format!("{}\n{}", include_str!("../render/plugin.wgsl"), self.wgsl);
         }
-        if self.api == 3 {
+        if self.profile == "graph" {
             return format!(
                 "{}\n{}\n{}\n{}",
                 include_str!("../render/abi2.wgsl"),
@@ -329,7 +336,7 @@ impl Plugin {
         )
     }
     pub fn params(&self) -> V {
-        let mut q = json!({"type":PLUGIN,"pluginId":self.id,"pluginVersion":self.version,"digest":self.digest,"api":self.api,"values":{}});
+        let mut q = json!({"type":PLUGIN,"pluginId":self.id,"pluginVersion":self.version,"digest":self.digest,"api":1,"profile":self.profile,"values":{}});
         if let Some(ms) = self.duration {
             q["duration"] = json!(ms);
         }

@@ -323,7 +323,7 @@
 
 | 编号 | 能力 | 状态 | 已知边界与验证入口 |
 | --- | --- | --- | --- |
-| AA01 | .aaproj v2 | 已实现 | ZIP 内分场景 XML 和独立引用表。旧版 .aaproj 按约定不兼容。[封装](../crates/app/src/project/package.rs) · [XML](../crates/app/src/project/xml.rs) |
+| AA01 | .aaproj v1 | 已实现 | ZIP 内分场景 XML 和独立引用表。旧版 .aaproj 按约定不兼容。[封装](../crates/app/src/project/package.rs) · [XML](../crates/app/src/project/xml.rs) |
 | AA02 | 外部素材变动提醒 | 已实现 | 相对路径优先，记录大小及 SHA-256，确认后刷新指纹。[存储测试](../crates/app/src/tests/storage.rs) |
 | AA03 | .aapack 分享与估算 | 已实现 | 仅打包引用、按内容去重、支持完整包及基于共同工程的差量包。[打包](../crates/app/src/project/share.rs) |
 | AA04 | 并发编辑保护 | 已实现 | 校验版本、独立场景合并、同场冲突拒绝覆盖。[提交](../crates/app/src/project/editor.rs) · [测试](../crates/app/src/tests/project.rs) |
@@ -333,7 +333,7 @@
 | AA08 | 外部 Agent 派发 MCP | 已实现 | delegate_scenes 仅向外部调用方开放。此轮未调用付费 API。[服务](../crates/app/src/automation/mcp.rs) |
 | AA09 | 可选实体飞散 | 已实现 | aaFragments 默认关闭，开启后支持种子、自旋及重力。上游没有可比的碎片轨迹。[着色器](../crates/app/src/render/scene.wgsl) |
 | AA10 | PNG 单帧输出 | 已实现 | 从桌面保存当前帧，验证与预览的相机和时间一致。[菜单](../crates/app/src/desktop/panels.rs) |
-| AA11 | 特效插件 v1 / v2 / v3 | 已实现 | [接口和示例](effects/README.md)，支持节点分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、草稿与单节点实时预览、跨帧反馈异步预热、GPU 与磁盘检查点、独立节点尺寸、图前与图后对象采样、同帧循环检测、多输入无环图、插件 PNG、静态有界循环、1–8 遍滤镜、网格顶点位移与透明度、XML 变换、安装、停用、扫描、参数和依赖核对。保留旧轨道入口。 |
+| AA11 | 特效插件 API 1（basic / extended / graph） | 已实现 | [接口和示例](effects/README.md)，支持节点分组、64 节点渲染图、嵌套引用与联动更新、跨工程对象匹配与重新绑定、独立插件导出、草稿与单节点实时预览、跨帧反馈异步预热、GPU 与磁盘检查点、独立节点尺寸、图前与图后对象采样、同帧循环检测、多输入无环图、插件 PNG、静态有界循环、1–8 遍滤镜、网格顶点位移与透明度、XML 变换、安装、停用、扫描、参数和依赖核对。保留旧轨道入口。 |
 | AA12 | Windows 安装包 | 已实现 | [NSIS 构建与隔离验证](../packaging/windows/README.md)，标准 Release，SP06 两版安装包均已验证双进程、离线重开和卸载保留；关联仅在隔离注册表验证。SP07 尚未重打包。 |
 | AA13 | 外部素材导入 | 部分实现 | 支持 Lottie 栅格化、多层预合成图片、蒙版与多动画选择、导入兼容性报告及 PSD 分组、组像素蒙版与拓展混合，[首批格式及验证](imports.md)，新增[有限循环、ZIP 散图序列、图集 JSON、SVG 和视频](native-extensions.md)，支持位图库、位图动画、分层栅格图及 [FLA/XFL 多场景与嵌套补间](imports.md#animate-stage)。已接入[矢量、形状补间、动态遮罩与引导线](imports.md#animate-vector)。[高级形状与纹理](imports.md#animate-advanced)已接入。视频支持[插播、裁剪、变速、分轨与原声混音](ext05-video-assets.md)。复杂工程还原见 IM02b–d，不执行脚本。 |
 | AA14 | 独立剧本工作台与工程导入 | 已实现 | [SP01–04](screenplay-workbench.md) 支持独立编辑、聊天、结构化创作、逐场采纳和导入 `.aaproj`。单向交接不代表工程已成功应用。 |

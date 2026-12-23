@@ -20,6 +20,9 @@ pub struct Target {
     pub summary: String,
     pub conflicts: usize,
     pub hash: String,
+    pub can_merge: bool,
+    pub merge_layers: bool,
+    manifest_hash: String,
 }
 fn entries(p: &V) -> Vec<(&str, &V)> {
     let mut all = Vec::new();
@@ -96,7 +99,12 @@ pub fn targets(p: &V, m: &V) -> Vec<Target> {
                 changed.join("、")
             ))
         }
+        let delta = layers::diff(p, m, group);
+        summary.push_str(&delta.summary());
         result.push(Target {
+            can_merge: delta.available(),
+            merge_layers: false,
+            manifest_hash: project_hash(m),
             group: group.to_owned(),
             summary,
             conflicts: changed.len(),
@@ -154,8 +162,19 @@ impl Store {
             actual.conflicts == 0 || overwrite,
             "存在本地修改，请明确确认替换"
         );
+        ensure!(
+            target.manifest_hash == actual.manifest_hash,
+            "更新版本与预览不一致"
+        );
+        let delta = target
+            .merge_layers
+            .then(|| layers::diff(p, &m, &target.group));
         m["replaceGroup"] = json!(target.group);
-        self.import(m, base, p)
+        let root = self.import(m, base, p)?;
+        if let Some(delta) = delta {
+            delta.apply(p);
+        }
+        Ok(root)
     }
 }
 #[cfg(test)]

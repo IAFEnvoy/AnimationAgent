@@ -1,4 +1,4 @@
-<effect api="3" id="org.animationagent.cross_blur" name="十字柔焦" version="1.0.0" kind="graph">
+<effect api="1" profile="graph" id="org.animationagent.cross_blur" name="十字柔焦" version="1.0.0" kind="graph">
   <param key="amount" label="混合强度" type="float" slot="0" min="0" max="1" default="1"/>
   <pass id="horizontal" inputs="source"/>
   <pass id="vertical" inputs="source"/>

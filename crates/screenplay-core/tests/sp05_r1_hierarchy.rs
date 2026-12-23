@@ -199,7 +199,7 @@ fn attach_node(
         .collect::<Vec<_>>();
     let child_chars = summary_children_payload_chars(&children);
     let raw = json!({
-        "version": 2,
+        "version": 1,
         "groupId": id,
         "childIds": child_ids,
         "summary": format!("{label} 的压缩摘要，覆盖章节与伏笔。"),
@@ -327,7 +327,7 @@ fn hierarchical_summary_never_recurses_forever() {
     let fingerprints = cards.iter().map(SummaryChildFingerprint::card).collect::<Vec<_>>();
     let content = summary_content_hash(1, &fingerprints);
     let raw = json!({
-        "version": 2, "groupId": id, "childIds": ids,
+        "version": 1, "groupId": id, "childIds": ids,
         "summary": "无限膨胀".repeat(200), "evidence": []
     })
     .to_string();
@@ -356,7 +356,7 @@ fn hierarchical_summary_rejects_invalid_child_references() {
     let ids = fixture.index.cards.iter().map(|c| c.id.clone()).collect::<Vec<_>>();
     let id = summary_node_id(1, &ids);
     let raw = json!({
-        "version": 2, "groupId": id,
+        "version": 1, "groupId": id,
         "childIds": [ids[0], "child_does_not_exist"],
         "summary": "伪造子节点", "evidence": []
     })
@@ -406,7 +406,7 @@ fn hierarchical_summary_is_not_original_evidence() {
     assert!(selection.scope.chunks.iter().all(|chunk| !chunk.id.starts_with("sum_")));
     // Even a group DTO which claims evidence is rejected.
     let raw = json!({
-        "version": 2, "groupId": node.id, "childIds": node.child_ids,
+        "version": 1, "groupId": node.id, "childIds": node.child_ids,
         "summary": "试图伪装原文证据", "evidence": [{"chunkId":"x","excerpt":"x"}]
     })
     .to_string();

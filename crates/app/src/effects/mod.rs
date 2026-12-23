@@ -71,7 +71,9 @@ impl Registry {
             .plugins
             .get(st(q, "digest"))
             .map(Arc::as_ref)
-            .filter(|p| p.id == id && p.version == version && q["api"] == p.api)
+            .filter(|p| {
+                p.id == id && p.version == version && q["api"] == 1 && q["profile"] == p.profile
+            })
             .with_context(|| format!("缺少特效或内容不匹配 {id} v{version}"))?;
         Ok(fx)
     }
@@ -139,7 +141,7 @@ impl Registry {
     pub fn check(&self, value: &V) -> Result<()> {
         visit(value, &mut |q| {
             let fx = self.resolve(q)?;
-            if fx.api == 3 {
+            if fx.profile == "graph" {
                 fx.graph.plan(&q["nodes"])?;
             }
             Ok(())
@@ -227,7 +229,7 @@ mod tests {
             let registry = Registry::scan(Some(root.path()));
             let loaded = registry.resolve(&fx.params())?;
             assert_eq!(loaded.kind, p.kind);
-            assert!(Plugin::parse(&xml.replace("api=\"2\"", "api=\"1\""), &p.wgsl).is_err());
+            assert!(Plugin::parse(&xml.replace("api=\"1\"", "api=\"2\""), &p.wgsl).is_err());
         }
         let p = &bundled::PACKAGES["soft_blur"];
         for n in ["0", "9"] {

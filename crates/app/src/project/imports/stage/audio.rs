@@ -88,14 +88,124 @@ fn resource(
     Ok(None)
 }
 
+// A window maps consecutive local frames to consecutive scene frames. Split
+// only at symbol loop boundaries, never scan the whole scene per sound.
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    scene: u32,
+    local: u32,
+    len: u32,
+}
+pub(super) fn windows(clock: &[V], frames: u32, budget: &mut usize) -> Result<Vec<Window>> {
+    let mut runs = vec![Window {
+        scene: 0,
+        local: 0,
+        len: frames,
+    }];
+    for c in clock {
+        let begin = n(c, "beginFrame", 0.) as u32;
+        let end = n(c, "endFrame", frames as f32) as u32;
+        let count = (n(c, "count", 1.) as u32).max(1);
+        let first = (n(c, "first", 0.) as u32).min(count - 1);
+        let mut next = Vec::new();
+        for run in runs {
+            let mut at = begin.max(run.local);
+            let stop = end.min(run.local + run.len);
+            while at < stop {
+                let t = at - begin + first;
+                let (local, len) = match st(c, "mode") {
+                    "single frame" | "singleFrame" => break,
+                    "play once" | "playOnce" if t >= count => break,
+                    _ => (t % count, (stop - at).min(count - t % count)),
+                };
+                *budget = budget.checked_sub(1).context("嵌套声音时间轴展开超限")?;
+                next.push(Window {
+                    scene: run.scene + (at - run.local),
+                    local,
+                    len,
+                });
+                at += len;
+            }
+        }
+        runs = next;
+    }
+    Ok(runs)
+}
+impl Builder<'_> {
+    pub(super) fn sound_frame(
+        &mut self,
+        frame: Node,
+        runs: &[Window],
+        tracks: &mut BTreeMap<String, Vec<V>>,
+    ) -> Result<()> {
+        let Some(name) = frame.attribute("soundName").filter(|n| !n.is_empty()) else {
+            return Ok(());
+        };
+        let sync = frame.attribute("soundSync").unwrap_or("event");
+        if !matches!(sync, "event" | "start" | "stop" | "stream") {
+            self.warn("未知音频同步方式已跳过");
+            return Ok(());
+        }
+        let at = num(frame, "index", 0.) as u32;
+        let end = at + num(frame, "duration", 1.).max(1.) as u32;
+        let repeat = if frame.attribute("soundLoopMode") == Some("loop") {
+            0
+        } else {
+            num(frame, "soundLoop", 1.).clamp(1., 65535.) as u32
+        };
+        let mut cue =
+            json!({"sync":sync,"plays":repeat,"inMs":num(frame,"inPoint44",0.).max(0.)/44.1});
+        if frame.has_attribute("outPoint44") {
+            cue["outMs"] = json!(num(frame, "outPoint44", 0.).max(0.) / 44.1);
+        }
+        let mut envelope = BTreeMap::new();
+        for p in frame
+            .descendants()
+            .filter(|p| p.has_tag_name("SoundEnvelopePoint"))
+        {
+            self.spend(1)?;
+            let mark = num(p, "mark44", num(p, "mark", 0.)) as u32;
+            let gain = |k| num(p, k, 32768.).clamp(0., 32768.) / 32768.;
+            envelope.insert(
+                mark,
+                json!([mark as f64 / 44.1, gain("level0"), gain("level1")]),
+            );
+        }
+        let cost = envelope.len() + 1;
+        if !envelope.is_empty() {
+            cue["envelope"] = V::Array(envelope.into_values().collect());
+        }
+        let ms = |f: u32| f as f32 * 1000. / self.stage.fps;
+        for run in runs {
+            let first = run.local.max(at);
+            let until = (run.local + run.len).min(end);
+            if first >= until || (first != at && sync != "stream") {
+                continue;
+            }
+            self.budget = self
+                .budget
+                .checked_sub(cost)
+                .context("声音关键帧或包络展开超限")?;
+            let mut event = cue.clone();
+            event["startMs"] = json!(ms(run.scene + first - run.local));
+            event["endMs"] = json!(ms(run.scene + until - run.local));
+            if first > at {
+                event["skipMs"] = json!(ms(first - at));
+            }
+            tracks
+                .entry(animate::library_key(name).into_owned())
+                .or_default()
+                .push(event);
+        }
+        Ok(())
+    }
+}
+
 pub(in crate::project::imports) fn attach(
     root: Node,
     stages: &mut [Stage],
     mut fetch: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
 ) -> Result<()> {
-    let Some(timelines) = child(root, "timelines") else {
-        return Ok(());
-    };
     let mut items = HashMap::new();
     for item in root
         .descendants()
@@ -113,90 +223,46 @@ pub(in crate::project::imports) fn attach(
     }
     let mut cache = HashMap::<String, Option<Pic>>::new();
     let mut bytes = 0;
-    for (stage, timeline) in stages.iter_mut().zip(
-        timelines
-            .children()
-            .filter(|n| n.has_tag_name("DOMTimeline")),
-    ) {
+    for stage in stages {
         let mut slots = HashMap::<String, usize>::new();
         let mut missing = 0;
-        for (layer_index, layer) in child(timeline, "layers")
-            .into_iter()
-            .flat_map(|l| l.children())
-            .filter(|l| l.has_tag_name("DOMLayer"))
-            .enumerate()
-        {
-            if layer.attribute("layerType") == Some("guide") {
+        let pending = stage
+            .scene
+            .as_object_mut()
+            .unwrap()
+            .remove("_xflSounds")
+            .unwrap_or_default();
+        for track in pending.as_array().into_iter().flatten() {
+            let name = st(track, "name");
+            if !cache.contains_key(name) {
+                let source = match items.get(name) {
+                    Some(&item) => resource(item, &mut fetch)?,
+                    None => None,
+                };
+                if let Some(pic) = &source {
+                    bytes += pic.bytes.len();
+                    ensure!(bytes <= 256 * MB, "音频总量超限");
+                }
+                cache.insert(name.to_owned(), source);
+            }
+            let Some(pic) = &cache[name] else {
+                missing += arr(track, "cues").len();
                 continue;
-            }
-            let mut tracks = BTreeMap::<usize, V>::new();
-            for frame in child(layer, "frames")
-                .into_iter()
-                .flat_map(|f| f.children())
-                .filter(|f| f.has_tag_name("DOMFrame"))
-            {
-                let Some(name) = frame.attribute("soundName").filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let sync = frame.attribute("soundSync").unwrap_or("event");
-                if !matches!(sync, "event" | "start" | "stop" | "stream") {
-                    stage.notes.insert("未知音频同步方式已跳过".into());
-                    continue;
-                }
-                let key = animate::library_key(name);
-                if !cache.contains_key(key.as_ref()) {
-                    let source = match items.get(key.as_ref()) {
-                        Some(&item) => resource(item, &mut fetch)?,
-                        None => None,
-                    };
-                    if let Some(pic) = &source {
-                        bytes += pic.bytes.len();
-                        ensure!(bytes <= 256 * MB, "音频总量超限");
-                    }
-                    cache.insert(key.to_string(), source);
-                }
-                let Some(pic) = &cache[key.as_ref()] else {
-                    missing += 1;
-                    continue;
-                };
-                let slot = *slots.entry(key.into_owned()).or_insert_with(|| {
-                    stage.sounds.push(pic.clone());
-                    stage.sounds.len() - 1
-                });
-                let track = tracks.entry(slot).or_insert_with(|| {
-                    let mut o = object("audio", layer.attribute("name").unwrap_or(name), 0., 0.);
-                    o["aaStageSound"] = json!(slot);
-                    o["aaSoundName"] = json!(animate::library_key(name));
-                    o["aaXflLayer"] = json!(layer_index);
-                    o["playbackState"] = json!("stop");
-                    o
-                });
-                let at = num(frame, "index", 0.).max(0.).floor();
-                let end = at + num(frame, "duration", 1.).max(1.).floor();
-                let repeat = if frame.attribute("soundLoopMode") == Some("loop") {
-                    0
-                } else {
-                    num(frame, "soundLoop", 1.).clamp(1., 65535.) as u32
-                };
-                let mut cue = json!({"sync":sync,"startMs":at*1000./stage.fps,"endMs":end*1000./stage.fps,
-                    "plays":repeat,"inMs":num(frame,"inPoint44",0.).max(0.)/44.1});
-                if frame.has_attribute("outPoint44") {
-                    cue["outMs"] = json!(num(frame, "outPoint44", 0.).max(0.) / 44.1);
-                }
-                if frame
-                    .descendants()
-                    .any(|n| n.has_tag_name("SoundEnvelopePoint"))
-                {
-                    stage.notes.insert("音频包络暂按原音量播放".into());
-                }
-                push(track, "aaAnimateCues", cue);
-            }
-            for (_, track) in tracks {
-                let setup = &mut stage.scene["setup"];
-                ensure!(arr(setup, "objects").len() < LIMIT, "场景音轨及对象数超限");
-                push(setup, "renderChain", track["id"].clone());
-                push(setup, "objects", track);
-            }
+            };
+            let slot = *slots.entry(name.to_owned()).or_insert_with(|| {
+                stage.sounds.push(pic.clone());
+                stage.sounds.len() - 1
+            });
+            let mut o = object("audio", track["label"].as_str().unwrap_or(name), 0., 0.);
+            o["aaStageSound"] = json!(slot);
+            o["aaSoundName"] = json!(name);
+            o["aaXflLayer"] = track["layer"].clone();
+            o["playbackState"] = json!("stop");
+            o["aaAnimateCues"] = track["cues"].clone();
+            let setup = &mut stage.scene["setup"];
+            ensure!(arr(setup, "objects").len() < 8192, "场景音轨及对象数超限");
+            push(setup, "renderChain", o["id"].clone());
+            push(setup, "objects", o);
         }
         if missing > 0 {
             if slots.is_empty() {

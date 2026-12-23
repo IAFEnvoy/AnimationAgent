@@ -5,7 +5,7 @@ description: 创建、安装、调试和交付 AnimationAgent 的 XML 与 WGSL �
 
 # 制作特效插件
 
-先确认效果作用于单个对象还是组合、是否需要透明边缘和多次采样。简单调色优先用 v1；网格变形用 v2；分叉、合并、多遍处理用 v3。只在用户选定的工作目录创建新插件，不直接改安装目录或已安装的摘要目录。
+所有模板统一 `api="1"`，`profile` 取 `basic`（默认）、`extended` 或 `graph`。先确认效果作用于单个对象还是组合、是否需要透明边缘和多次采样。简单调色优先用 basic；网格变形用 extended；分叉、合并、多遍处理用 graph。只在用户选定的工作目录创建新插件，不直接改安装目录或已安装的摘要目录。
 
 ## 最小可用示例：灰度混合
 
@@ -35,16 +35,16 @@ fn aa_effect(color: vec4f, uv: vec2f, ctx: AaContext) -> vec4f {
 1. 「命令 → 特效插件 → 安装插件目录」，选中直接包含这两个文件的文件夹。核对名称、版本与路径后启用。
 2. 在画布上选择对象或实体组合，添加特效轨道并选「灰度混合」。强度 0 应为原图，1 应完全去色。检查透明边缘、半透明区域、演出预览和导出首帧。
 3. 编译失败先检查 XML 属性、入口签名及参数槽。安装版的 `references/` 提供宿主 WGSL 参考：`host.wgsl`、`abi2.wgsl`、`pixel.wgsl`、`mesh.wgsl`、`graph.wgsl`。这些是接口参考，不要把它们拼入插件文件。
-4. 多遍效果参考安装目录的 `effects/soft_light`。v3 按声明顺序执行 1–64 个 pass，只引用已声明的输入，最后一个 pass 输出结果；所有节点都应连到最终输出。
+4. 多遍效果参考安装目录的 `effects/soft_light`。graph 按声明顺序执行 1–64 个 pass，只引用已声明的输入，最后一个 pass 输出结果；所有节点都应连到最终输出。
 5. 修改已交付插件后升级版本并重新安装，执行「重新扫描并刷新预览」「核对工程依赖」。分享包只保存引用，向协作者另行提供对应版本完整插件目录，包含声明的贴图。
 
 ## 从模板开始
 
 相对本 Skill 目录，复制下列整个文件夹到新的工作目录，先改 XML 的 `id`、`name`，保留两个固定文件名。先验收原版，再一次只改一个参数或入口。
 
-- [gray_mix](templates/gray_mix/effect.xml)：v1，配套 [像素入口](templates/gray_mix/effect.wgsl) 与上例一致。用纯红测试，强度 1 的 RGB 应接近 (54,54,54)。
-- [bend](templates/bend/effect.xml)：v2，[网格入口](templates/bend/effect.wgsl) 返回水平、垂直像素位移和透明度系数。上下边保持原位，中线默认右移 8 像素。边缘被切先核对 `padding` 能否覆盖最大位移；折线明显再增加 `segments`。
-- [invert_mix](templates/invert_mix/effect.xml)：v3，[节点入口](templates/invert_mix/effect.wgsl) 通过 `ctx.grid.x/y` 读取 op 和 amount。第一遍反色，第二遍把原图与反色结果混合。把第二遍 amount 分别设 0 和 1 验证两端；若第二路为空，核对 `inputs` 顺序，`aa_input(1u, uv)` 是第二路，不是编号为 1 的 pass。
+- [gray_mix](templates/gray_mix/effect.xml)：basic，配套 [像素入口](templates/gray_mix/effect.wgsl) 与上例一致。用纯红测试，强度 1 的 RGB 应接近 (54,54,54)。
+- [bend](templates/bend/effect.xml)：extended，[网格入口](templates/bend/effect.wgsl) 返回水平、垂直像素位移和透明度系数。上下边保持原位，中线默认右移 8 像素。边缘被切先核对 `padding` 能否覆盖最大位移；折线明显再增加 `segments`。
+- [invert_mix](templates/invert_mix/effect.xml)：graph，[节点入口](templates/invert_mix/effect.wgsl) 通过 `ctx.grid.x/y` 读取 op 和 amount。第一遍反色，第二遍把原图与反色结果混合。把第二遍 amount 分别设 0 和 1 验证两端；若第二路为空，核对 `inputs` 顺序，`aa_input(1u, uv)` 是第二路，不是编号为 1 的 pass。
 
 ## 排错顺序
 

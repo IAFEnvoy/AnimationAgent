@@ -22,9 +22,11 @@ pub(crate) fn load_local(path: &Path) -> Result<V> {
     };
     let v1 = !crate::package::native(path) && st(&data["meta"], "version").starts_with("1.");
     ensure!(
-        v1 || data["meta"]["version"]
-            .as_str()
-            .is_some_and(|v| v.starts_with("2.")),
+        (crate::package::native(path) && data["meta"]["version"] == "1.0.0")
+            || v1
+            || data["meta"]["version"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("2.")),
         "需要 .anime 1.x 或 2.x 项目"
     );
     // The upstream 2.x loader gives legacy screenplays precedence over episode scenes.
@@ -99,12 +101,14 @@ pub fn create(path: &Path) -> Result<()> {
         crate::package::native(path) || path.extension().is_some_and(|e| e == "anime"),
         "需要 .aaproj 或 .anime 后缀"
     );
-    let mut p = json!({"meta":{"name":"","resolution":{"w":1920,"h":1080},"fps":25,"version":"2.0.0"},"assets":{"backgrounds":[],"props":[],"sounds":[],"musics":[]},"expressions":{},"actors":[],"narrator":{"voice":{}},"sceneTemplates":[],"compositeCharacters":[],"customPresetAnimations":[],"episodes":[episode("episode_demo_001",1)]});
+    let mut p = json!({"meta":{"name":"","resolution":{"w":1920,"h":1080},"fps":25,"version":"1.0.0"},"assets":{"backgrounds":[],"props":[],"sounds":[],"musics":[]},"expressions":{},"actors":[],"narrator":{"voice":{}},"sceneTemplates":[],"compositeCharacters":[],"customPresetAnimations":[],"episodes":[episode("episode_demo_001",1)]});
     p["meta"]["name"] = json!(path.file_stem().unwrap().to_string_lossy());
     p["episodes"][0]["scenes"] = json!([blank("scene_1", "开场"), blank("scene_2", "第二幕")]);
     if crate::package::native(path) {
         return crate::package::write(path, &p, None, false);
     }
+    // FAA JSON uses upstream center coordinates from version 2 onward.
+    p["meta"]["version"] = json!("2.0.0");
     crate::bridge::request("project", 5, &(path, p, false))
 }
 
@@ -293,7 +297,7 @@ pub fn now() -> u64 {
         .as_millis() as u64
 }
 pub fn episode(key: &str, num: usize) -> V {
-    json!({"id":key,"episodeNumber":num,"name":format!("第 {num} 集"),"scenes":[],"bgmTracks":[],"duration":0,"createdAt":now(),"modifiedAt":now(),"version":"6.0"})
+    json!({"id":key,"episodeNumber":num,"name":format!("第 {num} 集"),"scenes":[],"bgmTracks":[],"duration":0,"createdAt":now(),"modifiedAt":now(),"version":"1.0.0"})
 }
 
 pub fn sync_legacy(p: &mut V) -> Result<()> {

@@ -108,6 +108,7 @@ pub(crate) fn is_project_write(name: &str) -> bool {
         "apply_shared_track_edits"
             | "apply_character_model"
             | "apply_video_clip"
+            | "apply_project_batch"
             | "import_library_item"
     )
 }
@@ -117,6 +118,7 @@ pub(crate) fn is_project_write(name: &str) -> bool {
 /// scene-only state or a stale pre-transaction snapshot. Errors leave `project` unchanged.
 pub(crate) fn project_write(project: &mut V, name: &str, args: &V) -> Result<Option<V>> {
     match name {
+        "apply_project_batch" => production::project_batch(project,args,true).map(Some),
         "apply_shared_track_edits" => Ok(Some(definitions::apply(project, args)?)),
         "apply_video_clip" => Ok(Some(video::run(project, args, false)?)),
         "apply_character_model" => Ok(Some(characters::apply(project, args)?)),
@@ -166,7 +168,7 @@ fn unique_index(list: &V, field: &str, key: &str) -> Result<usize> {
     Ok(index)
 }
 
-fn scene_position(project: &V, key: &str) -> Result<(usize, usize)> {
+pub(super) fn scene_position(project: &V, key: &str) -> Result<(usize, usize)> {
     nonempty(key)?;
     let mut matches = project["episodes"]
         .as_array()

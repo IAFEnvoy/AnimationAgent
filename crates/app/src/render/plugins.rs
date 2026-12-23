@@ -56,7 +56,7 @@ impl Filters {
         let sources = stage.sources;
         let src = &sources[0];
         let mut views = vec![];
-        if fx.api == 3 {
+        if fx.profile == "graph" {
             use crate::effects::Input;
             let plan = stage.plan.context("无效渲染图")?;
             for input in &plan.nodes[pass] {
@@ -103,14 +103,14 @@ impl Filters {
         }
         let params = device.create_buffer_init(&g::util::BufferInitDescriptor {
             label: Some(&fx.name),
-            contents: bytemuck::cast_slice(&context[..if fx.api == 1 { 20 } else { 28 }]),
+            contents: bytemuck::cast_slice(&context[..if fx.profile == "basic" { 20 } else { 28 }]),
             usage: g::BufferUsages::UNIFORM,
         });
         let mut entries = vec![g::BindGroupEntry {
             binding: 1,
             resource: params.as_entire_binding(),
         }];
-        if fx.api != 1 {
+        if fx.profile != "basic" {
             entries.push(g::BindGroupEntry {
                 binding: 2,
                 resource: g::BindingResource::Sampler(&self.sampler),

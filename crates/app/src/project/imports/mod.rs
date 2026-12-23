@@ -4,6 +4,7 @@ mod atlas;
 mod bitmap;
 mod fla_data;
 mod lottie;
+pub(crate) mod media_index;
 mod psd;
 mod stage;
 pub(crate) mod svg;
@@ -73,6 +74,16 @@ struct Layer {
 impl Item {
     pub fn len(&self) -> usize {
         self.frames.len()
+    }
+    pub(crate) fn frame_thumbs(&self) -> Result<Vec<RgbaImage>> {
+        self.frames
+            .iter()
+            .map(|frame| {
+                Ok(image::load_from_memory(&frame.image.bytes)?
+                    .thumbnail(96, 96)
+                    .into_rgba8())
+            })
+            .collect()
     }
     pub fn first(&self) -> &Picture {
         &self.frames[0].image
@@ -456,7 +467,12 @@ impl Batch {
                             node["y"] = json!(0);
                             node["visible"] = json!(folder.visible);
                             node["alpha"] = json!(folder.alpha);
-                            node["blendMode"] = json!(folder.blend);
+                            if folder.blend == "passThrough" {
+                                node["compositeMode"] = json!("union");
+                                node["blendMode"] = json!("normal");
+                            } else {
+                                node["blendMode"] = json!(folder.blend);
+                            }
                             attach(&mut children[parent], &mut node);
                             children.push(node);
                             children.len() - 1

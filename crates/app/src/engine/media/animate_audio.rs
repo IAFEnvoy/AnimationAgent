@@ -1,6 +1,46 @@
 //! Resolve Animate sound keyframes once, in scene time, before preview/export.
 use super::*;
 
+// Indexed by clip, never by asset: simultaneous instances can have distinct pans.
+#[derive(Default)]
+pub(super) struct Automation {
+    pub(super) phase: f64,
+    points: Vec<(f64, [f32; 2])>,
+}
+impl Automation {
+    fn read(cue: &V, phase: f64) -> Self {
+        let mut points = arr(cue, "envelope")
+            .iter()
+            .filter_map(|p| {
+                Some((
+                    p[0].as_f64()?.max(0.) / 1000.,
+                    [
+                        p[1].as_f64()?.clamp(0., 1.) as f32,
+                        p[2].as_f64()?.clamp(0., 1.) as f32,
+                    ],
+                ))
+            })
+            .collect::<Vec<_>>();
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Self { phase, points }
+    }
+    pub(super) fn gain(&self, position: f64) -> [f32; 2] {
+        if self.points.is_empty() {
+            return [1.; 2];
+        }
+        let j = self.points.partition_point(|p| p.0 <= position);
+        if j == 0 {
+            return self.points[0].1;
+        }
+        let (t, a) = self.points[j - 1];
+        let Some(&(end, b)) = self.points.get(j) else {
+            return a;
+        };
+        let u = ((position - t) / (end - t)) as f32;
+        [0, 1].map(|i| a[i] + (b[i] - a[i]) * u)
+    }
+}
+
 #[derive(Default)]
 struct Playing {
     clips: Vec<usize>,
@@ -74,9 +114,19 @@ impl Mix {
                 self.0.pop();
                 continue;
             }
+            let skip = quantize(f64::from(n(cue, "skipMs", 0.).max(0.)));
             let plays = cue["plays"].as_u64().unwrap_or(1);
             if plays != 0 && track["loop"] != true {
-                clip.end = clip.end.min(start + period * plays as f64);
+                let remaining = period * plays as f64 - skip;
+                if remaining <= 0. {
+                    self.0.pop();
+                    continue;
+                }
+                clip.end = clip.end.min(start + remaining);
+            }
+            if skip > 0. || !arr(cue, "envelope").is_empty() {
+                self.3.resize_with(before, Automation::default);
+                self.3.push(Automation::read(cue, skip.rem_euclid(period)));
             }
             clip.repeat = false;
             clip.offset = from;
@@ -157,6 +207,33 @@ mod tests {
             (0.145, 0.),
         ] {
             assert_eq!(mix.sample(t), [expected; 2], "t={t}");
+        }
+        Ok(())
+    }
+    #[test]
+    fn envelope_is_per_instance_and_restarts_at_loop_in_preview_and_export() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        super::super::audit_tests::test_wav(dir.path())?;
+        let p = json!({"assets":{"sounds":[{"id":"snd","url":"test.wav"}]}});
+        let ep = json!({"scenes":[{"script":[{"type":"action","duration":200}],"setup":{"objects":[{"type":"audio","refId":"snd","aaAnimateCues":[
+         {"sync":"stream","startMs":0,"endMs":100,"outMs":40,"skipMs":10,"plays":2,"envelope":[[0,1,0],[40,0,1]]},
+         {"sync":"event","startMs":15,"outMs":10,"envelope":[[0,0,1]]}
+        ]}]}}]});
+        let export = Mix::episode(dir.path(), &p, &ep)?;
+        let preview = Mix::prepare_preview(dir.path(), &p, &ep, |_| Ok(()))?.mix;
+        for (t, want) in [
+            (0., [0.1875, 0.0625]),
+            (0.01, [0.125, 0.125]),
+            (0.02, [0.0625, 0.4375]),
+            (0.04, [0.1875, 0.0625]),
+            (0.071, [0., 0.]),
+            (0.01, [0.125, 0.125]),
+        ] {
+            let actual = export.sample(t);
+            assert_eq!(preview.sample(t), actual);
+            for i in 0..2 {
+                assert!((actual[i] - want[i]).abs() < 0.00001, "{t}: {actual:?}");
+            }
         }
         Ok(())
     }

@@ -235,7 +235,7 @@ fn plugin_graph_validation() -> anyhow::Result<()> {
         .next()
         .unwrap()
         .replace("graph", "pixel")
-        .replace("api=\"3\"", "api=\"2\"")
+        .replace("profile=\"pixel\"", "profile=\"extended\"")
         + "</effect>";
     effects::Plugin::parse(
         &v2,
@@ -250,7 +250,7 @@ fn plugin_graph_validation() -> anyhow::Result<()> {
 fn plugin_graph_texture_install() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path();
-    let xml = r#"<effect api="3" kind="graph" id="test.overlay" name="overlay" version="1">
+    let xml = r#"<effect api="1" profile="graph" kind="graph" id="test.overlay" name="overlay" version="1">
     <texture id="mask"/>
     <pass id="mix" inputs="source,source,source,mask"/>
     </effect>"#;
@@ -299,7 +299,7 @@ fn plugin_graph_texture_install() -> anyhow::Result<()> {
 #[test]
 fn plugin_graph_reuse_and_storage() -> anyhow::Result<()> {
     let mut xml =
-        String::from(r#"<effect api="3" kind="graph" id="test.chain" name="chain" version="1">"#);
+        String::from(r#"<effect api="1" profile="graph" kind="graph" id="test.chain" name="chain" version="1">"#);
     let code = "fn aa_effect(c:vec4f,uv:vec2f,ctx:AaContext)->vec4f{return vec4f(c.a-c.rgb,c.a);}";
     let mut input = "source".to_owned();
     for i in 0..8 {
@@ -407,7 +407,7 @@ fn plugin_node_constraints() -> anyhow::Result<()> {
     ] {
         assert!(registry.check(&lab(json!([node]))).is_err());
     }
-    let xml = r#"<effect api="3" id="test.graph" name="g" version="1" kind="graph">
+    let xml = r#"<effect api="1" profile="graph" id="test.graph" name="g" version="1" kind="graph">
         <pass id="a" inputs="source,@previous" scale="0.5"/>
         <pass id="b" inputs="a,@object:second" width="16" height="32"/>
     </effect>"#;

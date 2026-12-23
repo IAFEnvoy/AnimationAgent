@@ -65,6 +65,8 @@ struct Mask {
     h: u32,
     default: u8,
     flags: u8,
+    density: u8,
+    feather: f32,
 }
 impl Mask {
     fn apply(&self, img: &mut RgbaImage, channel: &mut Reader) -> Result<()> {
@@ -80,17 +82,38 @@ impl Mask {
                 Reader(channel.take(if mode == 1 { self.h as usize * 2 } else { 0 })?);
             channel.plane(self.w as usize, self.h as usize, mode, &mut lengths)?
         };
+        let at = |x: i64, y: i64| {
+            let (u, v) = (x - self.x, y - self.y);
+            if (0..i64::from(self.w)).contains(&u) && (0..i64::from(self.h)).contains(&v) {
+                data[v as usize * self.w as usize + u as usize]
+            } else {
+                self.default
+            }
+        };
+        // Sample beyond the artwork bounds: a cropped mask need not end at the layer edge.
+        let pad = (self.feather * 3.).ceil() as u32;
+        let blurred = if pad > 0 {
+            let (w, h) = (img.width() + 2 * pad, img.height() + 2 * pad);
+            ensure!(
+                u64::from(w) * u64::from(h) <= 48 * 1024 * 1024,
+                "羽化画布超限"
+            );
+            let plane = image::GrayImage::from_fn(w, h, |x, y| {
+                image::Luma([at(x as i64 - pad as i64, y as i64 - pad as i64)])
+            });
+            Some(image::imageops::fast_blur(&plane, self.feather))
+        } else {
+            None
+        };
         for (x, y, p) in img.enumerate_pixels_mut() {
-            let (u, v) = (i64::from(x) - self.x, i64::from(y) - self.y);
-            let mut value =
-                if (0..i64::from(self.w)).contains(&u) && (0..i64::from(self.h)).contains(&v) {
-                    data[v as usize * self.w as usize + u as usize]
-                } else {
-                    self.default
-                };
+            let mut value = blurred.as_ref().map_or_else(
+                || at(x.into(), y.into()),
+                |plane| plane[(x + pad, y + pad)][0],
+            );
             if self.flags & 4 != 0 {
                 value = 255 - value;
             }
+            value = 255 - (((255 - value) as u16 * self.density as u16 + 127) / 255) as u8;
             p[3] = ((u16::from(p[3]) * u16::from(value) + 127) / 255) as u8;
         }
         Ok(())
@@ -126,6 +149,21 @@ fn record(r: &mut Reader) -> Result<Record> {
         let mw = u32::try_from(i64::from(m.int()? as i32) - left)?;
         let default = m.byte()?;
         let flags = m.byte()?;
+        let params = if flags & 16 != 0 { m.byte()? } else { 0 };
+        let density = if params & 1 != 0 { m.byte()? } else { 255 };
+        let feather = if params & 2 != 0 {
+            let f = f64::from_be_bytes(m.take(8)?.try_into()?);
+            ensure!(f.is_finite() && f >= 0., "蒙版羽化半径无效");
+            f.min(128.) as f32
+        } else {
+            0.
+        };
+        if params & 4 != 0 {
+            m.take(1)?;
+        }
+        if params & 8 != 0 {
+            m.take(8)?;
+        }
         let relative = flags & 1 != 0;
         Some(Mask {
             x: left - if relative { 0 } else { i64::from(x) },
@@ -133,6 +171,8 @@ fn record(r: &mut Reader) -> Result<Record> {
             w: mw,
             h: mh,
             default,
+            density,
+            feather,
             flags,
         })
     };
@@ -242,7 +282,13 @@ fn blend_mode(
     "normal"
 }
 
-// Keep only one base alpha plane, shared by all consecutive clipped siblings.
+// Each folder owns its sibling chain. Only collect coverage for group bases
+// (and their descendants); clipped siblings never enlarge the silhouette.
+struct Scope {
+    outer: Option<ClipBase>,
+    coverage: Option<ClipBase>,
+}
+
 struct ClipBase {
     x: i32,
     y: i32,
@@ -253,6 +299,17 @@ struct ClipBase {
     opacity: f32,
 }
 impl ClipBase {
+    fn merge(&mut self, x: i32, y: i32, w: u32, alpha: impl Iterator<Item = u8>, opacity: f32) {
+        for (i, a) in alpha.enumerate() {
+            let u = x as i64 + (i % w as usize) as i64;
+            let v = y as i64 + (i / w as usize) as i64;
+            if (0..self.w as i64).contains(&u) && (0..self.h as i64).contains(&v) {
+                let dst = &mut self.alpha[v as usize * self.w as usize + u as usize];
+                *dst += ((255 - *dst) as f32 * a as f32 * opacity / 255.).round() as u8;
+            }
+        }
+    }
+
     fn apply(&self, img: &mut RgbaImage, x: i32, y: i32) {
         let dx = i64::from(x) - i64::from(self.x);
         let dy = i64::from(y) - i64::from(self.y);
@@ -299,8 +356,16 @@ impl Batch {
                     .map(|_| record(&mut info))
                     .collect::<Result<Vec<_>>>()?;
                 // PSD records are bottom-up: bounding divider precedes children and folder metadata.
+                if layers
+                    .iter()
+                    .any(|l| l.mask.as_ref().is_some_and(|m| m.feather > 0.))
+                {
+                    self.notices
+                        .push("PSD：用户蒙版羽化按高斯近似烘入，半径上限 128 像素。".into());
+                }
                 let mut stack = Vec::new();
                 let mut folders = HashMap::new();
+                let (mut isolated_pass, mut faded_pass) = (false, false);
                 for (index, layer) in layers.iter().enumerate() {
                     match layer.group {
                         3 => {
@@ -316,11 +381,22 @@ impl Batch {
                                         name: layer.name.chars().take(512).collect(),
                                         alpha: layer.alpha,
                                         visible: layer.visible,
-                                        blend: blend_mode(
-                                            &layer.blend,
-                                            layer.clipped,
-                                            &mut degraded,
-                                        )
+                                        blend: if &layer.blend == b"pass" {
+                                            if layer.clipped
+                                                || layer
+                                                    .mask
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.flags & 2 == 0)
+                                            {
+                                                isolated_pass = true;
+                                                "normal"
+                                            } else {
+                                                faded_pass |= layer.alpha < 1.;
+                                                "passThrough"
+                                            }
+                                        } else {
+                                            blend_mode(&layer.blend, layer.clipped, &mut degraded)
+                                        }
                                         .into(),
                                     },
                                 );
@@ -329,17 +405,67 @@ impl Batch {
                         _ => {}
                     }
                 }
+                if isolated_pass {
+                    self.notices
+                        .push("PSD：带蒙版或剪贴的穿透组按隔离组近似导入。".into());
+                }
+                if faded_pass {
+                    self.notices
+                        .push("PSD：半透明穿透组的不透明度按子层分配。".into());
+                }
                 let mut path = Vec::new();
                 let mut base: Option<ClipBase> = None;
-                let mut layers = layers.into_iter().enumerate().peekable();
-                while let Some((index, mut layer)) = layers.next() {
-                    if !layer.clipped || layer.group != 0 {
+                let clipped: Vec<_> = layers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| {
+                        folders
+                            .get(&i)
+                            .map_or(l.group == 0 && l.clipped, |f| layers[f.index].clipped)
+                    })
+                    .collect();
+                let mut scopes: Vec<Scope> = vec![];
+                let mut coverage_work = 0usize;
+                for (index, mut layer) in layers.into_iter().enumerate() {
+                    let needs_base = clipped.get(index + 1) == Some(&true);
+                    if layer.group == 0 && !layer.clipped {
                         base = None;
                     }
-                    if layer.clipped && matches!(layer.group, 1 | 2) {
-                        clipped_groups += 1;
-                    }
-                    if let Some(folder) = folders.remove(&index) {
+                    if let Some(mut folder) = folders.remove(&index) {
+                        let outer = if clipped[index] {
+                            if let Some(b) = &base {
+                                folder.visible &= b.visible;
+                                folder.alpha *= b.opacity;
+                                clipped_groups += 1;
+                            } else {
+                                folder.visible = false;
+                                orphan += 1;
+                            }
+                            base.take()
+                        } else {
+                            base = None;
+                            None
+                        };
+                        let collect = !clipped[index]
+                            && (clipped.get(folder.index + 1) == Some(&true)
+                                || scopes.last().is_some_and(|s| s.coverage.is_some()));
+                        let coverage = if collect {
+                            let area = size(w, h)?;
+                            coverage_work += area;
+                            ensure!(coverage_work <= 128 * MB, "PSD 组剪贴画布超限");
+                            Some(ClipBase {
+                                x: 0,
+                                y: 0,
+                                w,
+                                h,
+                                visible: folder.visible,
+                                opacity: folder.alpha,
+                                alpha: vec![0; area],
+                            })
+                        } else {
+                            None
+                        };
+                        scopes.push(Scope { outer, coverage });
                         path.push(folder);
                     }
                     if matches!(layer.group, 1 | 2) {
@@ -352,44 +478,73 @@ impl Batch {
                                 plane = Some(Reader(raw));
                             }
                         }
-                        if let Some(mask) = layer.mask.filter(|m| m.flags & 2 == 0)
-                            && path.last().is_some_and(|folder| folder.index == index)
+                        let Some(Scope {
+                            outer,
+                            mut coverage,
+                        }) = scopes.pop()
+                        else {
+                            base = None;
+                            continue;
+                        };
+                        let mut mask = layer.mask.filter(|m| m.flags & 2 == 0);
+                        if plane.is_none() && mask.as_ref().is_some_and(|m| m.w != 0 && m.h != 0) {
+                            self.notices.push(format!(
+                                "PSD：组「{}」缺少用户蒙版通道，未应用组蒙版。",
+                                layer.name
+                            ));
+                            mask = None;
+                        }
+                        if (mask.is_some() || outer.is_some())
                             && self.items[start..].iter().any(|item| {
                                 item.layer
                                     .as_ref()
                                     .is_some_and(|l| l.folders.iter().any(|f| f.index == index))
                             })
                         {
-                            if plane.is_none() && mask.w != 0 && mask.h != 0 {
-                                self.notices.push(format!(
-                                    "PSD：组「{}」缺少用户蒙版通道，未应用组蒙版。",
-                                    layer.name
-                                ));
-                            } else {
-                                ensure!(
-                                    self.pixels + size(w, h)? <= 256 * MB,
-                                    "PSD 组蒙版超过批次像素上限"
-                                );
-                                let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
-                                let mut mask = mask;
-                                // record() normalizes coordinates to layer space.
+                            ensure!(
+                                self.pixels + size(w, h)? <= 256 * MB,
+                                "PSD 组蒙版超过批次像素上限"
+                            );
+                            let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
+                            if let Some(mut mask) = mask {
                                 mask.x += i64::from(layer.x);
                                 mask.y += i64::from(layer.y);
                                 mask.apply(&mut canvas, &mut plane.unwrap_or(Reader(&[])))?;
-                                let pic = self.png(canvas)?;
-                                self.still(format!("{} · 组蒙版", layer.name), pic, "PSD 组蒙版")?;
-                                self.items.last_mut().unwrap().layer = Some(Layer {
-                                    folders: path.clone(),
-                                    document: start,
-                                    title: name.clone(),
-                                    center: [0.; 2],
-                                    alpha: 1.,
-                                    visible: true,
-                                    blend: "psdGroupMask".into(),
-                                });
-                                group_masks += 1;
                             }
+                            if let Some(b) = &outer {
+                                b.apply(&mut canvas, 0, 0);
+                            }
+                            if let Some(c) = &mut coverage {
+                                for (a, p) in c.alpha.iter_mut().zip(canvas.pixels()) {
+                                    *a = ((*a as u16 * p[3] as u16 + 127) / 255) as u8;
+                                }
+                            }
+                            let pic = self.png(canvas)?;
+                            self.still(format!("{} · 组蒙版", layer.name), pic, "PSD 组蒙版")?;
+                            self.items.last_mut().unwrap().layer = Some(Layer {
+                                folders: path.clone(),
+                                document: start,
+                                title: name.clone(),
+                                center: [0.; 2],
+                                alpha: 1.,
+                                visible: true,
+                                blend: "psdGroupMask".into(),
+                            });
+                            group_masks += 1;
                         }
+                        if let Some(c) = coverage.as_ref().filter(|c| c.visible)
+                            && let Some(parent) =
+                                scopes.last_mut().and_then(|s| s.coverage.as_mut())
+                        {
+                            parent.merge(0, 0, w, c.alpha.iter().copied(), c.opacity);
+                        }
+                        base = if layer.clipped {
+                            outer
+                        } else if needs_base {
+                            coverage
+                        } else {
+                            None
+                        };
                         path.pop();
                         continue;
                     }
@@ -440,6 +595,18 @@ impl Batch {
                         mask.apply(&mut img, &mut data)?;
                         masks += 1;
                     }
+                    if !layer.clipped
+                        && layer.visible
+                        && let Some(c) = scopes.last_mut().and_then(|s| s.coverage.as_mut())
+                    {
+                        c.merge(
+                            layer.x,
+                            layer.y,
+                            layer.w,
+                            img.pixels().map(|p| p[3]),
+                            layer.alpha,
+                        );
+                    }
                     if layer.clipped {
                         if let Some(base) = &base {
                             base.apply(&mut img, layer.x, layer.y);
@@ -451,10 +618,7 @@ impl Batch {
                             layer.visible = false;
                             orphan += 1;
                         }
-                    } else if layers
-                        .peek()
-                        .is_some_and(|(_, next)| next.group == 0 && next.clipped)
-                    {
+                    } else if needs_base {
                         base = Some(ClipBase {
                             x: layer.x,
                             y: layer.y,
@@ -522,12 +686,12 @@ impl Batch {
         }
         if orphan > 0 {
             self.notices.push(format!(
-                "PSD：{orphan} 个剪贴层缺少同组像素基底，已保留原图并默认隐藏。"
+                "PSD：{orphan} 个剪贴层缺少同组剪贴基底，已保留原图并默认隐藏。"
             ));
         }
         if clipped_groups > 0 {
             self.notices.push(format!(
-                "PSD：{clipped_groups} 个剪贴组不支持组级剪贴，已按普通分组导入。"
+                "PSD：{clipped_groups} 个剪贴组已按同级基底静态生成组蒙版，移动后不会重新剪贴。"
             ));
         }
         if self.items.len() == start {
@@ -549,7 +713,7 @@ impl Batch {
             self.notices
                 .push("PSD：没有可用的独立像素层，改用合成图，不能分层编辑。".into());
         } else {
-            self.notices.push("PSD 保留分组、像素层、位置、透明度、可见性和支持的混合模式。像素层用户蒙版烘入透明度；矢量蒙版、蒙版密度、羽化及图层样式未还原。".into());
+            self.notices.push("PSD 保留分组、像素层、位置、透明度、可见性和支持的混合模式。用户像素蒙版按密度和羽化近似烘入透明度；矢量蒙版及图层样式未还原。".into());
         }
         Ok(())
     }

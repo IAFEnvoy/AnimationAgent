@@ -454,7 +454,7 @@ pub fn summary_group_request(
     let request = SingleStageRequest {
         request_id: request_id.to_owned(),
         document_id: document.header().id.clone(),
-        input_version: format!("sp05-summary-v2:{level}:{group_id}:{content_hash}"),
+        input_version: format!("sp05-summary-v1:{level}:{group_id}:{content_hash}"),
         stage: request_stage(contract),
         context: ContextBundle {
             scope: ContextScope::None,

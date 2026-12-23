@@ -378,7 +378,7 @@ fn build_summary_tree(
             // frontier still requires three summary levels.
             let length = match level { 1 => 600usize, 2 => 3_000usize, _ => 1_500usize };
             let raw = json!({
-                "version": 2, "groupId": id, "childIds": child_ids,
+                "version": 1, "groupId": id, "childIds": child_ids,
                 "summary": format!("L{level}-{group_index}") + &"摘要".repeat(length / 2),
                 "keyPoints": ["主线与转折"], "characters": ["林夏", "周沉"],
                 "characterChanges": ["角色状态变化"], "locations": ["旧仓库"],

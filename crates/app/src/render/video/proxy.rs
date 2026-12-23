@@ -9,7 +9,7 @@ use std::{
 };
 
 const EDGE: u32 = 960;
-const BUDGET: u64 = 512 << 20;
+use crate::engine::video_cache::{self, BUDGET};
 
 // Only Worker::spawn in render/preview.rs opts in. Unknown callers (including
 // still renders and headless jobs) must fail closed to original quality.
@@ -84,7 +84,12 @@ impl Sample {
         Self { size, file }
     }
     pub(super) fn load(&self) -> Option<RgbaImage> {
-        let mut f = fs::File::open(self.file.as_ref()?).ok()?;
+        let result = self.read(self.file.as_ref()?);
+        video_cache::record(result.is_some());
+        result
+    }
+    fn read(&self, path: &Path) -> Option<RgbaImage> {
+        let mut f = fs::File::open(path).ok()?;
         let [w, h] = self.size;
         let len = (w * h * 4) as usize;
         if f.metadata().ok()?.len() != len as u64 + 32 {
@@ -123,12 +128,18 @@ fn store(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 fn prune(dir: &Path, budget: u64) -> io::Result<()> {
+    if video_cache::linked(&fs::symlink_metadata(dir)?) {
+        return Ok(());
+    }
     let mut files: Vec<_> = fs::read_dir(dir)?
         .flatten()
         .filter_map(|e| {
             let path = e.path();
             let m = e.metadata().ok()?;
-            if !m.is_file() || path.extension()? != "aavp" {
+            if !m.is_file()
+                || video_cache::linked(&m)
+                || !video_cache::owned(path.file_name()?.to_str()?)
+            {
                 return None;
             }
             Some((m.modified().ok()?, path, m.len()))
@@ -173,7 +184,9 @@ mod tests {
     #[test]
     fn corrupt_samples_regenerate_and_pruning_spares_other_files() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("test.aavp");
+        let path = dir.path().join(format!("{}-0-1x1.aavp", "b".repeat(64)));
+        let unrelated = dir.path().join("test.aavp");
+        fs::write(&unrelated, b"user")?;
         let original = dir.path().join("source.mov");
         fs::write(&original, b"old")?;
         let before = revision(&original)?;
@@ -194,7 +207,7 @@ mod tests {
         assert!(sample.load().is_none());
         prune(dir.path(), 0)?;
         assert!(!path.exists());
-        assert!(original.exists());
+        assert!(original.exists() && unrelated.exists());
         Ok(())
     }
 }

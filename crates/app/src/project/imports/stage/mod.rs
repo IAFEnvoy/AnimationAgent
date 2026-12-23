@@ -1,6 +1,9 @@
 //! Lower XFL timelines into editable native composites and relative animation tracks.
 mod appearance;
 pub(super) mod audio;
+mod compact;
+#[cfg(test)]
+mod compat_tests;
 mod morph;
 mod shape;
 mod text;
@@ -47,14 +50,14 @@ fn group_member_matrix(el: Node, inherited: Aff) -> Aff {
         element_matrix(el).unwrap_or(inherited)
     }
 }
-fn extent(t: Node) -> u32 {
+pub(super) fn extent(t: Node) -> u32 {
     child(t, "layers")
         .into_iter()
         .flat_map(|v| v.children())
         .filter_map(|l| child(l, "frames"))
         .flat_map(|f| f.children())
         .filter(|f| f.has_tag_name("DOMFrame"))
-        .map(|f| num(f, "index", 0.) as u32 + num(f, "duration", 1.).max(1.) as u32)
+        .map(|f| (num(f, "index", 0.) as u32).saturating_add(num(f, "duration", 1.).max(1.) as u32))
         .max()
         .unwrap_or(1)
 }
@@ -105,6 +108,31 @@ fn bitmap_refs(scene: &mut V) -> Vec<&mut V> {
 }
 impl Batch {
     pub fn commit_stages(&self, d: &mut Document, settings: bool) -> Result<usize> {
+        self.commit_target(d, settings, None)
+    }
+    pub(crate) fn place_symbol(&self, d: &mut Document, world: [f32; 2]) -> Result<()> {
+        ensure!(
+            world.iter().all(|v| v.is_finite()) && !d.scene().is_null(),
+            "舞台落点无效"
+        );
+        if self.stages.is_empty() {
+            ensure!(self.items.len() == 1, "请单选一张图片或一个序列");
+            self.commit(d, "prop", true, 24.)?;
+            let idx = d.objs().len() - 1;
+            let o = &mut d.scene_mut()["setup"]["objects"][idx];
+            o["x"] = json!(world[0]);
+            o["y"] = json!(world[1]);
+        } else {
+            self.commit_target(d, false, Some(world))?;
+        }
+        Ok(())
+    }
+    fn commit_target(
+        &self,
+        d: &mut Document,
+        settings: bool,
+        point: Option<[f32; 2]>,
+    ) -> Result<usize> {
         let selected: Vec<_> = self.stages.iter().filter(|s| s.selected).collect();
         let first = selected.first().context("请选择场景")?;
         if settings {
@@ -112,6 +140,25 @@ impl Batch {
                 first.exportable(),
                 "源尺寸或帧率超出导出范围，请保留现有工程设置"
             );
+        }
+        // The library importer creates a synthetic stage with one wrapper layer.
+        // Strip only these synthetic objects, never the symbol's own children.
+        let mut placement = None;
+        if let Some(world) = point {
+            ensure!(
+                selected.len() == 1 && first.sounds.is_empty(),
+                "请选择一个无舞台音轨的元件"
+            );
+            let objects = arr(&first.scene["setup"], "objects");
+            let wrapper = objects
+                .iter()
+                .find(|o| o["aaXflLayer"] == 0 && st(o, "parentId").is_empty())
+                .context("缺少元件图层")?;
+            let root = objects
+                .iter()
+                .position(|o| o["parentId"] == wrapper["id"] && o["aaSymbol"].is_string())
+                .context("元件无法展开")?;
+            placement = Some((root, wrapper["id"].clone(), world));
         }
         let mut assets = Batch::default();
         let mut scenes = vec![];
@@ -163,6 +210,22 @@ impl Batch {
                         d.p["assets"]["props"][base + key.as_u64().unwrap() as usize]["id"].clone();
                 }
             }
+            if let Some((root, wrapper, world)) = &placement {
+                let objects = scene["setup"]["objects"].as_array_mut().unwrap();
+                let mut symbol = objects[*root].take();
+                symbol.as_object_mut().unwrap().remove("parentId");
+                symbol["x"] = json!(world[0]);
+                symbol["y"] = json!(world[1]);
+                d.insert(symbol);
+                let target = &mut d.scene_mut()["setup"];
+                for child in objects.drain(..) {
+                    if !child.is_null() && child["id"] != *wrapper && child["type"] != "background"
+                    {
+                        push(target, "objects", child);
+                    }
+                }
+                return Ok(1);
+            }
             push(&mut d.p["episodes"][ep], "scenes", scene);
         }
         d.select(ep, idx);
@@ -170,6 +233,8 @@ impl Batch {
     }
 }
 struct Builder<'a> {
+    plans: HashMap<(Node<'a>, Option<u32>), Arc<LayerPlan<'a>>>,
+    window: Option<(u32, u32)>,
     font_aliases: &'a HashMap<String, String>,
     symbols: &'a HashMap<String, Node<'a>>,
     pics: &'a HashMap<String, Pic>,
@@ -179,12 +244,49 @@ struct Builder<'a> {
     missing: [usize; 2],
     stack: Vec<String>,
     budget: usize,
+    geometry: usize,
+    compact: bool,
 }
+#[derive(Debug)]
+struct ExpansionLimit(&'static str);
+impl std::fmt::Display for ExpansionLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ExpansionLimit {}
 pub(super) fn build<'a>(
     doc: &'a roxmltree::Document<'a>,
     lib: &'a [roxmltree::Document<'a>],
     pics: &'a HashMap<String, Pic>,
     fps: f32,
+) -> Result<Vec<Stage>> {
+    build_window(doc, lib, pics, fps, None)
+}
+pub(super) fn build_window<'a>(
+    doc: &'a roxmltree::Document<'a>,
+    lib: &'a [roxmltree::Document<'a>],
+    pics: &'a HashMap<String, Pic>,
+    fps: f32,
+    window: Option<(u32, u32)>,
+) -> Result<Vec<Stage>> {
+    // A subset may fit the ordinary budget yet be much larger than the compact
+    // fallback for the full library. Use compact lowering for explicit subsets.
+    if window.is_some() {
+        return lower(doc, lib, pics, fps, true, window);
+    }
+    match lower(doc, lib, pics, fps, false, window) {
+        Err(e) if e.is::<ExpansionLimit>() => lower(doc, lib, pics, fps, true, window),
+        result => result,
+    }
+}
+fn lower<'a>(
+    doc: &'a roxmltree::Document<'a>,
+    lib: &'a [roxmltree::Document<'a>],
+    pics: &'a HashMap<String, Pic>,
+    fps: f32,
+    compact: bool,
+    window: Option<(u32, u32)>,
 ) -> Result<Vec<Stage>> {
     let root = doc.root_element();
     let Some(timelines) = child(root, "timelines") else {
@@ -214,6 +316,7 @@ pub(super) fn build<'a>(
     let font_aliases = text::aliases(root);
     let mut derived = 0;
     let mut budget = 65536;
+    let mut geometry = if compact { 600_000 } else { 65536 };
     for t in timelines
         .children()
         .filter(|n| n.has_tag_name("DOMTimeline"))
@@ -226,6 +329,8 @@ pub(super) fn build<'a>(
         scene["script"] =
             json!([{"type":"action","id":uid(),"duration":frames as f32*1000./fps,"actions":[]}]);
         let mut b = Builder {
+            plans: HashMap::new(),
+            window,
             font_aliases: &font_aliases,
             symbols: &symbols,
             pics,
@@ -233,6 +338,8 @@ pub(super) fn build<'a>(
             objects: vec![],
             stack: vec![],
             budget,
+            geometry,
+            compact,
             missing: [0; 2],
             stage: Stage {
                 selected: true,
@@ -247,6 +354,9 @@ pub(super) fn build<'a>(
                 notes: BTreeSet::new(),
             },
         };
+        if compact {
+            b.warn("复杂场景已使用紧凑模式：匿名静态组可能被展开，相邻同变换路径可能合并");
+        }
         if !b.stage.exportable() {
             b.warn("源尺寸或帧率超出视频导出范围，请保留工程设置");
         }
@@ -268,6 +378,7 @@ pub(super) fn build<'a>(
             }
         }
         budget = b.budget;
+        geometry = b.geometry;
         setup["objects"] = V::Array(b.objects);
         setup["camera"] = b.stage.scene["setup"]["camera"].take();
         b.stage.scene["setup"] = setup;
@@ -285,16 +396,150 @@ struct Key<'a> {
     el: Node<'a>,
     matrix: Aff,
 }
+// Immutable XML-backed definition. No materialized object, clock or parent ID is shared.
+struct LayerPlan<'a> {
+    runs: Vec<(usize, Vec<Key<'a>>)>,
+    sounds: Vec<Node<'a>>,
+    work: usize,
+    unknown: bool,
+}
+fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
+    let mut runs: Vec<(usize, Vec<Key>)> = vec![];
+    let mut last = BTreeMap::new();
+    let mut prev_end = 0;
+    let mut sounds = vec![];
+    let mut work = 0;
+    let mut unknown = false;
+
+    for frame in child(l, "frames")
+        .into_iter()
+        .flat_map(|v| v.children())
+        .filter(|n| n.has_tag_name("DOMFrame"))
+    {
+        work += 1;
+        ensure!(work <= 65536, ExpansionLimit("图层关键帧或元素过多"));
+        let at = num(frame, "index", 0.) as u32;
+        let end = at.saturating_add(num(frame, "duration", 1.).max(1.) as u32);
+        ensure!(at >= prev_end, "图层的关键帧重叠或顺序异常");
+        prev_end = end;
+        if pose.is_some_and(|p| p < at || p >= end) {
+            continue;
+        }
+        if frame
+            .attribute("tweenType")
+            .is_some_and(|s| !matches!(s, "motion" | "none" | "shape" | "motion object"))
+        {
+            unknown = true;
+        }
+        if frame.has_attribute("soundName") {
+            sounds.push(frame);
+        }
+
+        for (slot, el) in child(frame, "elements")
+            .into_iter()
+            .flat_map(|v| v.children())
+            .filter(|e| e.is_element())
+            .enumerate()
+        {
+            work += 1;
+            ensure!(work <= 65536, ExpansionLimit("图层关键帧或元素过多"));
+            let key = Key {
+                at,
+                end,
+                frame,
+                el,
+                matrix: matrix(el),
+            };
+            let tag = el.tag_name().name();
+            let signature = (
+                slot,
+                tag,
+                el.attribute("libraryItemName"),
+                el.attribute("name"),
+            );
+            let old: Option<usize> = last.get(&signature).copied();
+            if let Some(j) = old
+                && runs[j].1.last().unwrap().end == at
+                && (tag != "DOMSymbolInstance"
+                    || ["loop", "firstFrame"]
+                        .iter()
+                        .all(|&k| runs[j].1.last().unwrap().el.attribute(k) == el.attribute(k)))
+                && (matches!(tag, "DOMBitmapInstance" | "DOMSymbolInstance")
+                    || tag == "DOMShape"
+                    || matches!(tag, "DOMRectangleObject" | "DOMOvalObject")
+                    || (matches!(tag, "DOMStaticText" | "DOMDynamicText" | "DOMInputText")
+                        && child(el, "textRuns").is_some_and(|v| {
+                            let prev = runs[j].1.last().unwrap().el;
+                            child(prev, "textRuns").is_some_and(|other| {
+                                v.document().input_text()[v.range()]
+                                    == other.document().input_text()[other.range()]
+                            }) && ["width", "height", "left", "top"]
+                                .iter()
+                                .all(|&k| prev.attribute(k) == el.attribute(k))
+                        })))
+            {
+                runs[j].1.push(key);
+            } else {
+                last.insert(signature, runs.len());
+                runs.push((slot, vec![key]));
+            }
+        }
+    }
+    runs.sort_by_key(|(slot, _)| *slot);
+    Ok(LayerPlan {
+        runs,
+        sounds,
+        work,
+        unknown,
+    })
+}
+// Retain the entire intersecting run: its earlier keys set the nested playback origin,
+// and its next key may be the endpoint of a motion or shape tween.
+fn overlaps(keys: &[Key], start: u32, end: u32) -> bool {
+    keys[0].at < end && keys.last().unwrap().end > start
+}
+pub(super) fn selected_elements<'a>(
+    timeline: Node<'a>,
+    start: u32,
+    end: u32,
+) -> Result<Vec<Node<'a>>> {
+    let mut nodes = vec![];
+    for l in child(timeline, "layers")
+        .into_iter()
+        .flat_map(|x| x.children())
+        .filter(|x| x.has_tag_name("DOMLayer") && x.attribute("layerType") != Some("guide"))
+    {
+        for (_, keys) in compile_layer(l, None)?.runs {
+            if overlaps(&keys, start, end) {
+                nodes.extend(keys.into_iter().map(|k| k.el));
+            }
+        }
+    }
+    Ok(nodes)
+}
 impl<'a> Builder<'a> {
     fn warn(&mut self, s: &str) {
         self.stage.notes.insert(s.to_owned());
     }
+    fn geometry(&mut self, n: usize) -> Result<()> {
+        if !self.compact {
+            return self.spend(n);
+        }
+        self.geometry = self.geometry.checked_sub(n).context("矢量路径段总量超限")?;
+        Ok(())
+    }
     fn spend(&mut self, n: usize) -> Result<()> {
-        self.budget = self.budget.checked_sub(n).context("元件展开或关键帧超限")?;
+        self.budget = self
+            .budget
+            .checked_sub(n)
+            .context(ExpansionLimit("元件展开或关键帧超限"))?;
         Ok(())
     }
     fn attach(&mut self, parent: &mut V, mut o: V) -> Result<()> {
-        ensure!(self.objects.len() < LIMIT, "单场景最多展开 4096 个对象");
+        ensure!(
+            self.objects.len() < if self.compact { 8192 } else { LIMIT },
+            ExpansionLimit("紧凑场景最多展开 8192 个对象")
+        );
         if parent["id"].is_string() {
             o["parentId"] = parent["id"].clone();
             push(parent, "childIds", o["id"].clone());
@@ -332,6 +577,24 @@ impl<'a> Builder<'a> {
             .filter(|x| x.has_tag_name("DOMLayer"))
             .collect::<Vec<_>>();
         self.spend(layers.len())?;
+        // A one-frame scene cannot advance a direct graphic instance. In compact mode
+        // resolve its actual pose instead of expanding every unused pose per instance.
+        let pose = if self.compact
+            && self.stage.frames == 1
+            && clock.len() == 1
+            && total > 1
+            && !t.descendants().any(|n| {
+                n.has_tag_name("DOMFrame")
+                    && (n.has_attribute("tweenType") || n.has_attribute("soundName"))
+            }) {
+            let first = n(&clock[0], "first", 0.) as u32;
+            (first < total).then_some(first)
+        } else {
+            None
+        };
+        if pose.is_some() {
+            self.warn("单帧场景仅展开直接元件的当前身位，其他帧保留在源文件中");
+        }
         let mut groups = vec![];
         for (i, l) in layers.iter().enumerate() {
             let typ = l.attribute("layerType").unwrap_or("");
@@ -343,67 +606,57 @@ impl<'a> Builder<'a> {
             let mut layer = object("composite", l.attribute("name").unwrap_or("图层"), 0., 0.);
             layer["visible"] = json!(l.attribute("visible") != Some("false"));
             layer["aaXflLayer"] = json!(i);
-            let mut runs: Vec<(usize, Vec<Key>)> = vec![];
-            let mut last = BTreeMap::new();
-            let mut prev_end = 0;
-            for frame in child(*l, "frames")
-                .into_iter()
-                .flat_map(|v| v.children())
-                .filter(|n| n.has_tag_name("DOMFrame"))
-            {
-                self.spend(1)?;
-                let at = num(frame, "index", 0.) as u32;
-                let end = at + num(frame, "duration", 1.).max(1.) as u32;
-                ensure!(at >= prev_end, "图层的关键帧重叠或顺序异常");
-                prev_end = end;
-                if frame
-                    .attribute("tweenType")
-                    .is_some_and(|s| !matches!(s, "motion" | "none" | "shape" | "motion object"))
+            let cache_key = (*l, pose);
+            let plan = if let Some(plan) = self.plans.get(&cache_key) {
+                Arc::clone(plan)
+            } else {
+                let mut plan = compile_layer(*l, pose)?;
+                if clock.len() == 1
+                    && let Some((start, end)) = self.window
                 {
-                    self.warn("未知补间类型按关键帧保持");
+                    plan.runs.retain(|(_, keys)| overlaps(keys, start, end));
                 }
-                if !clock.is_empty() && frame.has_attribute("soundName") {
-                    self.warn("嵌套元件音轨未导入");
-                }
-
-                for (slot, el) in child(frame, "elements")
-                    .into_iter()
-                    .flat_map(|v| v.children())
-                    .filter(|e| e.is_element())
-                    .enumerate()
-                {
-                    self.spend(1)?;
-                    let key = Key {
-                        at,
-                        end,
-                        frame,
-                        el,
-                        matrix: matrix(el),
-                    };
-                    let tag = el.tag_name().name();
-                    let signature = (
-                        slot,
-                        tag,
-                        el.attribute("libraryItemName"),
-                        el.attribute("name"),
-                    );
-                    let old: Option<usize> = last.get(&signature).copied();
-                    if let Some(j) = old
-                        && runs[j].1.last().unwrap().end == at
-                        && (matches!(tag, "DOMBitmapInstance" | "DOMSymbolInstance")
-                            || tag == "DOMShape"
-                            || matches!(tag, "DOMRectangleObject" | "DOMOvalObject"))
-                    {
-                        runs[j].1.push(key);
-                    } else {
-                        last.insert(signature, runs.len());
-                        runs.push((slot, vec![key]));
-                    }
+                let plan = Arc::new(plan);
+                self.plans.insert(cache_key, plan.clone());
+                plan
+            };
+            // Charge every instance even on hits. Sound windows and IDs belong to the instance.
+            self.spend(plan.work)?;
+            if plan.unknown {
+                self.warn("未知补间类型按关键帧保持");
+            }
+            let mut sounds = BTreeMap::new();
+            if !plan.sounds.is_empty() {
+                let windows = audio::windows(clock, self.stage.frames, &mut self.budget)?;
+                for &frame in &plan.sounds {
+                    self.sound_frame(frame, &windows, &mut sounds)?;
                 }
             }
-            runs.sort_by_key(|(slot, _)| *slot);
-            for (_, run) in runs {
-                self.instance(&run, total, &mut layer, clock, 0)?;
+            for (name, cues) in sounds {
+                push(
+                    &mut self.stage.scene,
+                    "_xflSounds",
+                    json!({"name":name,"layer":i,"label":l.attribute("name"),"cues":cues}),
+                );
+            }
+            let runs = &plan.runs;
+            if self.compact && typ != "mask" && !runs.is_empty() {
+                if layers.len() == 1
+                    && !clock.is_empty()
+                    && matches!(typ, "" | "normal")
+                    && layer["visible"] == true
+                    && !l.has_attribute("parentLayerIndex")
+                {
+                    // Direct children of a sole visible layer already share the symbol transform.
+                    self.compact_runs(runs, total, parent, clock)?;
+                    groups.push(None);
+                    continue;
+                }
+                self.compact_runs(runs, total, &mut layer, clock)?;
+            } else {
+                for (_, run) in runs {
+                    self.instance(run, total, &mut layer, clock, 0)?;
+                }
             }
             if typ == "mask" {
                 let mut found = false;
@@ -507,6 +760,10 @@ impl<'a> Builder<'a> {
                     self.stack.join(" → ")
                 );
                 let Some(&timeline) = self.symbols.get(id) else {
+                    if id == "__Camera__" && el.attribute("name") == Some("___camera___instance") {
+                        self.warn("Animate 内置摄像机不作为人物元件导入，使用舞台取景");
+                        return Ok(());
+                    }
                     self.missing[1] += 1;
                     return Ok(());
                 };
@@ -536,7 +793,7 @@ impl<'a> Builder<'a> {
                 }
                 let mut nested = clock.to_vec();
                 let step = 1000. / self.stage.fps;
-                nested.push(json!({"start":first.at as f32*step,"frame":step,"count":extent(timeline),"first":num(el,"firstFrame",0.),"mode":el.attribute("loop").unwrap_or("loop")}));
+                nested.push(json!({"start":first.at as f32*step,"beginFrame":first.at,"endFrame":keys.last().unwrap().end,"frame":step,"count":extent(timeline),"first":num(el,"firstFrame",0.),"mode":el.attribute("loop").unwrap_or("loop")}));
                 self.stack.push(id.to_owned());
                 self.timeline(timeline, &mut o, &nested)?;
                 self.stack.pop();
@@ -552,8 +809,8 @@ impl<'a> Builder<'a> {
                         &[Key {
                             el: member,
                             matrix: group_member_matrix(member, first.matrix),
-                            at: 0,
-                            end: total,
+                            at: first.at,
+                            end: keys.last().unwrap().end,
                             ..first
                         }],
                         total,
@@ -576,6 +833,7 @@ impl<'a> Builder<'a> {
             }
             "DOMRectangleObject" | "DOMOvalObject"
                 if keys.len() > 1
+                    || shape::custom(el)
                     || el.descendants().any(|n| {
                         matches!(
                             n.tag_name().name(),

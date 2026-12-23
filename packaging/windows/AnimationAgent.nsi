@@ -36,6 +36,8 @@ ShowUninstDetails show
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
+!define MUI_UNCOMPONENTSPAGE_NODESC
+!insertmacro MUI_UNPAGE_COMPONENTS
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
@@ -53,14 +55,76 @@ LangString PackType ${LANG_ENGLISH} "AnimationAgent Share Package"
 LangString ScriptType ${LANG_ENGLISH} "AnimationAgent Screenplay"
 LangString LegacyType ${LANG_ENGLISH} "FAA Project File"
 
+LangString KeepData ${LANG_SIMPCHINESE} "卸载程序，保留工程、素材库、恢复点和个人数据"
+LangString KeepData ${LANG_ENGLISH} "Remove application; keep projects, libraries and personal data"
+LangString ClearCache ${LANG_SIMPCHINESE} "同时清理视频代理与预览缓存"
+LangString ClearCache ${LANG_ENGLISH} "Also clear video proxy and preview caches"
+LangString ResetLayout ${LANG_SIMPCHINESE} "同时重置工作区布局"
+LangString ResetLayout ${LANG_ENGLISH} "Also reset workspace layouts"
+!define PS64 "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+!ifdef AA_TEST_ROOT
+  !define PROFILE_ROOT "$INSTDIR\test-profile"
+!else
+  !define PROFILE_ROOT "$LOCALAPPDATA\AnimationAgent"
+!endif
+!macro Cleanup MODE ROOT EXTRA
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  SetOverwrite on
+  File /oname=cleanup.ps1 "${__FILEDIR__}\cleanup.ps1"
+  nsExec::ExecToStack /TIMEOUT=30000 '"${PS64}" -NoProfile -NonInteractive -File "$PLUGINSDIR\cleanup.ps1" -Root "${ROOT}" -Mode ${MODE} ${EXTRA}'
+  Pop $1
+  Pop $2
+  ${If} $1 != 0
+    DetailPrint "Cleanup incomplete (${MODE}): $1 $2"
+  ${EndIf}
+!macroend
+
+!macro CheckIdle FILE
+  ${If} ${FileExists} "$INSTDIR\${FILE}"
+    StrCpy $4 "$INSTDIR\${FILE}"
+    ; OPEN_EXISTING, no sharing. Do not truncate files or stop running editors.
+    System::Call 'kernel32::CreateFileW(w r4, i 0x40000000, i 0, p 0, i 3, i 0, p 0) p.r5'
+    ${If} $5 == -1
+      MessageBox MB_ICONSTOP "无法更新 $4。请关闭动画编辑器、剧本工作台及相关任务后重试。$\r$\nClose running applications and check permissions." /SD IDOK
+      SetErrorLevel 3
+      Abort
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r5)'
+  ${EndIf}
+!macroend
+
+!macro CheckApplications
+  !insertmacro CheckIdle animation-agent.exe
+  !insertmacro CheckIdle screenplay.exe
+  !insertmacro CheckIdle infer.exe
+  !insertmacro CheckIdle aa_audio.dll
+  !insertmacro CheckIdle aa_import.dll
+  !insertmacro CheckIdle aa_agent.dll
+  !insertmacro CheckIdle aa_typography.dll
+  !insertmacro CheckIdle aa_project.dll
+  !insertmacro CheckIdle onnxruntime.dll
+  !insertmacro CheckIdle tools\ffmpeg.exe
+!macroend
+
 Section "AnimationAgent"
   SectionIn RO
   SetShellVarContext current
+  !insertmacro CheckApplications
   SetOutPath "$INSTDIR"
   SetOverwrite on
-  File /r "${PAYLOAD}\*"
+  !ifdef AA_PROJECT_HASH
+    File /r /x examples "${PAYLOAD}\*"
+    SetOutPath "$INSTDIR\examples"
+    SetOverwrite off
+    File "${PAYLOAD}\examples\stage.aaproj"
+    File "${PAYLOAD}\examples\chimes.wav"
+    SetOverwrite on
+    SetOutPath "$INSTDIR"
+  !else
+    File /r "${PAYLOAD}\*"
+  !endif
   ; Retire the former editor module on upgrade.
-  Delete "$INSTDIR\aa_editor.dll"
   ReadRegStr $0 HKCU "${UNKEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
     InitPluginsDir
@@ -71,6 +135,7 @@ Section "AnimationAgent"
     ${If} $1 != 0
       DetailPrint "Legacy files retained (cleanup unavailable: $1)"
     ${EndIf}
+    Delete "$INSTDIR\aa_editor.dll"
     Delete "$INSTDIR\aa_screenplay.exe"
     Delete "$INSTDIR\aa_infer.exe"
   ${EndIf}
@@ -90,6 +155,8 @@ integrate:
   WriteRegStr HKCU "${UNKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNKEY}" "DisplayIcon" "$INSTDIR\animation-agent.exe"
   WriteRegStr HKCU "${UNKEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${UNKEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegStr HKCU "${UNKEY}" "Edition" "${EDITION}"
   WriteRegDWORD HKCU "${UNKEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNKEY}" "NoRepair" 1
 done:
@@ -116,7 +183,12 @@ Section -RegisterFiles
 skipFiles:
 SectionEnd
 
-Section "Uninstall"
+Section "un.$(KeepData)"
+  SectionIn RO
+  !insertmacro CheckApplications
+  !ifdef AA_PROJECT_HASH
+    !insertmacro Cleanup Examples "$INSTDIR\examples" "-ProjectHash ${AA_PROJECT_HASH} -AudioHash ${AA_AUDIO_HASH}"
+  !endif
   SetShellVarContext current
   ReadRegStr $0 HKCU "${UNKEY}" "InstallLocation"
   ${If} $0 == $INSTDIR
@@ -133,11 +205,41 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 SectionEnd
 
+Section /o "un.$(ClearCache)" unCache
+  !insertmacro Cleanup Cache "${PROFILE_ROOT}" ""
+SectionEnd
+Section /o "un.$(ResetLayout)" unLayout
+  !insertmacro Cleanup Layout "${PROFILE_ROOT}" ""
+SectionEnd
+
+Function un.onInit
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/CLEARCACHE" $1
+  ${IfNot} ${Errors}
+    !insertmacro SelectSection ${unCache}
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $0 "/RESETLAYOUT" $1
+  ${IfNot} ${Errors}
+    !insertmacro SelectSection ${unLayout}
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "AnimationAgent requires 64-bit Windows."
+    MessageBox MB_ICONSTOP "AnimationAgent requires 64-bit Windows." /SD IDOK
     Abort
   ${EndIf}
+    IfFileExists "$WINDIR\Sysnative\vcruntime140.dll" 0 runtimeMissing
+    IfFileExists "$WINDIR\Sysnative\vcruntime140_1.dll" 0 runtimeMissing
+    IfFileExists "$WINDIR\Sysnative\msvcp140.dll" 0 runtimeMissing
+    IfFileExists "$WINDIR\Sysnative\msvcp140_1.dll" runtimeReady runtimeMissing
+runtimeMissing:
+    MessageBox MB_ICONSTOP "请先安装或修复 Microsoft Visual C++ 2015–2022 Redistributable (x64)。$\r$\nMicrosoft Visual C++ x64 runtime required." /SD IDOK
+    SetErrorLevel 2
+    Abort
+runtimeReady:
   !insertmacro RestoreChoice ${SecProject} .aaproj
   !insertmacro RestoreChoice ${SecPack} .aapack
   !insertmacro RestoreChoice ${SecScript} .aascript

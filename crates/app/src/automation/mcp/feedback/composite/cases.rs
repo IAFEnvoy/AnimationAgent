@@ -201,6 +201,16 @@ fn real_png_uses_local_media_and_subtitles_without_other_scenes() -> Result<()> 
     assert_eq!(*frame.get_pixel(10, frame.height() - 1), color);
 
     let times = json!([350, 0, 350]);
+    let check = super::super::render(
+        &project,
+        root,
+        "render_self_check",
+        &args(&project, times.clone(), "performance", "times_ms"),
+    )?;
+    assert_eq!(check["rendered"], true);
+    assert_eq!(check["samples"].as_array().unwrap().len(), 3);
+    assert_eq!(check["samples"][0], check["samples"][2]);
+    assert!(check.get("frame_image").is_none());
     let sheet = super::super::render(
         &project,
         root,

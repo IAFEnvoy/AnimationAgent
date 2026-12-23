@@ -7,13 +7,14 @@ param(
     [ValidatePattern('^[a-zA-Z0-9-]*$')][string]$Suffix = '',
     [ValidateSet('Both','Full','Lite')]
     [string]$Variant = 'Both',
+    [switch]$AuditOnly,
     [switch]$Offline
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..\..").Path
 Push-Location $root
 try {
-    if (!$MakeNSIS) {
+    if (!$MakeNSIS -and !$AuditOnly) {
         $MakeNSIS = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
         if (!$MakeNSIS) {
             $MakeNSIS = @(
@@ -23,7 +24,7 @@ try {
             ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
         }
     }
-    if (!$MakeNSIS) { throw '找不到 NSIS 3，请通过 -MakeNSIS 指定 makensis.exe。' }
+    if (!$MakeNSIS -and !$AuditOnly) { throw '找不到 NSIS 3，请通过 -MakeNSIS 指定 makensis.exe。' }
     $pinned = !$FFmpeg
     if ($pinned) {
         $FFmpeg = "$PSScriptRoot\ffmpeg\ffmpeg.exe"
@@ -34,23 +35,28 @@ try {
     if ($LASTEXITCODE -ne 0 -or !($encoders -match '\blibx264\b') -or !($encoders -match '\baac\b')) {
         throw 'FFmpeg 需要支持 libx264 和 AAC。'
     }
-    $flags = @('--locked')
-    if ($Offline) { $flags += '--offline' }
-    $metadata = cargo metadata --format-version 1 --no-deps @flags | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw '无法读取 Cargo 工作区。' }
-    $version = ($metadata.packages | Where-Object name -eq 'animation-agent').version
-    $hostLine = rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$'
-    if (!$hostLine -or $env:CARGO_BUILD_TARGET) { throw '请用 Windows x64 MSVC 主机构建，清除交叉编译目标设置。' }
-    cargo build --release --workspace @flags
-    if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败。' }
-    # Keep the standalone Glow feature set, even after a workspace build.
-    cargo build --release -p screenplay @flags
-    if ($LASTEXITCODE -ne 0) { throw '剧本工作台构建失败。' }
+    if ($AuditOnly) {
+        $metadata = @{target_directory=(Resolve-Path -LiteralPath "$root/target").Path}
+        $modules = @('aa_agent.dll','aa_audio.dll','aa_import.dll','aa_project.dll','aa_typography.dll')
+    } else {
+        $flags = @('--locked')
+        if ($Offline) { $flags += '--offline' }
+        $metadata = cargo metadata --format-version 1 --no-deps @flags | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw '无法读取 Cargo 工作区。' }
+        $version = ($metadata.packages | Where-Object name -eq 'animation-agent').version
+        $hostLine = rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$'
+        if (!$hostLine -or $env:CARGO_BUILD_TARGET) { throw '请用 Windows x64 MSVC 主机构建，清除交叉编译目标设置。' }
+        cargo build --release --workspace @flags
+        if ($LASTEXITCODE -ne 0) { throw 'Release 构建失败。' }
+        # Keep the standalone Glow feature set, even after a workspace build.
+        cargo build --release -p screenplay @flags
+        if ($LASTEXITCODE -ne 0) { throw '剧本工作台构建失败。' }
+    }
     $dist = Join-Path $metadata.target_directory 'dist'
     $build = Join-Path $metadata.target_directory ('nsis-' + [guid]::NewGuid())
     $stage = Join-Path $build 'payload'
     New-Item -ItemType Directory -Force -Path $stage,$dist,"$stage\licenses","$stage\skills\animationagent-effects\references","$stage\examples" | Out-Null
-    $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' })
+    if (!$AuditOnly) { $modules = @($metadata.packages | ForEach-Object { $_.targets } | Where-Object { $_.crate_types -contains 'cdylib' } | ForEach-Object { $_.name + '.dll' }) }
     if ($modules.Count -ne 5) { throw "预期五个 cdylib，实际找到 $($modules.Count)" }
     # CPU runtime from the Windows x64 onnxruntime 1.28.0 wheel, never copy model caches.
     if (!$OrtRoot) { $OrtRoot = python -c "import importlib.util; print(next(iter(importlib.util.find_spec('onnxruntime').submodule_search_locations)))" }
@@ -131,7 +137,10 @@ try {
         $remove = Join-Path $build 'remove.nsh'
         $output = Join-Path $dist "AnimationAgent-$version-windows-x64$editionSuffix$Suffix-setup.exe"
         $files = Get-ChildItem -LiteralPath $stage -Recurse -File
+        $projectHash = (Get-FileHash -LiteralPath "$stage/examples/stage.aaproj").Hash
+        $audioHash = (Get-FileHash -LiteralPath "$stage/examples/chimes.wav").Hash
         $lines = foreach ($file in $files) {
+            if ($file.DirectoryName -eq (Join-Path $stage 'examples')) { continue }
             $rel = [IO.Path]::GetRelativePath($stage,$file.FullName).Replace('$','$$')
             'Delete "$INSTDIR\' + $rel + '"'
         }
@@ -139,11 +148,19 @@ try {
             'RMDir "$INSTDIR\' + [IO.Path]::GetRelativePath($stage,$folder.FullName).Replace('$','$$') + '"'
         }
         $lines | Set-Content -Encoding utf8BOM -LiteralPath $remove
-        & $MakeNSIS /V2 /INPUTCHARSET UTF8 "/DVERSION=$version" "/DEDITION=$edition" "/DOUTPUT=$output" "/DPAYLOAD=$stage" "/DREMOVE_LIST=$remove" "$PSScriptRoot\AnimationAgent.nsi"
+        $auditFlags = @()
+        if (!$pinned) { $auditFlags += '--custom-media' }
+        python -B "$PSScriptRoot/audit-release.py" $stage --edition $edition @auditFlags
+        if ($LASTEXITCODE) { throw '安装包内容审计失败' }
+        if ($AuditOnly) { continue }
+        & $MakeNSIS /V2 /INPUTCHARSET UTF8 "/DAA_PROJECT_HASH=$projectHash" "/DAA_AUDIO_HASH=$audioHash" "/DVERSION=$version" "/DEDITION=$edition" "/DOUTPUT=$output" "/DPAYLOAD=$stage" "/DREMOVE_LIST=$remove" "$PSScriptRoot\AnimationAgent.nsi"
         if ($LASTEXITCODE -ne 0) { throw 'NSIS 打包失败。' }
         $files | ForEach-Object {
             [PSCustomObject]@{path=[IO.Path]::GetRelativePath($stage,$_.FullName); sha256=(Get-FileHash -LiteralPath $_.FullName).Hash}
         } | ConvertTo-Json | Set-Content -LiteralPath "$output.files.json" -Encoding utf8
+        Get-FileHash -LiteralPath $output,"$output.files.json" | ForEach-Object {
+            "$($_.Hash)  $([IO.Path]::GetFileName($_.Path))"
+        } | Set-Content -LiteralPath "$output.sha256" -Encoding ascii
         Write-Host "打包完成 $output ($($files.Count) 个文件)"
     }
 } finally {

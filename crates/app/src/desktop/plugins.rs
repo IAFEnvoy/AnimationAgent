@@ -68,7 +68,7 @@ pub(super) fn choose_effect(
         }
         Ok(fx) => {
             ui.weak(format!("{} · v{}", fx.id, fx.version));
-            if fx.api == 3 {
+            if fx.profile == "graph" {
                 super::nodes::editor(ui, q, fx, objects, address);
             }
             for field in &fx.fields {

@@ -201,3 +201,84 @@ fn version_replacement_roundtrips_as_one_edit() -> Result<()> {
     assert_eq!(Document::open(&path)?.p["actors"][0]["name"], "第二季");
     Ok(())
 }
+
+#[test]
+fn ten_thousand_virtual_rows_filter_and_boundary_windows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Store::open(dir.path())?;
+    db.db.execute_batch("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<10000)
+        INSERT INTO item(id,kind,title,tags,v,fav,used,trash) SELECT printf('id%d',n),'props',printf('道具%05d',n),CASE WHEN n%5=0 THEN '星光' ELSE '' END,1,n%2,n,0 FROM seq;
+        INSERT INTO cover(id,hash) VALUES('id10000','bad');")?;
+    assert_eq!(db.count("", "")?, 10000);
+    assert_eq!(db.count("星光", "favorites")?, 1000);
+    assert_eq!(db.count("", "trash")?, 0);
+    assert_eq!(db.list("", "", 0)?.len(), 50);
+    for offset in [0, 1, 49, 50, 1024, 5000, 9900, 9999, 10000] {
+        let rows = db.window("", "", offset, 128)?;
+        assert_eq!(rows.len(), 128.min(10000 - offset));
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["id"], format!("id{}", 10000 - offset - i));
+        }
+        assert!(db.covers(&rows)?.is_empty());
+    }
+    assert!(!dir.path().join("blobs").exists());
+    assert!(db.window("", "", 0, 10000).is_err());
+    db.flag("id10000", "trash")?;
+    assert_eq!(db.window("", "recent", 0, 1)?[0]["id"], "id9999");
+    assert_eq!(db.count("", "trash")?, 1);
+    Ok(())
+}
+
+#[test]
+fn expanded_layer_update_opt_in_preserves_stage_overrides_and_supports_undo() -> Result<()> {
+    let (dir, mut db) = setup()?;
+    let base = dir.path();
+    let mut source = sample();
+    source["compositeCharacters"][0]["objects"][0]["type"] = json!("composite");
+    source["compositeCharacters"][0]["objects"][1] =
+        json!({"id":"a","parentId":"root","type":"prop","refId":"p","width":20,"height":30,"x":3});
+    let id = db.publish(db.prepare(capture(&source, "actors", "hero")?, base)?, None)?;
+    let path = base.join("stage.aaproj");
+    editor::create(&path)?;
+    let mut d = Document::open(&path)?;
+    let actor = db.import(db.get(&id, 1)?, base, &mut d.p)?;
+    d.cast_model(st(&actor, "id"), "one")?;
+    let i = d
+        .objs()
+        .iter()
+        .position(|o| o["aaTemplateLayer"] == "a")
+        .unwrap();
+    let instance = &mut d.scene_mut()["setup"]["objects"][i];
+    instance["height"] = json!(75);
+    instance["x"] = json!(100);
+    let instance_id = instance["id"].clone();
+    d.save()?;
+    let layer = &mut source["compositeCharacters"][0]["objects"][1];
+    layer["width"] = json!(44);
+    layer["height"] = json!(55);
+    layer["x"] = json!(6);
+    db.publish(
+        db.prepare(capture(&source, "actors", "hero")?, base)?,
+        Some((&id, 1)),
+    )?;
+    let m = db.get(&id, 2)?;
+    let mut target = update::targets(&d.p, &m).remove(0);
+    assert!(target.can_merge && !target.merge_layers);
+    assert!(target.summary.contains("保留本地 1 项"));
+    let mut untouched = d.p.clone();
+    db.update(m.clone(), base, &mut untouched, &target, false)?;
+    assert_eq!(
+        untouched["episodes"][0]["scenes"][0]["setup"]["objects"][i]["width"],
+        20
+    );
+    target.merge_layers = true;
+    db.update(m, base, &mut d.p, &target, false)?;
+    assert_eq!(d.objs()[i]["id"], instance_id);
+    assert_eq!(d.objs()[i]["width"], 44);
+    assert_eq!(d.objs()[i]["height"], 75);
+    assert_eq!(d.objs()[i]["x"], 100);
+    d.save()?;
+    d.history(false)?;
+    assert_eq!(d.objs()[i]["width"], 20);
+    Ok(())
+}

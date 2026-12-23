@@ -76,3 +76,10 @@ $draft = Read-Host '测试稿路径'
 - 先运行 `cargo test --release --workspace --locked` 生成测试程序，再运行 `./packaging/windows/smoke.ps1 -Installer <setup.exe> -Serial -ScriptFixture <文件.aascript>`。`-Serial` 用安装目录中的 Agent DLL 副本、本机模拟服务和 Release 测试程序连续生成两集，按顺序回导后核对重开、重复导入。不是 UI 自动点击生成，也不会调用付费模型。
 - 用 Python 3.11+ 执行 `python packaging/windows/check-sources.py <media-sources.zip>` 校验原始 Actions 下载文件、依赖归档和 Git 提交。不能以此替代对应源码重建或永久分发。
 - 发行包不复制 `docs/`。只从仓库 `skills/` 白名单复制 `animationagent-mcp`、`animationagent-effects` 的 `SKILL.md`；插件的 `references/` 由构建脚本从渲染源码补齐。不会替用户修改外部 Agent 的配置。`smoke.ps1` 从安装版 Skill 提取示例 XML 和 WGSL，验证实际导出的灰度像素。
+
+### 第五批发布检查
+
+- `pwsh -NoProfile -File packaging/windows/build.ps1 -AuditOnly`：仅使用已有 `target/release`，不调用 Cargo 或 NSIS，不更新发行文件。需 PowerShell 7、Python 3.11+、与正式构建相同的 ORT 目录和媒体组件。暂存两版并运行 `audit-release.py`，可用 `-Variant Lite` 或 `-Variant Full` 单独检查。正式构建在打包前执行同一检查。
+- 审计覆盖 x64 PE 普通导入、应用模块集合、ORT 固定摘要及许可、内置媒体构建记录与 GPL 文本、第三方声明、字体与 OFL 配对、样例白名单、异常链接和部分非发行文件。普通导入按当前构建机 System32 检查，不能替代干净系统运行、动态加载测试、完整许可审阅和对应源码分发核验。自定义 `-FFmpeg` 需另审其来源、许可和依赖。
+- 正式输出附 `.files.json` 和 `.sha256`（安装器、清单各一行）。对最终产物分别运行 `smoke.ps1`；在执行前检查随附摘要，安装后按清单校验内容和额外文件。签名或更改安装器后应重新生成摘要；摘要本身不是签名。只读复核新装目录：`python -B packaging/windows/audit-release.py <目录> --edition Full --manifest <安装器.exe.files.json>`。不要把升级后保留个人文件的目录当作干净安装进行全量比对。
+- 安装前检查 x64 VC 运行库文件（缺少返回 2）；安装和卸载检查核心程序文件可写且未占用（失败返回 3）。不结束任何用户进程。静默卸载 `/S` 保留个人数据，显式 `/CLEARCACHE` 仅清两类规范命名的缓存，`/RESETLAYOUT` 仅重置 `workspaces-v1.json`。不递归删除用户目录。示例按内嵌原始摘要成对处理。PowerShell 不可用时保留无法验证的文件。`test-associations.ps1` 只编译临时测试夹具，使用独立注册表和模拟个人目录。

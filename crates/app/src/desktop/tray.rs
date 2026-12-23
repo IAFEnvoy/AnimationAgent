@@ -21,10 +21,12 @@ impl Tray {
     pub(super) fn finished(&self, result: &anyhow::Result<Finished>) {
         // Do not expose project paths, dialogue or raw server errors on the lock screen.
         let text = match result {
+            Ok(Finished::Mounted(..)) => "元件库索引已就绪。",
+            Ok(Finished::Placed(_)) => "素材读取完成，请返回编辑器查看。",
             Ok(Finished::Video(..)) => "视频导出完成。",
             Ok(Finished::Batch(summary)) => summary.as_str(),
             Ok(Finished::Edit(_)) => "语音合成任务已结束，请返回编辑器查看。",
-            Ok(Finished::Import(_)) => "素材解析完成，等待确认导入。",
+            Ok(Finished::Import(_) | Finished::MediaIndex(_)) => "素材解析完成，等待确认导入。",
             Ok(Finished::Preview(..)) => "分享包预览已生成，等待确认。",
             Ok(Finished::Shared(_)) => "工程分享包已生成。",
             Err(_) => "后台任务未完成，请返回编辑器查看详情。",

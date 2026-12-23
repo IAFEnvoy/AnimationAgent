@@ -1,3 +1,3 @@
-<effect api="2" id="org.animationagent.soft_blur" name="柔焦 · 两遍" version="1.0.0" kind="pixel" padding="radius" passes="2">
+<effect api="1" profile="extended" id="org.animationagent.soft_blur" name="柔焦 · 两遍" version="1.0.0" kind="pixel" padding="radius" passes="2">
   <param key="radius" label="采样间距" type="float" slot="0" min="0" max="32" default="2" />
 </effect>

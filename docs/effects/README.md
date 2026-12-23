@@ -1,4 +1,6 @@
-# 特效插件 v1 / v2 / v3
+# 特效插件 API 1
+
+`profile` 取 `basic`（默认）、`extended` 或 `graph`。
 
 ## 使用
 
@@ -13,7 +15,7 @@
 打开[余辉示例](../../examples/feedback.aaproj)，切换到「演出」并播放。在图层列表选「节点合成 · 余辉」，在「动作」中展开同名动画的特效轨道，点「打开节点编辑器」。新建效果可从「独立插件」选择「节点合成」。
 
 1. 拖动卡片调整布局。点击节点右侧输出圆点，再点后续节点左侧输入圆点完成连线。也可选中卡片，从右侧「纹理输入」选择原图、场景对象、已声明贴图、前置节点或上一帧输出。输入顺序决定纹理槽。
-2. 「节点合成」支持直通、混合、底层叠加、透明遮罩、反色和相加。添加节点会自动连接末端，删除节点会把引用改接到它的第一路输入。双输入运算请配置两个不同来源。普通 v3 插件保留开发者定义的节点数和运算，可修改连线与尺寸。
+2. 「节点合成」支持直通、混合、底层叠加、透明遮罩、反色和相加。添加节点会自动连接末端，删除节点会把引用改接到它的第一路输入。双输入运算请配置两个不同来源。普通 graph 插件保留开发者定义的节点数和运算，可修改连线与尺寸。
 3. 最后一张卡片输出到轨道。每个节点都必须通往最终输出。自动排列只调整位置，取消和关闭窗口都丢弃草稿。默认开启「实时预览 · 当前时间」。调整输入、运算、强度和尺寸时，节点窗口和画布会预览当前场景。点「应用到轨道」才会写回。连线、位置和参数保存在该轨道的 effectParams.nodes 中，不会修改插件文件或其他轨道。
 4. 示例先以 320 × 180 采样当前场景中的光点，再把上一帧输出叠在后面，最后轻微反色。调低第二个节点的强度会缩短拖影。
 
@@ -48,7 +50,7 @@
 
 展开「导出独立插件」，填入新 ID、显示名称和版本，点击「选择位置并导出当前草稿」。宿主会在选择的位置新建 ID-版本 文件夹。已有目录不会被覆盖。通过顶部「命令 → 特效插件 → 安装插件目录」选择新文件夹即可使用，也可直接试装[已导出的柔光插件](../../effects/soft_light)。
 
-文件夹内包含 effect.xml、effect.wgsl 和清单声明的 PNG 贴图。导出保留分组、节点位置、连线、尺寸、运算、参数当前值和限定时长。插件可脱离原图和模板库加载。场景对象、原始素材及反馈历史不随插件分发。独立插件按执行顺序展开引用，并在 pass 的 name0、type0、alias0 等可选属性中保存对应输入的对象提示。固定节点数的 v3 图也可导出，载入后继续使用原有的节点数和运算。
+文件夹内包含 effect.xml、effect.wgsl 和清单声明的 PNG 贴图。导出保留分组、节点位置、连线、尺寸、运算、参数当前值和限定时长。插件可脱离原图和模板库加载。场景对象、原始素材及反馈历史不随插件分发。独立插件按执行顺序展开引用，并在 pass 的 name0、type0、alias0 等可选属性中保存对应输入的对象提示。固定节点数的 graph 图也可导出，载入后继续使用原有的节点数和运算。
 
 ### 实时预览
 
@@ -59,13 +61,13 @@
 ### 开发者接口
 
 ```xml
-<effect api="3" kind="graph" editable="true" id="studio.example.trail" name="余辉" version="1.0.0">
+<effect api="1" profile="graph" kind="graph" editable="true" id="studio.example.trail" name="余辉" version="1.0.0">
   <pass id="small" inputs="@object:dot" width="320" height="180"/>
   <pass id="echo" inputs="small,@previous" scale="1" op="2" amount="0.91"/>
 </effect>
 ```
 
-可配合[节点合成着色器](../../effects/node_lab/effect.wgsl)使用。把 dot 换成场景中的对象 ID。指定 editable="true" 表示插件支持增删节点并使用节点合成的操作约定，ctx.grid.x 为操作编号 0–5（按上述顺序），ctx.grid.y 为强度 0–1。外部插件仍须实现这些操作。未声明时保留原有 v3 着色器接口。
+可配合[节点合成着色器](../../effects/node_lab/effect.wgsl)使用。把 dot 换成场景中的对象 ID。指定 editable="true" 表示插件支持增删节点并使用节点合成的操作约定，ctx.grid.x 为操作编号 0–5（按上述顺序），ctx.grid.y 为强度 0–1。外部插件仍须实现这些操作。未声明时保留原有 graph 着色器接口。
 
 - **尺寸** 可选 scale（1/16 至 4，默认 1）或同时填写 width 和 height（各 1–4096 像素）。倍率相对进入渲染图的画面，不会逐节点相乘。实际尺寸受显卡和 4096 上限约束。采样使用归一化 UV，调整分辨率不改变对象在画布上的尺寸。
 ### 跨帧反馈与跳转
@@ -85,19 +87,19 @@
 
 | 输入 | 采样内容 |
 | --- | --- |
-| `@object:dot`（图前） | 沿用旧工程行为，绘制 dot 和子树，保留时间轴变换与非渲染图效果，跳过 v3 图。 |
-| `@post:dot`（图后） | 运行 dot 和子树的 v3 图后采样，支持多级引用。采集只读取上一帧反馈，主画面绘制完成后才推进一次历史。 |
+| `@object:dot`（图前） | 沿用旧工程行为，绘制 dot 和子树，保留时间轴变换与非渲染图效果，跳过 graph 图。 |
+| `@post:dot`（图后） | 运行 dot 和子树的 graph 图后采样，支持多级引用。采集只读取上一帧反馈，主画面绘制完成后才推进一次历史。 |
 
 两种输入都以当前相机的透明背景单独绘制，使用整幅相机画面的 UV 映射到接收对象。复制组合时，节点中指向组内成员的两类引用都跟随副本。工程分享仍需单独安装对应插件。
 
 图后引用按依赖顺序执行，与图层先后无关。同帧自引用、相互引用和子对象反向引用所在组合均可能形成环路。预览使用透明纹理替代成环的采样结果，并显示循环路径。缺失对象也会提示。出现这些警告时导出会中止。可将环路中的一条边切换成图前输入。需要累积自身历史时用 `@previous`，它不依赖当前帧。
 
-## v3 多纹理渲染图
+## graph 多纹理渲染图
 
 在「效果 → 独立插件」选择「十字柔焦」。它分别从原图计算横向、纵向柔焦，再把两条分支与原图混合。完整示例见 [cross_blur](../../effects/cross_blur)。复制目录，修改 ID 和名称，即可在「命令 → 特效插件」菜单试装。
 
 ```xml
-<effect api="3" id="org.animationagent.cross_blur" name="十字柔焦" version="1.0.0" kind="graph">
+<effect api="1" profile="graph" id="org.animationagent.cross_blur" name="十字柔焦" version="1.0.0" kind="graph">
   <param key="amount" label="混合强度" type="float" slot="0" min="0" max="1" default="1"/>
   <pass id="horizontal" inputs="source"/>
   <pass id="vertical" inputs="source"/>
@@ -120,19 +122,19 @@ fn aa_effect(color:vec4f, uv:vec2f, ctx:AaContext)->vec4f {
 }
 ```
 
-- 清单使用 `api="3" kind="graph"`，参数、时间和预乘颜色与 v2 相同。按声明顺序执行 1–64 个 pass，最后一个节点输出到下一条特效轨道。节点可以分叉、合并、重复读取同一输入。只允许向前引用已经声明的资源，所有 pass 都必须参与最终输出。ID 用 1–48 个 ASCII 字母、数字或下划线，不能重名，source 保留。
+- 清单使用 `api="1" profile="graph" kind="graph"`，参数、时间和预乘颜色与 extended 相同。按声明顺序执行 1–64 个 pass，最后一个节点输出到下一条特效轨道。节点可以分叉、合并、重复读取同一输入。只允许向前引用已经声明的资源，所有 pass 都必须参与最终输出。ID 用 1–48 个 ASCII 字母、数字或下划线，不能重名，source 保留。
 - 每个 pass 的 inputs 从左到右绑定 1–4 张纹理。source 是进入本图时的对象或组合画面，其他名字指前置节点或插件自带 PNG。每个节点共享 effect.wgsl，用 ctx.info.x 区分节点（从 0 开始），ctx.info.y 是节点总数。color 和 aa_sample 读取第一个输入。用 `aa_input(1u, uv)` 读取第二张，依此类推。只使用已声明的槽。坐标归一化，线性采样，边界外透明。
 - 默认输出与进入本图的逻辑画面同尺寸，ctx.frame.xy 指当前节点的实际输出纹理尺寸，ctx.grid.zw 指逻辑画面宽高。不要设置 passes 或非零 padding。最后一次读取结束后，宿主可复用该节点占用的中间纹理。
 - 若要使用遮罩，在第一个节点前声明 `<texture id="mask"/>`，同目录放置 texture_mask.png。将合并节点的 inputs 改为 `source,horizontal,vertical,mask`，将混合权重改成 `ctx.params[0].x * aa_input(3u,uv).a`。PNG 在加载时转成预乘 RGBA，每个插件最多 4 张，每张最多 4 MiB、宽高各不超过 1024。安装会一并复制 PNG。摘要在 XML、WGSL 之后按声明顺序追加每张 PNG 的小端 u64 字节长度和原始文件内容。修改图片也需升级版本。
 - 开发时可查阅 render/abi2.wgsl、graph.wgsl 和 pixel.wgsl。安装包内对应文件在 docs/effects 下。图由 XML 描述，编辑器展示节点数和可调参数。
 
-## v2 和 v3 的有界循环
+## extended 和 graph 的有界循环
 
-使用上面示例的格式。循环头独占一行，计数器从 0u 开始，条件使用小于无符号十进制字面量，步进使用 ++，右花括号单独一行。循环体只支持直线代码，不可修改计数器、嵌套、break 或 continue。每个循环展开 1–32 次，整份代码共计最多 64 次，展开后不超过 256 KiB。加载时先检查原始 WGSL，再展开并重新校验。动态上限、while、loop 和 discard 会被拒绝。v1 仍不接受循环。
+使用上面示例的格式。循环头独占一行，计数器从 0u 开始，条件使用小于无符号十进制字面量，步进使用 ++，右花括号单独一行。循环体只支持直线代码，不可修改计数器、嵌套、break 或 continue。每个循环展开 1–32 次，整份代码共计最多 64 次，展开后不超过 256 KiB。加载时先检查原始 WGSL，再展开并重新校验。动态上限、while、loop 和 discard 会被拒绝。basic 仍不接受循环。
 
-## 创建 v2 效果
+## 创建 extended 效果
 
-复制下方对应目录，改用自己的 ID 和名称。清单使用 `api="2"`，参数槽与 v1 一致。可选的 `duration` 指定初始时长（1–600000 毫秒）。枚举参数可用 `options="horizontal,vertical,both"`，取值从 0 开始连续编号，最大值为选项数减一。
+复制下方对应目录，改用自己的 ID 和名称。清单使用 `api="1" profile="extended"`，参数槽与 basic 一致。可选的 `duration` 指定初始时长（1–600000 毫秒）。枚举参数可用 `options="horizontal,vertical,both"`，取值从 0 开始连续编号，最大值为选项数减一。
 
 ### 多遍滤镜
 
@@ -155,7 +157,7 @@ fn aa_effect(color:vec4f, uv:vec2f, ctx:AaContext)->vec4f {
 选择[匀速旋转](../../effects/spin)目录即可试装。此类插件只需 effect.xml。
 
 ```xml
-<effect api="2" id="org.animationagent.example.spin" version="1.0.0" name="匀速旋转" kind="transform">
+<effect api="1" profile="extended" id="org.animationagent.example.spin" version="1.0.0" name="匀速旋转" kind="transform">
   <param key="speed" label="每秒圈数" type="float" slot="0" min="-4" max="4" default="0.5"/>
   <output field="rotation" expr="phase"/>
 </effect>
@@ -163,7 +165,7 @@ fn aa_effect(color:vec4f, uv:vec2f, ctx:AaContext)->vec4f {
 
 每个通道只能输出一次。x、y 和 rotation 分别增加位置和弧度，scaleX、scaleY 与 alpha 使用乘数。alpha 限制在 0–1，延迟到其他轨道处理后应用。表达式用空格分隔，采用后缀写法，例如 `phase sin amplitude *`。可使用参数名、有限数字、ms、seconds、progress 和 phase。phase 等于局部秒数乘以 2π 和 speed（默认 1）。运算支持 `+ - * / sin cos abs exp neg eq min max`。单个表达式最多 96 条指令、栈深 32，非有限结果跳过该通道。
 
-## 创建 v1 像素效果
+## 创建 basic 像素效果
 
 复制[反色](../../effects/invert)或[黑白](../../effects/monochrome)目录，使用新 ID。插件目录内两个文件均为 UTF-8 文本。安装时仅复制这两个文件。
 
@@ -189,7 +191,7 @@ fn aa_effect(color: vec4f, uv: vec2f, ctx: AaContext) -> vec4f {
 
 效果列表分为「兼容原版 .anime」和「独立插件」。旧工程的 effectParams.type 和参数布局保持不变。旧入口复用随程序发布的 XML 变换和 WGSL 计算函数，保留原有采样和合成顺序。独立插件轨道会经过离屏纹理，缩放、透明边缘和小数位移可能带来量化差异。原版破碎默认二次淡出，勾选飞散后使用网格。
 
-用户插件的轨道使用 effectParams.type = aa_plugin，保存 pluginId、pluginVersion、api、digest、values 和可选的 duration。摘要按 XML、WGSL 顺序计算，CRLF 统一为 LF，每段字节前写入小端 u64 长度，再计算 SHA-256。未知参数在未更换或重置插件时保留。
+用户插件的轨道使用 effectParams.type = aa_plugin，保存 pluginId、pluginVersion、api、profile、digest、values 和可选的 duration。摘要按 XML、WGSL 顺序计算，CRLF 统一为 LF，每段字节前写入小端 u64 长度，再计算 SHA-256。未知参数在未更换或重置插件时保留。
 
 渲染器按设备和摘要缓存管线。第一层插件之前将原始图形转到离屏纹理，插件间直接在 GPU 上交替取样。实体组合先绘制成员，再处理整组。最终合成应用对象透明度、遮罩与混合。重新扫描时刷新桌面缓存，已启动的渲染器保留自己的注册表快照。
 

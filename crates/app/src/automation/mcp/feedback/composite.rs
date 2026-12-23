@@ -12,6 +12,7 @@ use std::{
 #[cfg(test)]
 mod cases;
 mod guard;
+mod self_check;
 
 const FRAME: &str = "render_scene_frame";
 const SHEET: &str = "render_scene_contact_sheet";
@@ -57,7 +58,7 @@ impl<'a> Request<'a> {
     fn parse(project: &'a V, name: &str, args: &V) -> Result<Self> {
         let (sheet, key) = match name {
             FRAME => (false, "time_ms"),
-            SHEET => (true, "times_ms"),
+            SHEET | "render_self_check" => (true, "times_ms"),
             _ => bail!("未知场景画面工具"),
         };
         ensure!(
@@ -258,6 +259,11 @@ pub(super) fn render(project: &V, root: &Path, name: &str, args: &V) -> Result<V
         pixels.copy_from(&last.as_ref().unwrap().1, x, y)?;
     }
     guard.check_time()?;
+    if name == "render_self_check" {
+        let result = self_check::inspect(&pixels, &grid, &request.times, args);
+        guard.check_time()?;
+        return Ok(result);
+    }
     let mut result = json!({
         "scene": request.scene["id"], "revision": args["revision"], "mode": args["mode"],
         "kind": if request.sheet { "contact_sheet" } else { "composite" },

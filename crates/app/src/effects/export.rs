@@ -1,4 +1,4 @@
-//! Compile the editable track into an ordinary self-contained v3 directory.
+//! Compile the editable track into an ordinary self-contained graph directory.
 use super::*;
 use std::fmt::Write;
 
@@ -36,7 +36,7 @@ impl Plugin {
         q: &V,
         rows: &V,
     ) -> Result<PathBuf> {
-        ensure!(self.api == 3, "仅可导出渲染图");
+        ensure!(self.profile == "graph", "仅可导出渲染图");
         self.graph.plan(rows)?;
         let id = identity.id.trim();
         let version = identity.version.trim();
@@ -57,7 +57,7 @@ impl Plugin {
             "目标目录已存在，请修改版本或选择其他位置"
         );
         let mut xml = format!(
-            r#"<effect api="3" kind="graph" id="{id}" name="{}" version="{version}" editable="{}""#,
+            r#"<effect api="1" profile="graph" kind="graph" id="{id}" name="{}" version="{version}" editable="{}""#,
             attr(name),
             self.graph.editable
         );

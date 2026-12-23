@@ -17,7 +17,7 @@ impl Renderer {
             .flat_map(|o| arr(o, "_passes"))
             .any(|e| {
                 let q = &e["_effectParams"];
-                q["api"] == 3
+                q["profile"] == "graph"
                     && self
                         .registry()
                         .resolve(q)

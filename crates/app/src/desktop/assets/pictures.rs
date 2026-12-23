@@ -132,8 +132,44 @@ pub(super) fn thumbnail(ui: &mut Ui, root: &Path, url: &str, side: f32) {
     }
 }
 
+type ThumbnailJob = (String, PathBuf, e::Context);
+struct ThumbnailQueue {
+    send: std::sync::mpsc::SyncSender<ThumbnailJob>,
+    done: std::sync::mpsc::Receiver<(String, Option<e::ColorImage>)>,
+    pending: std::collections::HashSet<String>,
+    ready: Vec<(String, Option<e::TextureHandle>)>,
+}
+impl Default for ThumbnailQueue {
+    fn default() -> Self {
+        let (send, jobs) = std::sync::mpsc::sync_channel::<ThumbnailJob>(32);
+        let (results, done) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("aa-thumbnails".into())
+            .spawn(move || {
+                while let Ok((key, path, ctx)) = jobs.recv() {
+                    let image = load_thumbnail(&path, cache_file(&key).as_deref()).map(|im| {
+                        let rgba = im.into_rgba8();
+                        e::ColorImage::from_rgba_unmultiplied(
+                            [rgba.width() as usize, rgba.height() as usize],
+                            rgba.as_raw(),
+                        )
+                    });
+                    if results.send((key, image)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        Self {
+            send,
+            done,
+            pending: Default::default(),
+            ready: Vec::new(),
+        }
+    }
+}
 #[derive(Clone, Default)]
-struct Textures(std::sync::Arc<std::sync::Mutex<Vec<(String, Option<e::TextureHandle>)>>>);
+struct Textures(std::sync::Arc<std::sync::Mutex<ThumbnailQueue>>);
 
 pub(super) fn file_thumbnail(ui: &mut Ui, path: &Path, side: f32) {
     let Ok(meta) = fs::metadata(path) else {
@@ -150,33 +186,44 @@ pub(super) fn file_thumbnail(ui: &mut Ui, path: &Path, side: f32) {
         d.insert_temp(id, t.clone());
         t
     });
-    let mut textures = textures.0.lock().unwrap();
-    let cached = if let Some(i) = textures.iter().position(|(k, _)| *k == key) {
-        textures.remove(i).1
-    } else {
-        let image = load_thumbnail(path, cache_file(&key).as_deref());
-        image.map(|im| {
-            let rgba = im.into_rgba8();
-            ui.ctx().load_texture(
-                &key,
-                e::ColorImage::from_rgba_unmultiplied(
-                    [rgba.width() as usize, rgba.height() as usize],
-                    rgba.as_raw(),
-                ),
-                e::TextureOptions::LINEAR,
-            )
-        })
-    };
-    if let Some(tex) = &cached {
-        let size = tex.resolution_vec2();
-        ui.image((tex.id(), size * (side / size.x.max(size.y)).min(1.)));
-    } else {
-        ui.weak("图片不可用");
+    let mut queue = textures.0.lock().unwrap();
+    while let Ok((name, image)) = queue.done.try_recv() {
+        queue.pending.remove(&name);
+        let texture = image.map(|im| ui.ctx().load_texture(&name, im, e::TextureOptions::LINEAR));
+        queue.ready.push((name, texture));
+        if queue.ready.len() > 256 {
+            queue.ready.remove(0);
+        }
     }
-    textures.push((key, cached));
-    if textures.len() > 256 {
-        textures.remove(0);
+    if let Some(i) = queue.ready.iter().position(|(k, _)| *k == key) {
+        let entry = queue.ready.remove(i);
+        let cached = entry.1.clone();
+        queue.ready.push(entry);
+        drop(queue);
+        if let Some(tex) = cached {
+            let size = tex.resolution_vec2();
+            ui.image((tex.id(), size * (side / size.x.max(size.y)).min(1.)));
+        } else {
+            ui.weak("图片不可用");
+        }
+        return;
     }
+    if !queue.pending.contains(&key) {
+        match queue
+            .send
+            .try_send((key.clone(), path.to_owned(), ui.ctx().clone()))
+        {
+            Ok(()) => {
+                queue.pending.insert(key);
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                ui.weak("图片不可用");
+                return;
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {} // Retry visible rows on the worker's next repaint.
+        }
+    }
+    ui.allocate_space(e::vec2(side, side));
 }
 
 pub(super) fn set_still(item: &mut V, expression: bool, index: Option<usize>, url: &str) {
@@ -527,5 +574,29 @@ fn thumbnail_persists_and_replacement_uses_a_new_key() -> Result<()> {
     let out = dir.path().join(format!("{new_key}.png"));
     let thumb = load_thumbnail(&new, Some(&out)).context("缺少替换图缩略图")?;
     assert_eq!(thumb.into_rgba8().get_pixel(0, 0).0, [255, 0, 0, 255]);
+    Ok(())
+}
+
+#[test]
+fn thumbnail_worker_decodes_and_survives_bad_input() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("preview.png");
+    image::RgbaImage::new(384, 192).save(&file)?;
+    let queue = ThumbnailQueue::default();
+    for (path, valid) in [(dir.path().join("missing"), false), (file, true)] {
+        let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        queue
+            .send
+            .try_send((key.clone(), path, e::Context::default()))
+            .map_err(|_| anyhow::anyhow!("thumbnail worker unavailable"))?;
+        let (actual, result) = queue
+            .done
+            .recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(actual, key);
+        assert_eq!(result.map(|im| im.resolution()), valid.then_some([192, 96]));
+        if let Some(cache) = cache_file(&key) {
+            let _ = fs::remove_file(cache);
+        }
+    }
     Ok(())
 }

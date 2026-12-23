@@ -16,6 +16,15 @@ pub(super) fn contact_sheet_spec() -> V {
     composite::spec(true)
 }
 
+pub(super) fn self_check_spec() -> V {
+    let mut spec = contact_sheet_spec();
+    spec["name"] = json!("render_self_check");
+    spec["description"] = json!(
+        "Render 1–8 real composite samples. Return per-frame pixel checks for transparent, flat or repeated images, not PNG data. Warnings are heuristic, not a final export verdict. Use distinct times_ms in scene milliseconds."
+    );
+    spec
+}
+
 pub(super) fn render(project: &V, root: &Path, name: &str, args: &V) -> Result<V> {
     composite::render(project, root, name, args)
 }

@@ -41,6 +41,11 @@ impl Batch {
         // rasterlottie does not retain precomp layer w/h; keep the raw document
         // only while building the bounded composition tree.
         let plan = composite::Plan::new(&anim, source, &serde_json::from_slice(bytes)?)?;
+        for note in &plan.notices {
+            if !self.notices.contains(note) {
+                self.notices.push(note.clone());
+            }
+        }
         let mut frames = Vec::with_capacity(count);
         for i in 0..count {
             let img = plan

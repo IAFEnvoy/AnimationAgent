@@ -10,10 +10,12 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+mod layers;
 mod snapshot;
 mod transfer;
 pub use transfer::Progress;
 pub mod health;
+pub mod reclaim;
 pub mod update;
 pub use snapshot::capture;
 #[cfg(test)]
@@ -105,7 +107,7 @@ impl Store {
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS item(id TEXT PRIMARY KEY,kind TEXT NOT NULL,title TEXT NOT NULL,tags TEXT NOT NULL,v INTEGER NOT NULL,fav INTEGER DEFAULT 0,used INTEGER DEFAULT 0,trash INTEGER DEFAULT 0);
  CREATE TABLE IF NOT EXISTS cover(id TEXT PRIMARY KEY,hash TEXT NOT NULL);
- CREATE TABLE IF NOT EXISTS revision(item TEXT,v INTEGER,manifest TEXT NOT NULL,PRIMARY KEY(item,v));CREATE INDEX IF NOT EXISTS recent ON item(trash,used DESC);")?;
+ CREATE TABLE IF NOT EXISTS revision(item TEXT,v INTEGER,manifest TEXT NOT NULL,PRIMARY KEY(item,v));CREATE INDEX IF NOT EXISTS recent ON item(trash,used DESC);CREATE INDEX IF NOT EXISTS browse_items ON item(trash);")?;
         Ok(Self {
             configured: false,
             root: root.into(),
@@ -113,15 +115,34 @@ impl Store {
         })
     }
     pub fn list(&self, q: &str, filter: &str, offset: usize) -> Result<Vec<V>> {
-        let mut stmt = self.db.prepare(
-            "SELECT id,kind,title,tags,v,fav FROM item
-            WHERE trash=(?2='trash') AND (?2!='favorites' OR fav=1)
-            AND (?2!='recent' OR used>0) AND (?2!='project' OR kind='project')
-            AND (?1='' OR instr(lower(title||' '||tags||' '||kind),lower(?1))>0)
-            ORDER BY CASE WHEN ?2='recent' THEN used ELSE rowid END DESC,rowid DESC
-            LIMIT 50 OFFSET ?3",
+        self.window(q, filter, offset, 50)
+    }
+    const FILTER: &'static str =
+        " FROM item WHERE trash=(?2='trash') AND (?2!='favorites' OR fav=1)
+        AND (?2!='recent' OR used>0) AND (?2!='project' OR kind='project')
+        AND (?1='' OR instr(lower(title||' '||tags||' '||kind),lower(?1))>0)";
+    pub fn count(&self, q: &str, filter: &str) -> Result<usize> {
+        let count: i64 = self.db.query_row(
+            &format!("SELECT count(*){}", Self::FILTER),
+            [q, filter],
+            |r| r.get(0),
         )?;
-        let rows = stmt.query_map(params![q, filter, offset as i64], |r| {
+        Ok(usize::try_from(count)?)
+    }
+    pub fn window(&self, q: &str, filter: &str, offset: usize, limit: usize) -> Result<Vec<V>> {
+        ensure!(limit <= 256, "素材列表窗口过大");
+        let order = if filter == "recent" {
+            "used DESC,rowid DESC"
+        } else {
+            "rowid DESC"
+        };
+        let mut stmt = self.db.prepare(&format!(
+            "SELECT id,kind,title,tags,v,fav{} ORDER BY {order} LIMIT ?3 OFFSET ?4",
+            Self::FILTER
+        ))?;
+        let limit = i64::try_from(limit)?;
+        let offset = i64::try_from(offset)?;
+        let rows = stmt.query_map(params![q, filter, limit, offset], |r| {
             Ok(json!({
                 "id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
                 "title":r.get::<_,String>(2)?,"tags":r.get::<_,String>(3)?,
@@ -136,8 +157,17 @@ impl Store {
         for row in rows {
             let id = st(row, "id");
             if let Ok(hash) = stmt.query_row([id], |r| r.get::<_, String>(0)) {
-                let path = self.blob(&hash)?;
-                if regular(&path).is_ok() {
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let blobs = self.root.join("blobs");
+                let dir = blobs.join(&hash[..2]);
+                let path = dir.join(hash);
+                if regular(&blobs).is_ok()
+                    && regular(&dir).is_ok()
+                    && regular(&path).is_ok()
+                    && path.is_file()
+                {
                     paths.insert(id.to_owned(), path);
                 }
             }
@@ -286,6 +316,17 @@ impl Store {
         Ok(m)
     }
     pub fn import(&self, mut m: V, base: &Path, p: &mut V) -> Result<V> {
+        // Do not race a history purge followed by orphan removal. Recheck the
+        // exact immutable revision after obtaining the library lock.
+        let _guard = self.exclusive()?;
+        if let Some(id) = m["source"]["id"].as_str() {
+            let version = m["source"]["version"].as_i64().context("缺少来源版本")?;
+            let mut current = self.get(id, version)?;
+            if let Some(group) = m.get("replaceGroup") {
+                current["replaceGroup"] = group.clone();
+            }
+            ensure!(current == m, "素材清单已变化，请重新预览");
+        }
         let root = base.canonicalize()?;
         ensure!(
             !root.starts_with(self.root.canonicalize()?),
@@ -420,8 +461,26 @@ pub fn changes(old: &V, new: &V) -> String {
     if setups(old) != setups(new) {
         fields.insert("分场、布景或字幕");
     }
+    let entries = |m: &V| {
+        arr(&m["data"], "entries")
+            .iter()
+            .map(|e| {
+                (
+                    (st(e, "kind").to_owned(), st(&e["item"], "id").to_owned()),
+                    crate::project::document::project_hash(&e["item"]),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let (before, after) = (entries(old), entries(new));
+    let added = after.keys().filter(|k| !before.contains_key(*k)).count();
+    let removed = before.keys().filter(|k| !after.contains_key(*k)).count();
+    let changed = after
+        .iter()
+        .filter(|(k, v)| before.get(*k).is_some_and(|prior| prior != *v))
+        .count();
     format!(
-        "文件 +{} / −{} · {}",
+        "文件 +{} / −{} · 定义新增 {added}、修改 {changed}、移除 {removed} · {}",
         b.difference(&a).count(),
         a.difference(&b).count(),
         if fields.is_empty() {

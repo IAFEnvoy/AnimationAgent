@@ -27,7 +27,7 @@ struct Stamp {
     bytes: u64,
 }
 
-fn hex(name: &str, len: usize) -> bool {
+pub(super) fn hex(name: &str, len: usize) -> bool {
     name.len() == len
         && name
             .bytes()
@@ -35,34 +35,67 @@ fn hex(name: &str, len: usize) -> bool {
 }
 
 // A cover may outlive its item. Never filter on trash or the current version.
-fn references(store: &Store) -> Result<(usize, BTreeMap<String, Option<u64>>)> {
-    let mut refs = BTreeMap::new();
+#[derive(Default)]
+struct Usage {
+    size: Option<u64>,
+    classes: u8,
+}
+fn references(store: &Store) -> Result<(usize, BTreeMap<String, Usage>)> {
+    let mut refs = BTreeMap::<String, Usage>::new();
     let mut count = 0;
-    let mut query = store.db.prepare("SELECT manifest FROM revision")?;
+    let mut query = store.db.prepare(
+        "SELECT r.manifest, i.trash, r.v=i.v FROM revision r LEFT JOIN item i ON i.id=r.item",
+    )?;
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
+        super::transfer::check()?;
         count += 1;
+        let class = match (
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, Option<bool>>(2)?,
+        ) {
+            (Some(1), _) => 4,
+            (Some(0), Some(true)) => 1,
+            (Some(0), Some(false)) => 2,
+            _ => 8,
+        };
         let manifest: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0)?)
             .context("素材版本损坏，无法安全清理")?;
         ensure!(manifest["schema"] == 1, "未知素材版本，无法安全清理");
-        for fp in manifest["files"]
+        for (name, fp) in manifest["files"]
             .as_object()
             .context("文件清单损坏，无法安全清理")?
-            .values()
+            .iter()
         {
             let hash = fp["sha256"].as_str().context("缺少素材摘要")?;
             ensure!(hex(hash, 64), "素材摘要无效，无法安全清理");
             let size = fp["size"].as_u64().context("素材大小无效")?;
-            if let Some(old) = refs.insert(hash.to_owned(), Some(size)) {
-                ensure!(old == Some(size), "同一素材的大小记录不一致");
-            }
+            let usage = refs.entry(hash.to_owned()).or_default();
+            ensure!(
+                usage.size.is_none_or(|s| s == size),
+                "同一素材的大小记录不一致"
+            );
+            usage.size = Some(size);
+            usage.classes |= class
+                | match name
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "mp4" | "mkv" | "webm" | "mov" | "avi" | "m4v" => 16,
+                    "wav" | "mp3" | "flac" | "ogg" | "m4a" | "aac" => 32,
+                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" => 64,
+                    _ => 128,
+                };
         }
     }
     let mut query = store.db.prepare("SELECT hash FROM cover")?;
     for hash in query.query_map([], |r| r.get::<_, String>(0))? {
         let hash = hash?;
         ensure!(hex(&hash, 64), "封面摘要无效，无法安全清理");
-        refs.entry(hash).or_insert(None);
+        refs.entry(hash).or_default().classes |= 8;
     }
     Ok((count, refs))
 }
@@ -191,6 +224,8 @@ pub fn scan(store: &Store) -> Result<Report> {
     let mut damaged = 0;
     let mut bytes = 0u128;
     let mut reclaim = 0u128;
+    let mut by_type = [0u128; 4];
+    let mut by_use = [0u128; 5];
     match fs::symlink_metadata(&blobs) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(e.into()),
@@ -218,10 +253,30 @@ pub fn scan(store: &Store) -> Result<Report> {
                     };
                     bytes += u128::from(stamp.bytes);
                     let expected = refs.remove(&hash);
-                    if actual != hash || expected.flatten().is_some_and(|size| size != stamp.bytes)
+                    if actual != hash
+                        || expected
+                            .as_ref()
+                            .and_then(|u| u.size)
+                            .is_some_and(|size| size != stamp.bytes)
                     {
                         damaged += 1;
-                    } else if expected.is_none() {
+                    } else if let Some(usage) = expected {
+                        let kind = match usage.classes & 240 {
+                            64 => 0,
+                            32 => 1,
+                            16 => 2,
+                            _ => 3,
+                        };
+                        let scope = match usage.classes & 15 {
+                            1 => 0,
+                            2 => 1,
+                            4 => 2,
+                            8 => 3,
+                            _ => 4,
+                        };
+                        by_type[kind] += u128::from(stamp.bytes);
+                        by_use[scope] += u128::from(stamp.bytes);
+                    } else {
                         reclaim += u128::from(stamp.bytes);
                         report.candidates.insert(hash, stamp);
                     }
@@ -236,6 +291,9 @@ pub fn scan(store: &Store) -> Result<Report> {
         refs.len(),
         report.orphan_count
     );
+    let [image, audio, video, other] = by_type;
+    let [active, history, trash, cover, shared] = by_use;
+    report.summary.push_str(&format!("\n有效引用（去重字节）：图片 {image} · 音频 {audio} · 视频 {video} · 其他 {other}\n独占字节：当前 {active} · 历史 {history} · 回收站 {trash} · 封面或未知 {cover} · 跨区共享 {shared}"));
     Ok(report)
 }
 
@@ -283,6 +341,31 @@ mod tests {
     }
 
     #[test]
+    fn shared_revisions_and_duplicate_files_count_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path())?;
+        store.db.execute(
+            "INSERT INTO item(id,kind,title,tags,v) VALUES('x','prop','x','',2)",
+            [],
+        )?;
+        let hash = put(&store, b"a")?;
+        revision(&store, 1, &hash)?;
+        let image = json!({"sha256":hash,"size":1});
+        let manifest = json!({"schema":1,"files":{"a.PNG":image,"b.png":image,
+            "c.wav":{"sha256":put(&store,b"bc")?,"size":2},
+            "d.mp4":{"sha256":put(&store,b"def")?,"size":3}}});
+        store.db.execute(
+            "INSERT INTO revision VALUES('x',2,?)",
+            [manifest.to_string()],
+        )?;
+        let report = scan(&store)?;
+        assert!(report.summary.contains("图片 1 · 音频 2 · 视频 3"));
+        assert!(report.summary.contains("当前 5 · 历史 0"));
+        assert!(report.summary.contains("跨区共享 1"));
+        Ok(())
+    }
+
+    #[test]
     fn history_trash_and_covers_survive() -> Result<()> {
         fn check<T: Clone + Default + Send>() {}
         check::<Report>();
@@ -302,6 +385,8 @@ mod tests {
         let orphan = store.blob(&put(&store, b"free")?)?;
         let preview = scan(&store)?;
         assert_eq!(preview.orphan_count, 1);
+        assert!(preview.summary.contains("图片 2"));
+        assert!(preview.summary.contains("回收站 2"));
         assert!(preview.summary.contains("可清理 4 字节"));
         assert!(orphan.exists());
         let after = clean(&store, &preview)?;

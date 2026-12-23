@@ -1,7 +1,7 @@
-#[path = "postflight.rs"]
-mod postflight;
 #[path = "final_cut.rs"]
 mod final_cut;
+#[path = "postflight.rs"]
+mod postflight;
 use super::{commands::Command, tool_icons::ToolIcon as I, *};
 
 // Project name, license at the referenced revision, GitHub owner/repository.
@@ -266,8 +266,12 @@ impl Studio {
         submenu(ui, "导入", has_scene, |ui| self.import_controls(ui, true))?;
         submenu(ui, "导出", has_scene, |ui| {
             Command::Export.menu(self, ui)?;
-            if action(ui, true, "检测已导出视频…", "") { postflight::open(ui)?; }
-            if action(ui,has_scene,"成片检查（当前场景）…", "") { final_cut::open(ui,self)?; }
+            if action(ui, true, "检测已导出视频…", "") {
+                postflight::open(ui)?;
+            }
+            if action(ui, has_scene, "成片检查（当前场景）…", "") {
+                final_cut::open(ui, self)?;
+            }
             if action(ui, has_scene, "视频叠加层…", "") {
                 self.video_overlay_draft = Some(self.doc.p["meta"]["aaVideo"].clone());
             }
@@ -503,6 +507,9 @@ impl Studio {
                 ui.label("通过“窗口 → 工作区”切换、保存或重置布局。");
             });
             ui.separator();
+            if aligned_action(ui, "性能诊断与视频代理缓存…") {
+                self.performance.open();
+            }
             if aligned_action(ui, "复制系统诊断信息") {
                 ui.ctx().copy_text(self.tools.diagnostics.clone());
                 self.status = "已复制系统诊断信息（不含工程路径和凭据）".into();
@@ -677,6 +684,13 @@ impl Studio {
             Command::Import.menu(self, ui)?;
         } else if pick(ui, "导入动画 / 视频 / 分层素材") {
             Command::Import.run(self)?;
+        }
+        if pick(ui, "FLA 元件库 / 帧选择器（含 ZIP）")
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("动画或图片包", &["fla", "zip"])
+                .pick_file()
+        {
+            self.pick_media(path);
         }
         if pick(ui, "导入 PNG 序列")
             && let Some(paths) = rfd::FileDialog::new()

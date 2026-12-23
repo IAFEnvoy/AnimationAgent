@@ -338,3 +338,52 @@ fn masked_nested_image_with_solid_matte_and_background() -> Result<()> {
     assert_eq!(frames[3][(6, 3)].0, [0, 0, 255, 255]);
     Ok(())
 }
+
+#[test]
+fn chained_mattes_apply_inner_inversion_before_outer_alpha() -> Result<()> {
+    let mut anim = animation("", "a.png");
+    let mut target = anim["layers"][0].take();
+    target["tt"] = json!(1);
+    let mut middle = target.clone();
+    middle["ind"] = json!(2);
+    middle["tt"] = json!(2);
+    anim["layers"] = json!([green_rect(), middle, target]);
+    let frames = composite_frames(&anim)?;
+    assert_eq!([0, 1, 2].map(|x| frames[0][(x, 2)][3]), [0, 0, 255]);
+    assert_eq!(frames[1][(4, 2)][3], 255);
+    anim["layers"][0]["tt"] = json!(1);
+    anim["layers"][0]["tp"] = json!(1);
+    assert!(composite_frames(&anim).is_err());
+    Ok(())
+}
+
+#[test]
+fn animated_fill_shadow_blur_and_compatibility_notes() -> Result<()> {
+    let mut anim = animation("", "a.png");
+    anim["layers"][0]["ef"] = json!([
+ {"ty":21,"ef":[{"mn":"ADBE Fill-0002","v":{"a":1,"k":[{"t":0,"s":[0,1,0,1]},{"t":1,"s":[0,0,1,1]}]}},{"mn":"ADBE Fill-0005","v":{"k":0.5}}]},
+ {"ty":25,"ef":[{"v":{"k":[1,0,0,1]}},{"v":{"k":255}},{"v":{"k":90}},{"v":{"k":2}},{"v":{"k":0}}]},
+ {"ty":29,"en":0,"ef":[{"v":{"k":8}}]}, {"ty":999,"mn":"Other"},{"ty":999,"mn":"Other"}]);
+    let frames = composite_frames(&anim)?;
+    assert_eq!(frames[0][(1, 2)].0, [0, 255, 0, 128]);
+    assert_eq!(frames[1][(4, 2)].0, [0, 0, 255, 128]);
+    assert_eq!(frames[0][(3, 2)].0, [255, 0, 0, 128]);
+    let mut batch = Batch::default();
+    batch.dot_lottie(
+        "test".into(),
+        &archive(&[
+            ("a/test.json", &serde_json::to_vec(&anim)?),
+            ("i/a.png", &png()?),
+        ])?,
+    )?;
+    assert_eq!(
+        batch.notices.iter().filter(|s| s.contains("Other")).count(),
+        1
+    );
+    anim["layers"][0]["ef"] = json!([{"ty":20,"ef":[{"v":{"k":[0,1,0]}},{"v":{"k":[0,1,0]}}]},{"ty":29,"ef":[{"v":{"k":2}}]}]);
+    let frames = composite_frames(&anim)?;
+    let pixel = frames[0][(3, 2)];
+    assert!(pixel[3] > 0 && pixel[3] < 255);
+    assert_eq!(pixel[1], 255);
+    Ok(())
+}

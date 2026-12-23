@@ -16,7 +16,10 @@ pub(in crate::desktop) struct Panel {
     pub(in crate::desktop) error: String,
     filter: String,
     query: String,
-    page: usize,
+    total: Option<(String, usize)>,
+    first: usize,
+    oldest: i64,
+    reclaim: Option<catalog::reclaim::Preview>,
     covers: std::collections::BTreeMap<String, PathBuf>,
     cache: Option<(String, Vec<V>)>,
     comparison: Option<String>,
@@ -27,6 +30,8 @@ pub(in crate::desktop) struct Panel {
 }
 enum Done {
     Migrated,
+    Reclaim(catalog::reclaim::Preview),
+    Reclaimed,
     Health(catalog::health::Report),
     Plan(Plan),
     Saved,
@@ -55,7 +60,9 @@ impl Panel {
     }
     fn reset(&mut self) {
         self.cache = None;
-        self.page = 0;
+        self.total = None;
+        self.reclaim = None;
+        self.covers.clear();
         self.health = None;
         self.updates.clear();
         self.selected = None;
@@ -132,122 +139,179 @@ impl Panel {
         {
             self.reset()
         }
-        let filter = if templates { "project" } else { &self.filter };
-        let token = format!("{filter}:{}:{}", self.page, self.query);
-        if self.cache.as_ref().is_none_or(|(s, _)| s != &token) {
-            let store = Store::current()?;
-            let rows = store.list(self.query.trim(), filter, self.page * 50)?;
-            self.covers = store.covers(&rows)?;
+        let filter = if templates {
+            "project".to_owned()
+        } else {
+            self.filter.clone()
+        };
+        let token = format!("{filter}:{}", self.query);
+        if self.total.as_ref().is_none_or(|(s, _)| s != &token) {
+            let db = Store::current()?;
             self.source = catalog::location()?;
-            self.cache = Some((token, rows));
+            self.total = Some((token.clone(), db.count(self.query.trim(), &filter)?));
+            self.cache = None;
         }
-        let rows = self.cache.as_ref().unwrap().1.clone();
-        if rows.is_empty() {
-            ui.weak("暂无条目。可从本工程收录素材或保存工程模板。");
-        }
-        for row in &rows {
-            let id = st(row, "id");
-            let kind = st(row, "kind");
-            let label =
-                FIELDS
-                    .iter()
-                    .find(|f| f.0 == kind)
-                    .map(|f| f.1)
-                    .unwrap_or(if kind == "actors" {
-                        "人物"
-                    } else {
-                        "工程模板"
-                    });
-            ui.push_id(id, |ui| -> Result<()> {
-                ui.horizontal_wrapped(|ui| -> Result<()> {
-                    if self.filter == "trash" && !templates {
-                        if ui.small_button("恢复").clicked() {
-                            Store::current()?.flag(id, "trash")?;
-                            self.reset()
-                        }
-                        ui.label(st(row, "title"));
-                        return Ok(());
-                    }
-                    if ui
-                        .selectable_label(
-                            row["favorite"] == true,
-                            if row["favorite"] == true {
-                                "★"
-                            } else {
-                                "☆"
-                            },
-                        )
-                        .on_hover_text("收藏")
-                        .clicked()
-                    {
-                        Store::current()?.flag(id, "favorite")?;
-                        self.cache = None;
-                    }
-                    if let Some(path) = self.covers.get(id) {
-                        let rect = e::Rect::from_min_size(ui.cursor().min, vec2(34., 34.));
-                        if ui.is_rect_visible(rect) {
-                            pictures::file_thumbnail(ui, path, 34.)
-                        } else {
-                            ui.allocate_space(rect.size());
-                        }
-                    }
-                    let draggable = !templates && !matches!(kind, "project" | "sounds" | "musics");
-                    let mut button = e::Button::new(format!(
-                        "{} · {}  v{}",
-                        label,
-                        st(row, "title"),
-                        row["version"]
-                    ));
-                    if draggable {
-                        button = button.sense(Sense::click_and_drag());
-                    }
-                    let r = ui.add(button).on_hover_text(st(row, "tags"));
-                    if draggable {
-                        if r.drag_started_by(e::PointerButton::Primary) {
-                            r.dnd_set_drag_payload(LibraryDrag {
-                                row: row.clone(),
-                                source: self.source.clone(),
-                            });
-                        }
-                        let _ = r.clone().on_hover_text("拖到舞台指定位置，或双击直接插入");
-                    }
-                    if r.clicked() || r.double_clicked() {
-                        let v = row["version"].as_i64().unwrap();
-                        let m = Store::current()?.get(id, v)?;
-                        if r.double_clicked() && kind != "project" {
-                            self.quick = Some((row.clone(), m));
-                            self.selected = None;
-                        } else {
-                            self.comparison = None;
-                            self.updates.clear();
-                            self.selected = Some((row.clone(), v, m));
-                        }
-                    }
-                    Ok(())
-                })
-                .inner
-            })
-            .inner?;
-        }
+        let total = self.total.as_ref().unwrap().1;
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.page > 0, e::Button::new("上一页"))
-                .clicked()
-            {
-                self.page -= 1
-            }
-            ui.label(format!("{}", self.page + 1));
-            if ui
-                .add_enabled(rows.len() == 50, e::Button::new("下一页"))
-                .clicked()
-            {
-                self.page += 1
-            }
-            if ui.button("刷新").clicked() {
-                self.reset()
+            ui.weak(format!("{total} 条"));
+            if ui.small_button("刷新").clicked() {
+                self.reset();
             }
         });
-        Ok(())
+        if self.total.is_none() {
+            return Ok(());
+        }
+        if total == 0 {
+            ui.weak("暂无条目。可从本工程收录素材或保存工程模板。");
+            return Ok(());
+        }
+        let height = ui.available_height().clamp(120., 1200.);
+        e::ScrollArea::vertical()
+            .id_salt(("catalog-rows", &token, &self.source.clone()))
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show_rows(ui, 38., total, |ui, range| -> Result<()> {
+                if range.is_empty() {
+                    return Ok(());
+                }
+                // Keep one bounded read-ahead window, not the entire catalog or its covers.
+                if self.cache.as_ref().is_none_or(|(key, rows)| {
+                    key != &token || range.start < self.first || range.end > self.first + rows.len()
+                }) {
+                    let db = Store::current()?;
+                    ensure!(self.source == catalog::location()?, "素材库已切换，请刷新");
+                    let first = range.start.saturating_sub(32);
+                    let rows = db.window(self.query.trim(), &filter, first, 128)?;
+                    if rows.len() != 128.min(total.saturating_sub(first)) {
+                        self.total = None;
+                        return Ok(());
+                    }
+                    self.covers = db.covers(&rows)?;
+                    self.first = first;
+                    self.cache = Some((token.clone(), rows));
+                }
+                let rows = self
+                    .cache
+                    .as_ref()
+                    .and_then(|(_, rows)| {
+                        rows.get(
+                            range.start.checked_sub(self.first)?
+                                ..range.end.checked_sub(self.first)?,
+                        )
+                    })
+                    .context("素材窗口已变化，请刷新")?
+                    .to_vec();
+                for row in &rows {
+                    let id = st(row, "id");
+                    let kind = st(row, "kind");
+                    let label = FIELDS.iter().find(|f| f.0 == kind).map(|f| f.1).unwrap_or(
+                        if kind == "actors" {
+                            "人物"
+                        } else {
+                            "工程模板"
+                        },
+                    );
+                    ui.push_id(id, |ui| -> Result<()> {
+                        ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), 38.),
+                            e::Layout::left_to_right(e::Align::Center),
+                            |ui| -> Result<()> {
+                                if self.filter == "trash" && !templates {
+                                    if ui.small_button("恢复").clicked() {
+                                        Store::current()?.flag(id, "trash")?;
+                                        self.reset()
+                                    }
+                                    if ui.small_button("永久删除…").clicked() {
+                                        self.preview_reclaim(id, true);
+                                    }
+                                    ui.add(e::Label::new(st(row, "title")).truncate());
+                                    return Ok(());
+                                }
+                                if ui
+                                    .selectable_label(
+                                        row["favorite"] == true,
+                                        if row["favorite"] == true {
+                                            "★"
+                                        } else {
+                                            "☆"
+                                        },
+                                    )
+                                    .on_hover_text("收藏")
+                                    .clicked()
+                                {
+                                    Store::current()?.flag(id, "favorite")?;
+                                    self.total = None;
+                                    self.cache = None;
+                                }
+                                if let Some(path) = self.covers.get(id) {
+                                    let rect =
+                                        e::Rect::from_min_size(ui.cursor().min, vec2(34., 34.));
+                                    if ui.is_rect_visible(rect) {
+                                        pictures::file_thumbnail(ui, path, 34.)
+                                    } else {
+                                        ui.allocate_space(rect.size());
+                                    }
+                                }
+                                let draggable =
+                                    !templates && !matches!(kind, "project" | "sounds" | "musics");
+                                let mut button = e::Button::new(format!(
+                                    "{} · {}  v{}",
+                                    label,
+                                    st(row, "title"),
+                                    row["version"]
+                                ));
+                                if draggable {
+                                    button = button.sense(Sense::click_and_drag());
+                                }
+                                let r = ui.add(button.truncate()).on_hover_text(format!(
+                                    "{}\n{}",
+                                    st(row, "title"),
+                                    st(row, "tags")
+                                ));
+                                if draggable {
+                                    if r.drag_started_by(e::PointerButton::Primary) {
+                                        r.dnd_set_drag_payload(LibraryDrag {
+                                            row: row.clone(),
+                                            source: self.source.clone(),
+                                        });
+                                    }
+                                    let _ =
+                                        r.clone().on_hover_text("拖到舞台指定位置，或双击直接插入");
+                                }
+                                if r.clicked() || r.double_clicked() {
+                                    let v = row["version"].as_i64().unwrap();
+                                    let db = Store::current()?;
+                                    let m = db.get(id, v)?;
+                                    self.oldest = db.oldest(id)?;
+                                    if r.double_clicked() && kind != "project" {
+                                        self.quick = Some((row.clone(), m));
+                                        self.selected = None;
+                                    } else {
+                                        self.comparison = None;
+                                        self.updates.clear();
+                                        self.selected = Some((row.clone(), v, m));
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .inner
+                    })
+                    .inner?;
+                }
+                Ok(())
+            })
+            .inner
+    }
+    fn preview_reclaim(&mut self, id: &str, trash: bool) {
+        let id = id.to_owned();
+        let root = self.source.clone();
+        self.start(move || {
+            ensure!(root == catalog::location()?, "素材库已切换，请刷新");
+            Ok(Done::Reclaim(
+                Store::current()?.preview_reclaim(&id, trash)?,
+            ))
+        });
     }
     fn load(&mut self, row: &V, m: V, target: Option<PathBuf>) -> Result<()> {
         let id = st(row, "id").to_owned();
@@ -280,9 +344,26 @@ impl Studio {
     }
     pub(in crate::desktop) fn personal_controls(&mut self, ui: &mut Ui) -> Result<bool> {
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.personal.active, false, "本工程");
-            ui.selectable_value(&mut self.personal.active, true, "我的素材库");
+            for (personal, label) in [(false, "本工程"), (true, "我的素材库")] {
+                if ui
+                    .selectable_label(
+                        !self.mounts.active && self.personal.active == personal,
+                        label,
+                    )
+                    .clicked()
+                {
+                    self.mounts.active = false;
+                    self.personal.active = personal;
+                }
+            }
+            if ui.selectable_label(self.mounts.active, "元件库").clicked() {
+                self.mounts.active = true;
+            }
         });
+        if self.mounts.active {
+            self.mount_panel(ui)?;
+            return Ok(true);
+        }
         if self.personal.job.is_some() {
             ui.spinner();
             return Ok(true);
@@ -404,7 +485,13 @@ impl Studio {
                 .join()
                 .map_err(|_| anyhow::anyhow!("任务异常结束"))??;
             self.personal.cache = None;
+            self.personal.total = None;
             match done {
+                Done::Reclaim(preview) => self.personal.reclaim = Some(preview),
+                Done::Reclaimed => {
+                    self.personal.reset();
+                    self.status = "版本已回收。请运行健康检查，复核后再清理孤立文件。".into();
+                }
                 Done::Health(report) => self.personal.health = Some(report),
                 Done::Migrated => {
                     self.personal.reset();
@@ -488,6 +575,30 @@ impl Studio {
                 self.personal.migration = None;
             }
         }
+        if let Some(preview) = &self.personal.reclaim {
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = e::Modal::new(e::Id::unique("library-reclaim-confirm")).show(ctx, |ui| {
+                ui.set_max_width(460.);
+                ui.heading("回收预览 · 不可撤销");
+                ui.label(&preview.summary);
+                ui.weak("本次仅删除版本记录。释放文件空间需另行执行健康检查并确认清理。 ");
+                ui.horizontal(|ui| {
+                    cancel = ui.button("取消").clicked();
+                    confirm = ui.button("确认永久删除上述版本").clicked();
+                });
+            });
+            if cancel || modal.should_close() {
+                self.personal.reclaim = None;
+            } else if confirm {
+                let preview = self.personal.reclaim.take().unwrap();
+                self.personal.start(move || {
+                    Store::current()?.reclaim(preview)?;
+                    Ok(Done::Reclaimed)
+                });
+            }
+            return Ok(());
+        }
         if let Some(report) = &self.personal.health {
             let mut open = true;
             let mut clean = false;
@@ -566,7 +677,8 @@ impl Studio {
             let id = st(&row, "id");
             let kind = st(&row, "kind");
             let latest = row["version"].as_i64().unwrap();
-            e::Window::new("素材版本").vscroll(true)
+            e::Window::new("素材版本")
+                .vscroll(true)
                 .open(&mut open)
                 .show(ctx, |ui| -> Result<()> {
                     details(ui, &m);
@@ -574,7 +686,7 @@ impl Studio {
                     if ui
                         .add(
                             e::DragValue::new(&mut version)
-                                .range(1..=latest)
+                                .range(self.personal.oldest..=latest)
                                 .prefix("版本 v"),
                         )
                         .changed()
@@ -585,14 +697,19 @@ impl Studio {
                             Some((row.clone(), version, Store::current()?.get(id, version)?));
                         return Ok(());
                     }
-                    if latest > 1 {
+                    if latest > self.personal.oldest {
+                        if ui.button("回收历史版本…").clicked() {
+                            self.personal.preview_reclaim(id, false);
+                        }
                         let other = if v == latest { v - 1 } else { latest };
                         if ui.button(format!("对比 v{other} → v{v}")).clicked() {
                             let prev = Store::current()?.get(id, other)?;
                             self.personal.comparison = Some(catalog::changes(&prev, &m));
                         }
                     }
-                    if let Some(summary) = &self.personal.comparison {ui.label(summary); }
+                    if let Some(summary) = &self.personal.comparison {
+                        ui.label(summary);
+                    }
                     if kind == "project" {
                         if ui.button("选择新工程路径…").clicked()
                             && let Some(p) =
@@ -603,22 +720,36 @@ impl Studio {
                     } else {
                         if ui.button("检查本工程可更新的副本").clicked() {
                             self.personal.updates = catalog::update::targets(&self.doc.p, &m);
-                            self.personal.comparison = self.personal.updates.is_empty().then(||
-                                "没有可替换的其他版本，旧素材不会按名称自动匹配。".into());
+                            self.personal.comparison =
+                                self.personal.updates.is_empty().then(|| {
+                                    "没有可替换的其他版本，旧素材不会按名称自动匹配。".into()
+                                });
                         }
                         let mut selected = None;
-                        for (i,t) in self.personal.updates.iter().enumerate() {
+                        for (i, t) in self.personal.updates.iter_mut().enumerate() {
                             ui.push_id(i, |ui| {
                                 ui.separator();
                                 ui.label(&t.summary);
-                                ui.weak("保留定义 ID，替换匹配的素材。已展开的舞台图层不重建，旧依赖不删除。");
-                                let label = if t.conflicts>0 { "确认覆盖本地改动并更新" } else { "更新这个副本" };
-                                if ui.button(label).clicked() { selected=Some(t.clone()); }
+                                ui.weak("保留定义 ID、旧依赖、舞台位置和动作，不重建图层结构。");
+                                if t.can_merge {
+                                    ui.checkbox(
+                                        &mut t.merge_layers,
+                                        "同时合并未在舞台修改的图层属性",
+                                    );
+                                }
+                                let label = if t.conflicts > 0 {
+                                    "确认覆盖本地改动并更新"
+                                } else {
+                                    "更新这个副本"
+                                };
+                                if ui.button(label).clicked() {
+                                    selected = Some(t.clone());
+                                }
                             });
                         }
                         if let Some(target) = selected {
-                            self.apply_personal(&row,m.clone(),false,Some(target),None)?;
-                            return Ok(())
+                            self.apply_personal(&row, m.clone(), false, Some(target), None)?;
+                            return Ok(());
                         }
                         if ui.button("仅导入").clicked() {
                             self.import_personal(&row, m.clone(), false)?;
@@ -681,7 +812,11 @@ fn details(ui: &mut Ui, m: &V) {
         ui.label("清单损坏");
         return;
     };
-    let bytes: u64 = files.values().filter_map(|v| v["size"].as_u64()).sum();
+    let bytes: u128 = files
+        .values()
+        .filter_map(|v| v["size"].as_u64())
+        .map(u128::from)
+        .sum();
     ui.label(format!(
         "{} 项素材 · {} 个文件 · {:.2} MiB",
         arr(&m["data"], "entries").len(),

@@ -514,7 +514,7 @@ impl Contract {
     pub fn version(self) -> u32 {
         match self {
             Self::Material => 1,
-            Self::MaterialGroup => 2,
+            Self::MaterialGroup => crate::source_index::MATERIAL_GROUP_DTO_VERSION,
             _ => DTO_VERSION,
         }
     }

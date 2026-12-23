@@ -116,11 +116,25 @@ impl Builder<'_> {
         let first = keys[0];
         let end = keys.last().unwrap().end;
         let ms = total as f32 * 1000. / self.stage.fps;
-        let pivot = child(first.el, "transformationPoint")
-            .and_then(|n| child(n, "Point"))
-            .map_or([-center[0], -center[1]], |p| {
-                [num(p, "x", 0.) - center[0], num(p, "y", 0.) - center[1]]
-            });
+        let origin = |el| {
+            child(el, "transformationPoint")
+                .and_then(|n| child(n, "Point"))
+                .map_or([-center[0], -center[1]], |p| {
+                    [num(p, "x", 0.) - center[0], num(p, "y", 0.) - center[1]]
+                })
+        };
+        let grade = appearance::grade(first.el);
+        let grade_changes = keys
+            .iter()
+            .skip(1)
+            .any(|k| appearance::grade(k.el) != grade);
+        let color = appearance::ColorMap::read(first.el);
+        let tint = keys
+            .iter()
+            .skip(1)
+            .any(|k| appearance::ColorMap::read(k.el) != color);
+        let pivot = origin(first.el);
+        let changing = keys.iter().any(|k| origin(k.el) != pivot);
         let base = pose(first, center, pivot);
         o.as_object_mut()
             .unwrap()
@@ -129,7 +143,22 @@ impl Builder<'_> {
         let mut points = vec![];
         let mut last_angle = None;
         for (i, key) in keys.iter().enumerate() {
+            let pivot = origin(key.el);
             let mut v = pose(*key, center, pivot);
+            if grade_changes {
+                v["aaXflGrade"] = json!(appearance::grade(key.el));
+            }
+            if tint {
+                v["aaXflColor"] = appearance::ColorMap::read(key.el).params();
+            }
+            if changing {
+                v["aaXflPivot"] = json!(pivot);
+            }
+            // Aff::local uses the base mirror for pivot translation throughout a track.
+            if v["flipX"] != o["flipX"] {
+                let delta = if v["flipX"] == true { -2. } else { 2. };
+                v["x"] = json!(n(&v, "x", 0.) + delta * pivot[0]);
+            }
             let mut angle = n(&v, "rotation", 0.);
             if let Some(prev) = last_angle {
                 let prev: f32 = prev;
@@ -208,9 +237,10 @@ impl Builder<'_> {
                     && let Some(mut paths) = shape::guide(
                         key,
                         key.matrix.xy(center[0] + pivot[0], center[1] + pivot[1]),
-                        keys[i + 1]
-                            .matrix
-                            .xy(center[0] + pivot[0], center[1] + pivot[1]),
+                        keys[i + 1].matrix.xy(
+                            center[0] + origin(keys[i + 1].el)[0],
+                            center[1] + origin(keys[i + 1].el)[1],
+                        ),
                     )
                 {
                     self.spend(paths.iter().map(|p| arr(p, "points").len()).sum())?;

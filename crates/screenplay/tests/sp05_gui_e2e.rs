@@ -453,7 +453,7 @@ fn answer_for(body: &V, policy: &MockPolicy, prior_audits: usize) -> Option<(Str
             "unresolved": [],
             "evidence": [quote]
         }).to_string()
-    } else if system.contains("当前输出契约：source.group v2") {
+    } else if system.contains("当前输出契约：source.group v1") {
         let cards = input["children"].as_array().cloned().unwrap_or_default();
         let summary = cards.iter().filter_map(|card| card["content"]["summary"].as_str()).take(3).collect::<Vec<_>>().join("；");
         let level = input["level"].as_u64().unwrap_or(1);
@@ -471,7 +471,7 @@ fn answer_for(body: &V, policy: &MockPolicy, prior_audits: usize) -> Option<(Str
             format!("阶段摘要：{summary}")
         };
         json!({
-            "version": 2, "groupId": input["groupId"], "childIds": input["childIds"],
+            "version": 1, "groupId": input["groupId"], "childIds": input["childIds"],
             "summary": summary,
             "keyPoints": ["林夏在旧仓库检查玉佩", "周沉记录线索并保留秘密", "雨夜悬疑主线推进"],
             "characters": ["林夏", "周沉"], "characterChanges": [], "locations": ["旧仓库"],
@@ -578,7 +578,7 @@ fn answer_for(body: &V, policy: &MockPolicy, prior_audits: usize) -> Option<(Str
     } else {
         return None;
     };
-    let kind = if system.contains("source.material v1") { "material" } else if system.contains("source.group v2") { "group" } else { "workflow" };
+    let kind = if system.contains("source.material v1") { "material" } else if system.contains("source.group v1") { "group" } else { "workflow" };
     let mut answer = answer;
     // The description path has the same useful shape but different fact
     // authority: never use `source` origin or evidence offsets for it.

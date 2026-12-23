@@ -2,6 +2,14 @@
 param([Parameter(Mandatory)][string]$Installer, [string]$ScriptFixture, [switch]$Serial)
 $ErrorActionPreference='Stop'
 $Installer=(Resolve-Path -LiteralPath $Installer).Path
+if (Test-Path -LiteralPath "$Installer.sha256") {
+    $checks = @(Get-Content -LiteralPath "$Installer.sha256")
+    $index = 0
+    foreach ($file in $Installer,"$Installer.files.json") {
+        $expected = (Get-FileHash -LiteralPath $file).Hash + '  ' + [IO.Path]::GetFileName($file)
+        if ($checks.Count -ne 2 -or $checks[$index++] -ne $expected) { throw "发行文件校验失败 $file" }
+    }
+}
 $manifest=Get-Content -Raw -LiteralPath "$Installer.files.json" | ConvertFrom-Json
 $work=Join-Path ([IO.Path]::GetFullPath([IO.Path]::GetTempPath())) ('aa-test-'+[guid]::NewGuid())
 $dest=Join-Path $work '安装 test'
@@ -15,10 +23,11 @@ $smoke=$env:ANIMATION_AGENT_SMOKE
 $originalPath=$env:Path
 try {
     Invoke-CheckedProcess $Installer "/S /NOINTEGRATION /D=$dest"
-    foreach ($item in $manifest) {
-        $path=Join-Path $dest $item.path
-        if ((Get-FileHash -LiteralPath $path).Hash -ne $item.sha256) { throw "文件校验失败 $path" }
-    }
+    $edition = if ([IO.Path]::GetFileName($Installer) -match '-x64-lite-') { 'Lite' } else { 'Full' }
+    $auditFlags = @()
+    if (Test-Path -LiteralPath "$dest/licenses/FFmpeg-LICENSE.txt") { $auditFlags += '--custom-media' }
+    python -B "$PSScriptRoot/audit-release.py" $dest --edition $edition --manifest "$Installer.files.json" @auditFlags
+    if ($LASTEXITCODE) { throw '安装目录审计失败' }
     if ([IO.Path]::GetFileName($Installer) -match '-x64-lite-') {
         if ((Test-Path -LiteralPath "$dest/fonts") -or (Get-ChildItem -LiteralPath "$dest/licenses" -Filter '*-LICENSE-OFL-1.1.txt')) {
             throw '精简版不应携带字体或字体许可'
@@ -183,7 +192,7 @@ try {
 "episodes":[{"id":"ep","scenes":[{"id":"s","script":[{"type":"action","duration":200}],
 "setup":{"camera":{"x":0,"y":0,"width":64,"height":64},"objects":[
 {"type":"prop","id":"p","color":"#ff0000","width":64,"height":64,"animations":{"a":{"tracks":[
-{"trackType":"effect","effectParams":{"type":"aa_plugin","pluginId":"org.animationagent.example.sepia","pluginVersion":"1.0.0","api":1,"digest":"$digest","values":{"amount":1}}}
+{"trackType":"effect","effectParams":{"type":"aa_plugin","pluginId":"org.animationagent.example.sepia","pluginVersion":"1.0.0","api":1,"profile":"basic","digest":"$digest","values":{"amount":1}}}
 ]}},"initialAnimations":[{"name":"a"}]}]}}]}]}
 "@ | Set-Content -Encoding utf8 -LiteralPath $project
     $native=Join-Path $work 'plugin.aaproj'

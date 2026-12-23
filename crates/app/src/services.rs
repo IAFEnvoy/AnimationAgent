@@ -33,8 +33,7 @@ pub fn project(op: u32, input: &[u8], sink: &mut Sink<'_>) -> Result<()> {
     }
 }
 pub fn import(op: u32, input: &[u8], sink: &mut Sink<'_>) -> Result<()> {
-    ensure!(op == 0, "未知导入请求");
-    crate::project::imports::Batch::dispatch(input, sink)
+    crate::project::imports::Batch::dispatch(op, input, sink)
 }
 pub fn agent(op: u32, input: &[u8], sink: &mut Sink<'_>) -> Result<()> {
     if op == 1 {

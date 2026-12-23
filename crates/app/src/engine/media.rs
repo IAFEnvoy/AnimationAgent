@@ -183,6 +183,7 @@ pub struct Mix(
     Vec<Clip>,
     std::collections::HashMap<PathBuf, (Arc<[f32]>, f64)>,
     BgmEnvelope,
+    Vec<animate_audio::Automation>,
 );
 impl Mix {
     fn add(
@@ -259,8 +260,10 @@ impl Mix {
             }
             let x = t - clip.start + clip.offset;
             // Video loops follow the picture; Animate repeats its trimmed source window.
+            let automation = self.3.get(index);
             let position = clip.video_period.map_or(x, |period| {
-                (t - clip.start).rem_euclid(period) + clip.offset
+                (t - clip.start + automation.map_or(0., |a| a.phase)).rem_euclid(period)
+                    + clip.offset
             });
             // Mirror stereo frame indices, not samples. A short audio track leaves
             // silence at the front of each reversed picture window, without padding PCM.
@@ -291,8 +294,9 @@ impl Mix {
             if clip.fade_out > 0. {
                 gain *= ((clip.end - t) / clip.fade_out).min(1.) as f32
             }
+            let stereo = automation.map_or([1.; 2], |a| a.gain(position));
             for (i, channel) in out.iter_mut().enumerate() {
-                *channel += clip.samples[idx + i] * gain;
+                *channel += clip.samples[idx + i] * gain * stereo[i];
             }
         }
         out.map(|x| x.clamp(-1., 1.))

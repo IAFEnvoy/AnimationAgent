@@ -9,14 +9,14 @@ pub(super) fn library_key(name: &str) -> Cow<'_, str> {
         Cow::Borrowed(name)
     }
 }
-fn take(data: impl Read, budget: &mut usize) -> Result<Vec<u8>> {
+pub(super) fn take(data: impl Read, budget: &mut usize) -> Result<Vec<u8>> {
     let mut v = vec![];
     data.take(*budget as u64 + 1).read_to_end(&mut v)?;
     ensure!(v.len() <= *budget, "解压总量超过 256 MiB");
     *budget -= v.len();
     Ok(v)
 }
-fn path(name: &str) -> Result<()> {
+pub(super) fn path(name: &str) -> Result<()> {
     ensure!(
         !name.contains([':', '\\'])
             && !name
@@ -26,12 +26,12 @@ fn path(name: &str) -> Result<()> {
     );
     Ok(())
 }
-fn parse(bytes: &[u8]) -> Result<roxmltree::Document<'_>> {
-    ensure!(bytes.len() <= 16 * MB, "XML 过大");
+pub(super) fn parse(bytes: &[u8]) -> Result<roxmltree::Document<'_>> {
+    ensure!(bytes.len() <= 40 * MB, "XML 过大");
     Ok(roxmltree::Document::parse_with_options(
         std::str::from_utf8(bytes)?,
         roxmltree::ParsingOptions {
-            nodes_limit: 200000,
+            nodes_limit: 650000,
             ..Default::default()
         },
     )?)
@@ -135,12 +135,25 @@ impl Batch {
             .filter(|x| x.has_tag_name("Include"))
             .take(4097)
         {
+            ensure!(library.len() + missing_symbols.count < 4096, "元件声明过多");
             let href = inc.attribute("href").context("缺少元件路径")?;
             let Some(xml) = fetch(&format!("LIBRARY/{href}"))? else {
                 missing_symbols.record(href);
                 continue;
             };
-            let sym = parse(&xml)?;
+            library.push((href, xml));
+        }
+        // Retain one parsed definition per entry for both the asset index and scene lowering.
+        let mut symbols = Vec::with_capacity(library.len());
+        let mut nodes_left = 2_000_000usize;
+        for &(href, ref xml) in &library {
+            let parsed = parse(xml)?;
+            nodes_left = nodes_left
+                .checked_sub(parsed.descendants().count())
+                .context("元件库 XML 节点总量超限")?;
+            symbols.push(parsed);
+            let sym = symbols.last().unwrap();
+
             let refs = sym
                 .descendants()
                 .filter_map(|t| {
@@ -158,7 +171,7 @@ impl Batch {
                     .entry(library_key(refs[0]).into_owned())
                     .or_default()
                     .push(sym.root_element().attribute("name").unwrap_or(href).into());
-            } else if let Some(frames) = bitmap_timeline(&sym, fps) {
+            } else if let Some(frames) = bitmap_timeline(sym, fps) {
                 clips.push((
                     sym.root_element()
                         .attribute("name")
@@ -169,7 +182,6 @@ impl Batch {
             } else {
                 complex.record(sym.root_element().attribute("name").unwrap_or(href));
             }
-            library.push(xml);
         }
         let start = self.items.len();
         for bitmap in doc
@@ -221,10 +233,6 @@ impl Batch {
                 incomplete.record(&name);
             }
         }
-        let symbols = library
-            .iter()
-            .map(|data| parse(data))
-            .collect::<Result<Vec<_>>>()?;
         let stage_start = self.stages.len();
         let note_start = self.notices.len();
         match stage::build(&doc, &symbols, &lookup, fps) {
@@ -281,7 +289,10 @@ impl Batch {
         Ok(())
     }
 }
-fn bitmap_timeline(sym: &roxmltree::Document<'_>, fps: f32) -> Option<Vec<(String, f32)>> {
+pub(super) fn bitmap_timeline(
+    sym: &roxmltree::Document<'_>,
+    fps: f32,
+) -> Option<Vec<(String, f32)>> {
     if sym
         .descendants()
         .filter(|n| n.has_tag_name("DOMLayer"))

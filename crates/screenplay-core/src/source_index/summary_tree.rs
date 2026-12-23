@@ -9,10 +9,10 @@ use super::summary::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-pub const SUMMARY_NODE_ID_DOMAIN: &str = "AnimationAgentSummaryNodeIdV2";
-pub const SUMMARY_CHILD_HASH_DOMAIN: &str = "AnimationAgentSummaryChildrenV2";
-pub const SUMMARY_CACHE_DOMAIN: &str = "AnimationAgentSummaryCacheV2";
-pub const SUMMARY_SOURCE_DOMAIN: &str = "AnimationAgentSummarySourcesV2";
+pub const SUMMARY_NODE_ID_DOMAIN: &str = "AnimationAgentSummaryNodeIdV1";
+pub const SUMMARY_CHILD_HASH_DOMAIN: &str = "AnimationAgentSummaryChildrenV1";
+pub const SUMMARY_CACHE_DOMAIN: &str = "AnimationAgentSummaryCacheV1";
+pub const SUMMARY_SOURCE_DOMAIN: &str = "AnimationAgentSummarySourcesV1";
 
 /// A summary node's identity is a deterministic function of its level and its
 /// ordered direct children. A changed child keeps the membership identity but

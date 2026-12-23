@@ -85,8 +85,85 @@ pub(super) struct State<'a> {
     pub error: Option<&'a str>,
 }
 
+// Inventory only: never run an external executable or load a model during startup.
+struct Inventory {
+    summary: String,
+    warning: Option<String>,
+}
+impl Inventory {
+    fn check(dir: &Path, ffmpeg: Option<&Path>) -> Self {
+        let mut warnings = Vec::new();
+        let encoder = match ffmpeg {
+            Some(path) if path.parent() == Some(dir.join("tools").as_path()) => "随附",
+            Some(_) => "系统 PATH",
+            None => {
+                warnings.push("未找到 FFmpeg，视频功能受限。请修复安装或配置 PATH 后重启。");
+                "缺失"
+            }
+        };
+        let fonts = ["LXGWWenKai", "MaShanZheng", "ZCOOLQingKeHuangYou"]
+            .iter()
+            .filter(|name| dir.join(format!("fonts/{name}-Regular.ttf")).is_file())
+            .count();
+        if fonts != 3 && dir.join("fonts").is_dir() {
+            warnings.push("随附字体不完整，缺失字体将回退。可重新安装完整版。");
+        }
+        // ai::catalog falls back to the embedded catalog without models.json.
+        let inference = match (
+            dir.join("infer.exe").is_file(),
+            dir.join("onnxruntime.dll").is_file(),
+        ) {
+            (true, true) => "组件齐全（未加载模型）",
+            (false, false) => "未安装",
+            (true, false) => {
+                warnings.push("本地推理缺少 onnxruntime.dll，请修复安装。在线服务不受影响。");
+                "缺少 onnxruntime.dll"
+            }
+            (false, true) => {
+                warnings.push("本地推理缺少 infer.exe，请修复安装。在线服务不受影响。");
+                "缺少 infer.exe"
+            }
+        };
+        Self {
+            summary: format!(
+                "FFmpeg：{encoder}（仅检查文件）\n随附字体：{fonts}/3（精简版使用系统字体）\n本地推理：{inference}"
+            ),
+            warning: (!warnings.is_empty()).then(|| warnings.join("\n")),
+        }
+    }
+}
+
+#[test]
+fn inference_inventory_accepts_embedded_catalog_and_reports_missing_binaries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let check = || Inventory::check(root, Some(Path::new("ffmpeg.exe")));
+    std::fs::write(root.join("infer.exe"), [])?;
+    assert!(check().warning.unwrap().contains("onnxruntime.dll"));
+    std::fs::write(root.join("onnxruntime.dll"), [])?;
+    assert!(check().warning.is_none() && check().summary.contains("组件齐全"));
+    std::fs::write(root.join("models.json"), "[]")?;
+    assert!(check().warning.is_none());
+    std::fs::remove_file(root.join("infer.exe"))?;
+    assert!(check().warning.unwrap().contains("infer.exe"));
+    Ok(())
+}
+
+#[test]
+fn optional_fonts_and_path_encoder_are_valid_on_lite() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let system = root.join("bin/ffmpeg.exe");
+    let lite = Inventory::check(root, Some(&system));
+    assert!(lite.warning.is_none() && lite.summary.contains("系统 PATH"));
+    std::fs::create_dir(root.join("fonts"))?;
+    let broken = Inventory::check(root, None).warning.unwrap();
+    assert!(broken.contains("FFmpeg") && broken.contains("字体"));
+    Ok(())
+}
+
 enum Loaded {
-    Config(Box<chat::Chat>),
+    Config(Box<chat::Chat>, Option<Inventory>),
     Pack(bool),
     Extracted(PathBuf),
     Document(Box<Document>),
@@ -136,7 +213,16 @@ impl Startup {
             self.launch(Phase::Configuration, || {
                 let mut chat = Box::<chat::Chat>::default();
                 chat.init();
-                Ok(Loaded::Config(chat))
+                let inventory = std::env::current_exe().ok().and_then(|path| {
+                    let dir = path.parent()?;
+                    Some(Inventory::check(
+                        dir,
+                        crate::engine::media::video_audio_executable()
+                            .ok()
+                            .as_deref(),
+                    ))
+                });
+                Ok(Loaded::Config(chat, inventory))
             })?;
         } else if let Some(path) = self.path.clone() {
             if path
@@ -174,7 +260,15 @@ impl Startup {
             .join()
             .map_err(|_| anyhow::anyhow!("启动线程异常结束"))??;
         match result {
-            Loaded::Config(chat) => {
+            Loaded::Config(chat, inventory) => {
+                if let Some(check) = inventory {
+                    app.tools
+                        .diagnostics
+                        .push_str(&format!("\n{}", check.summary));
+                    if let Some(warning) = check.warning {
+                        app.notices.error(&warning);
+                    }
+                }
                 app.chat = *chat;
                 self.configured = true;
                 app.timings.mark("config_ready");

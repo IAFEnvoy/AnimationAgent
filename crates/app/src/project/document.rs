@@ -104,7 +104,7 @@ fn validate_import_candidate(project: &V) -> Result<()> {
     ensure!(
         project["meta"]["version"]
             .as_str()
-            .is_some_and(|version| version.starts_with("2.")),
+            .is_some_and(|version| version == "1.0.0" || version.starts_with("2.")),
         "候选工程版本无效"
     );
     let episodes = project["episodes"].as_array().context("候选工程缺少 episodes")?;

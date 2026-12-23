@@ -29,6 +29,19 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
 3. 核对 `changes`、`quality` 和 `truncated`。轨道编辑对应 `preview_track_edits`。将重要变化告诉用户，未经授权不要写入。确认后用相同参数调用 `apply_commands` 或 `apply_track_edits`。版本冲突、超时或断线时先重读，不能盲目重放写操作。
 4. 再次读取场景核对结果。`check_animation_quality` 提示出镜和语速风险；`preview_scene` 只看布局，需要像素结果时用 `render_scene_frame` 或 `render_scene_contact_sheet`，参数以客户端列出的 schema 为准。
 
+## 生产诊断与限范围批量修改
+
+1. 编辑器调用 `diagnose_project`，按 `next_offset` 翻页时带原 `project_revision`。单场景用 `scene` 和 `revision` 调用 `diagnose_timeline` 查看剧本块起止毫秒、动作与轨道问题，调用 `list_production_tasks` 获取 P0/P1 待办。清单按当前状态重新生成，不保存完成状态。`project_checks=false` 表示没有核对本地文件。
+2. `preview_scene_batch` 的 `scope` 默认不允许修改。按用户授权列出 `blocks`（文本块 ID）、`objects`（本地动画或视频对象 ID）、`title`（标题开关）。`steps` 按顺序执行：`commands` 仅接受标题和文本，`tracks` 传 `object`、`animation` 和 `edits`，`video` 传剪辑 `edits`。每场景最多 32 步、128 项编辑。
+3. 用户限定时间时必须加 `scope.time_range`，使用场景内半开区间 `[start_ms,end_ms)`，不能用其他工具绕过。仅允许完整落入区间、不带动作和配音配置、改后时长不变的旁白或对白。标题、轨道、视频、跨界及无法确认影响范围的编辑均拒绝，先询问用户，不自行放宽。例：
+
+```json
+{"scene":"场景ID","revision":"读取到的版本","scope":{"blocks":["line"],"time_range":{"start_ms":0,"end_ms":2000}},"steps":[{"kind":"commands","commands":[{"op":"text","id":"line","text":"早安"}]}]}
+```
+
+4. 编辑器跨场景用 `preview_project_batch`，传 `project_revision` 和 `plans`（1–8 个不同场景，每项采用上面的结构）。核对差异并取得用户授权后，原样追加 `preview_id` 调用对应 `apply_scene_batch` 或 `apply_project_batch`。任何一步失败都不提交；版本或参数变化须重新预览。
+5. 静态诊断不代表已渲染。编辑器可用 `render_self_check`，参数同 `render_scene_contact_sheet`，选 1–8 个 `times_ms`。透明、纯色或不同时间画面一致只提示人工复核，不代表导出失败。内置 Agent 只能处理当前场景，不能做工程批次或真实渲染自检。
+
 ## 素材和委派
 
 - FLA 等源素材用 `mcp-source`，先 `read_source`，再按返回的 `document`、`revision` 和 `frame` 执行 `navigate_source` 或 `apply_source_edits`。关键帧先 `read_source(include_timeline=true)`，只改 `key_editable=true` 的独立普通层。以当前三项凭据传 `preview_frame` 和 `compare_edits` 预览前后 PNG；确认后把同批 `edits` 交给 `apply_source_edits`。可用 `insert_key`、`copy_key`、`key_transform`、`key_color`、`key_duration`。使用最新版本调用 `save_source_copy`，回报新副本位置，不覆盖原件。

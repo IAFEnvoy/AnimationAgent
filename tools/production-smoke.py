@@ -134,6 +134,35 @@ def call(app, project, name, **args):
     return json.loads(reply['result']['content'][0]['text'])
 
 
+def production_batch(app, project):
+    before = project.read_bytes()
+    page = call(app, project, 'diagnose_project', limit=2)
+    revision = page['project_revision']
+    rest = call(app, project, 'diagnose_project', offset=page['next_offset'], project_revision=revision)
+    rows = [r for r in page['scenes'] + rest['scenes'] if r['scene'].startswith('talk')]
+    check(len(rows) == 2 and rest['next_offset'] is None, (page, rest))
+    plans = []
+    for row in rows:
+        ref = dict(scene=row['scene'], revision=row['revision'])
+        timeline = call(app, project, 'diagnose_timeline', **ref)
+        check(timeline['duration_ms'] > 0, timeline)
+        tasks = call(app, project, 'list_production_tasks', **ref)
+        check(tasks['project_checks'], tasks)
+        frames = call(app, project, 'render_self_check', **ref, mode='performance', times_ms=[0, 320])
+        check(frames['rendered'] and len(frames['samples']) == 2, frames)
+        plans.append(dict(**ref, scope=dict(title=True), steps=[dict(kind='commands',
+                     commands=[dict(op='title', text='云圃 · '+row['scene'])])]))
+    params = dict(project_revision=revision, plans=plans)
+    preview = call(app, project, 'preview_project_batch', **params)
+    check(not preview['committed'] and before == project.read_bytes(), 'preflight wrote the project')
+    result = call(app, project, 'apply_project_batch', **params, preview_id=preview['preview_id'])
+    check(result['committed'] and result['project_revision'] != revision, result)
+    for plan in plans:
+        scene = call(app, project, 'read_scene', scene=plan['scene'])['scene']
+        check(scene['title'] == '云圃 · '+plan['scene'], scene['title'])
+    print('PASS: read-only preflight, timeline, checklist, rendered samples and two-episode MCP transaction')
+
+
 def cast(app, project, inspect_only=False):
     for ep in range(2):
         for i in range(2):
@@ -237,6 +266,7 @@ def run(root, args):
     (library/'private.txt').write_text('UNREFERENCED-CANARY', encoding='ascii')
     app('pack', source, project)
     cast(app, project)
+    production_batch(app, project)
     pack = root/'云圃.aapack'
     app('share', project, pack)
     with zipfile.ZipFile(pack) as archive:

@@ -116,17 +116,43 @@ impl Batch {
             count: self.count,
         })
     }
-    pub(crate) fn dispatch(data: &[u8], sink: &mut Sink<'_>) -> Result<()> {
-        let (paths, sequence) = serde_json::from_slice(data)?;
-        let catalog = Self::load_local(paths, sequence)?.send(&mut HashMap::new(), sink)?;
+    pub(crate) fn dispatch(op: u32, data: &[u8], sink: &mut Sink<'_>) -> Result<()> {
+        use media_index::{Index, Selection};
+        let batch = match op {
+            0 => {
+                let (paths, sequence) = serde_json::from_slice(data)?;
+                Self::load_local(paths, sequence)?
+            }
+            1 => {
+                return reply(
+                    sink,
+                    &Index::open(&serde_json::from_slice::<PathBuf>(data)?)?.entries,
+                );
+            }
+            2 => {
+                let req: Selection = serde_json::from_slice(data)?;
+                Index::open(&req.path)?.extract(&req)?
+            }
+            _ => bail!("未知导入请求"),
+        };
+        let catalog = batch.send(&mut HashMap::new(), sink)?;
         reply(sink, &catalog)
     }
     pub fn load(paths: Vec<PathBuf>, sequence: bool) -> Result<Self> {
+        Self::receive(0, &(paths, sequence))
+    }
+    pub(crate) fn list_media(path: &Path) -> Result<Vec<media_index::Entry>> {
+        crate::bridge::request("import", 1, &path)
+    }
+    pub(crate) fn extract_media(req: &media_index::Selection) -> Result<Self> {
+        Self::receive(2, req)
+    }
+    fn receive(op: u32, input: &impl Serialize) -> Result<Self> {
         let mut pics = vec![];
         let mut thumbs = vec![];
         let mut video = None;
         let mut catalog: Option<Catalog> = None;
-        invoke("import", 0, &(paths, sequence), |tag, bytes| {
+        invoke("import", op, input, |tag, bytes| {
             match tag {
                 0 => catalog = Some(serde_json::from_slice(bytes)?),
                 1..=3 => {

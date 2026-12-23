@@ -2,7 +2,7 @@ use super::*;
 
 // Straight RGB, in byte space. Alpha is independently sampled by tween::pose.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct ColorMap {
+pub(super) struct ColorMap {
     gain: [f32; 3],
     bias: [f32; 3],
 }
@@ -11,7 +11,7 @@ impl ColorMap {
         gain: [1.; 3],
         bias: [0.; 3],
     };
-    fn read(el: Node) -> Self {
+    pub(super) fn read(el: Node) -> Self {
         let Some(c) = child(el, "color").and_then(|v| child(v, "Color")) else {
             return Self::IDENTITY;
         };
@@ -26,6 +26,11 @@ impl ColorMap {
                 + 255. * (brightness.max(0.) * (1. - tint) + rgb[i] * tint);
         }
         out
+    }
+    pub(super) fn params(self) -> V {
+        let [r, g, b] = self.gain;
+        let [x, y, z] = self.bias.map(|v| v / 255.);
+        json!([r, g, b, x, y, z])
     }
     fn pixel(self, px: &mut [u8]) {
         for (i, v) in px.iter_mut().take(3).enumerate() {
@@ -117,6 +122,22 @@ impl ColorMap {
         Ok(())
     }
 }
+pub(super) fn grade(el: Node) -> [f32; 3] {
+    let Some(f) = child(el, "filters").and_then(|list| {
+        list.children()
+            .filter(|v| v.is_element() && !matches!(v.attribute("enabled"), Some("false" | "0")))
+            .take(8)
+            .filter(|v| v.has_tag_name("AdjustColorFilter"))
+            .last()
+    }) else {
+        return [0., 1., 1.];
+    };
+    [
+        (num(f, "brightness", 0.) / 100.).clamp(-1., 1.),
+        (1. + num(f, "contrast", 0.) / 100.).clamp(0., 2.),
+        (1. + num(f, "saturation", 0.) / 100.).clamp(0., 2.),
+    ]
+}
 fn effect(o: &mut V, params: V, clock: &[V]) {
     if !o["animations"]["xfl"].is_object() {
         let name = "Animate 时间轴";
@@ -140,36 +161,35 @@ impl Builder<'_> {
         let el = keys[0].el;
         let map = ColorMap::read(el);
         let varying = keys.iter().skip(1).any(|k| ColorMap::read(k.el) != map);
-        if varying && !o["aaVector"].is_object() {
-            self.warn("非矢量实例的 RGB 补间采用首个关键帧，透明度按时间轴播放");
-        }
-        if map != ColorMap::IDENTITY || varying {
-            let assets = &mut self.stage.assets;
-            for (i, obj) in std::iter::once(o as &mut V)
-                .chain(self.objects[first_child..].iter_mut())
-                .enumerate()
-            {
-                if map != ColorMap::IDENTITY {
+        if !varying && map != ColorMap::IDENTITY {
+            if self.objects[first_child..].iter().any(|obj| {
+                obj["aaXflColor"].is_array()
+                    || arr(&obj["animations"]["xfl"], "tracks")
+                        .iter()
+                        .any(|t| t["keyframes"][0]["aaXflColor"].is_array())
+            }) {
+                // Parent color is applied after the animated child, not before it.
+                o["aaXflColor"] = map.params();
+            } else {
+                let assets = &mut self.stage.assets;
+                for obj in
+                    std::iter::once(o as &mut V).chain(self.objects[first_child..].iter_mut())
+                {
                     map.apply(obj, assets, &mut self.indices)?;
-                }
-                if let Some(vec) = obj.get_mut("aaVector") {
-                    for (j, frame) in vec["frames"]
-                        .as_array_mut()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                    {
-                        let m = if i == 0 && varying {
-                            keys.get(j).map_or(map, |k| ColorMap::read(k.el))
-                        } else {
-                            map
-                        };
-                        if m != ColorMap::IDENTITY {
-                            m.vector(frame, assets, &mut self.indices)?;
+                    if let Some(vec) = obj.get_mut("aaVector") {
+                        for frame in vec["frames"].as_array_mut().into_iter().flatten() {
+                            map.vector(frame, assets, &mut self.indices)?;
                         }
                     }
                 }
             }
+        }
+        if o["type"] == "composite"
+            && (varying
+                || o["aaXflColor"].is_array()
+                || keys.iter().any(|k| grade(k.el) != [0., 1., 1.]))
+        {
+            o["compositeMode"] = json!("entity");
         }
         let Some(filters) = child(el, "filters") else {
             return Ok(());
@@ -228,7 +248,8 @@ impl Builder<'_> {
                     );
                 }
                 "AdjustColorFilter" => {
-                    o["aaColorGrade"] = json!({"enabled":true,"brightness":(num(filter,"brightness",0.)/100.).clamp(-1.,1.),"contrast":(1.+num(filter,"contrast",0.)/100.).clamp(0.,2.),"saturation":(1.+num(filter,"saturation",0.)/100.).clamp(0.,2.)});
+                    let [brightness, contrast, saturation] = grade(el);
+                    o["aaColorGrade"] = json!({"enabled":true,"brightness":brightness,"contrast":contrast,"saturation":saturation});
                     if num(filter, "hue", 0.) != 0. {
                         self.warn("调整颜色滤镜未保留色相旋转");
                     }

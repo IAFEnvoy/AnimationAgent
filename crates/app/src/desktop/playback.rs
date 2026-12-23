@@ -584,6 +584,12 @@ impl Studio {
                 Ok(r) => {
                     self.finish_task();
                     match r? {
+                        Finished::Mounted(path, picker) => self.mounted(path, picker)?,
+                        Finished::Placed(item) => self.finish_placement(item)?,
+                        Finished::MediaIndex(picker) => {
+                            self.media_picker = Some(picker);
+                            self.status = "请选择图片或序列范围".into();
+                        }
                         Finished::Import(batch) => {
                             self.importing = Some(import::Dialog::new(batch, self.source));
                             self.status = "请确认导入的素材".into();

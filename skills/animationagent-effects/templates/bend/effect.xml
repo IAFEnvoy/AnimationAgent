@@ -1,4 +1,4 @@
-<effect api="2" id="org.example.bend" version="1.0.0" name="中段弯曲" kind="mesh" padding="amount" segments="segments">
+<effect api="1" profile="extended" id="org.example.bend" version="1.0.0" name="中段弯曲" kind="mesh" padding="amount" segments="segments">
   <param key="amount" label="位移" type="float" slot="0" min="0" max="64" default="8"/>
   <param key="segments" label="网格段数" type="float" slot="1" min="2" max="64" default="16"/>
 </effect>

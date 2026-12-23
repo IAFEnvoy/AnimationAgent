@@ -1,4 +1,4 @@
-<effect api="2" id="org.animationagent.float" name="漂浮" version="1.0.0" kind="transform" padding="0">
+<effect api="1" profile="extended" id="org.animationagent.float" name="漂浮" version="1.0.0" kind="transform" padding="0">
   <param key="amplitude" label="幅度" type="float" slot="0" min="0" max="500" default="10" />
   <param key="speed" label="速度" type="float" slot="1" min="0" max="10" default="1" />
   <output field="x" expr="amplitude 0.2 * phase 0.35 * cos *" />

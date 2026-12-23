@@ -13,12 +13,12 @@ pub const MATERIAL_PROMPT_VERSION: u32 = 1;
 pub const MATERIAL_DTO_VERSION: u32 = 1;
 pub const MATERIAL_CONTRACT: &str = "source.material";
 /// A group node is a real recursive summary node, not only a one-level chapter
-/// group. Version 2 adds deterministic child identity, richer continuity
+/// group. Version 1 includes deterministic child identity, richer continuity
 /// fields and explicit generation status. Older SP05 nodes (protocol 0, no
 /// childIds) remain readable and are treated as legacy chapter-group leaves.
-pub const SUMMARY_PROMPT_VERSION: u32 = 2;
-pub const SUMMARY_PROTOCOL_VERSION: u32 = 2;
-pub const MATERIAL_GROUP_DTO_VERSION: u32 = 2;
+pub const SUMMARY_PROMPT_VERSION: u32 = 1;
+pub const SUMMARY_PROTOCOL_VERSION: u32 = 1;
+pub const MATERIAL_GROUP_DTO_VERSION: u32 = 1;
 pub const SUMMARY_MAX_CHILDREN: usize = 8;
 pub const SUMMARY_MAX_LEVEL: u32 = 8;
 pub const SUMMARY_MAX_NODES: usize = 4096;

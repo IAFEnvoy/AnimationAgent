@@ -93,7 +93,7 @@ impl Renderer {
         for obj in &f.objects {
             for effect in arr(obj, "_passes") {
                 let q = &effect["_effectParams"];
-                if q["api"] == 3
+                if q["profile"] == "graph"
                     && let Ok(fx) = self.registry().resolve(q)
                     && let Ok(plan) = fx.graph.plan(&q["nodes"])
                 {
@@ -129,7 +129,7 @@ impl Renderer {
                 if (!target.post || !within(&f.objects, obj, id))
                     && let Some(passes) = obj["_passes"].as_array_mut()
                 {
-                    passes.retain(|e| e["_effectParams"]["api"] != 3);
+                    passes.retain(|e| e["_effectParams"]["profile"] != "graph");
                 }
                 true
             });

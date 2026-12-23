@@ -159,10 +159,50 @@ fn shader(s: &V) -> sk::Shader<'static> {
 pub(crate) struct BitmapCache {
     root: std::path::PathBuf,
     pixmaps: std::collections::HashMap<String, (u64, sk::Pixmap)>,
+    paths: std::collections::HashMap<[u8; 32], std::sync::Arc<sk::Path>>,
+    points: usize,
     clock: u64,
     bytes: usize,
 }
 impl BitmapCache {
+    // Local geometry only: instance transforms, paints and animation clocks stay independent.
+    fn path(&mut self, s: &V) -> Option<std::sync::Arc<sk::Path>> {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        serde_json::to_writer(&mut hash, &s["paths"]).ok()?;
+        let key: [u8; 32] = hash.finalize().into();
+        if let Some(path) = self.paths.get(&key) {
+            return Some(path.clone());
+        }
+        let mut pb = sk::PathBuilder::new();
+        for path in arr(s, "paths") {
+            let pts = arr(path, "points");
+            for (j, p) in pts.iter().enumerate() {
+                let (x, y) = (n(p, "x", 0.), n(p, "y", 0.));
+                if j == 0 {
+                    pb.move_to(x, y)
+                } else {
+                    pb.quad_to(n(p, "cx", x), n(p, "cy", y), x, y)
+                }
+            }
+            if path["closed"] == true {
+                pb.close()
+            }
+        }
+
+        let path = std::sync::Arc::new(pb.finish()?);
+        let count = path.points().len();
+        if count <= 500_000 {
+            if self.points + count > 500_000 || self.paths.len() >= 4096 {
+                self.paths.clear();
+                self.points = 0;
+            }
+            self.points += count;
+            self.paths.insert(key, path.clone());
+        }
+        Some(path)
+    }
+
     fn trim(&mut self, budget: usize) {
         while self.bytes > budget {
             let Some(key) = self
@@ -280,22 +320,7 @@ pub(super) fn draw_sized(
     let (sx, sy) = (width as f32 / w, height as f32 / h);
     let tr = sk::Transform::from_row(sx, 0., 0., sy, -n(v, "x", 0.) * sx, -n(v, "y", 0.) * sy);
     for s in arr(frame, "styles") {
-        let mut pb = sk::PathBuilder::new();
-        for path in arr(s, "paths") {
-            let pts = arr(path, "points");
-            for (j, p) in pts.iter().enumerate() {
-                let (x, y) = (n(p, "x", 0.), n(p, "y", 0.));
-                if j == 0 {
-                    pb.move_to(x, y)
-                } else {
-                    pb.quad_to(n(p, "cx", x), n(p, "cy", y), x, y)
-                }
-            }
-            if path["closed"] == true {
-                pb.close()
-            }
-        }
-        let Some(path) = pb.finish() else { continue };
+        let Some(path) = cache.path(s) else { continue };
         let mut clip = None;
         let shader = if s["kind"] == "BitmapFill" {
             let bitmap = cache.load(root, st(super::asset(project, s), "url"))?;
@@ -399,4 +424,18 @@ fn bitmap_pressure_keeps_recent_fills_and_separates_projects() {
             .is_none()
     );
     assert_eq!(cache.bytes, 0);
+}
+
+#[test]
+fn shared_geometry_keeps_edits_local() {
+    let mut cache = BitmapCache::default();
+    let mut style = json!({"paths":[{"points":[{"x":0},{"x":12}]}]});
+    let a = cache.path(&style).unwrap();
+    style["alpha"] = json!(0.4);
+    let b = cache.path(&style).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&a, &b));
+    style["paths"][0]["points"][1]["x"] = json!(24);
+    let c = cache.path(&style).unwrap();
+    assert!(!std::sync::Arc::ptr_eq(&a, &c));
+    assert_eq!(a.bounds().width(), 12.);
 }

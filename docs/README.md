@@ -1,5 +1,7 @@
 # AnimationAgent 文档索引
 
+[0.1.0 制作流程、格式与发布检查](production.md)
+
 | 要做的事 | 从这里开始 |
 | --- | --- |
 | 安装与启动 | [项目 README](../README.md) · [使用指南](../packaging/windows/user-guide.md) |

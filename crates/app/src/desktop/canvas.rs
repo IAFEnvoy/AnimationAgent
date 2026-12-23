@@ -335,6 +335,25 @@ impl Studio {
                 C::LIGHT_RED,
             );
         }
+        if response.dnd_hover_payload::<import::SymbolDrag>().is_some()
+            && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+            && rect.contains(pos)
+        {
+            let stroke = Stroke::new(2., appearance::ACCENT);
+            paint.rect_stroke(rect, 0., stroke, e::StrokeKind::Inside);
+            paint.circle_stroke(pos, 8., stroke);
+            paint.text(
+                pos - vec2(0., 14.),
+                e::Align2::CENTER_BOTTOM,
+                "松开插入元件",
+                e::FontId::proportional(14.),
+                appearance::ACCENT,
+            );
+            if let Some(payload) = response.dnd_release_payload::<import::SymbolDrag>() {
+                self.place_symbol(&payload, normalized(pos))?;
+            }
+            return Ok(());
+        }
         if response
             .dnd_hover_payload::<assets::personal::placement::LibraryDrag>()
             .is_some()

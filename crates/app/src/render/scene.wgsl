@@ -65,6 +65,9 @@ fn shade(v:Raster)->vec4f{
     let px=textureSampleLevel(img,samp,uv,0);
     var color=px*v.tint;
     if v.local.y>.5{color=vec4f(color.rgb/max(px.a,.00001),color.a);}
+    if kind==14. {
+        color=vec4f(clamp(color.rgb*v.fx.yzw+v.rgb.xyz,vec3f(0.),vec3f(1.)),color.a);
+    }
     if kind==13. {
         // Straight RGB. Signed dominance threshold: green (+), blue (-).
         var c=color.rgb;

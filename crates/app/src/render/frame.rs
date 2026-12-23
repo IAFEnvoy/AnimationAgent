@@ -876,6 +876,14 @@ impl Renderer {
             stack.retain(|pass| pass["_fx"] != "shatter" || n(pass, "_progress", 0.) > 0.);
             // Key the original source before grading, blur or plugins. Reuse the
             // plugin input pass; without a stack this folds into the final draw.
+            let xfl = o
+                .get("_xflColor")
+                .or_else(|| o.get("aaXflColor"))
+                .and_then(V::as_array)
+                .filter(|v| v.len() == 6);
+            if xfl.is_some() {
+                stack.insert(0, &V::Null);
+            }
             let grade = grading::params(o);
             if grade.is_some() {
                 stack.insert(0, &V::Null);
@@ -907,7 +915,7 @@ impl Renderer {
                     if effect["_fx"] == crate::effects::PLUGIN
                         && let Ok(fx) = self.filters.registry.resolve(q)
                     {
-                        if fx.api == 3 {
+                        if fx.profile == "graph" {
                             match fx.graph.plan(&q["nodes"]) {
                                 Ok(g) => {
                                     count = g.nodes.len();
@@ -934,6 +942,13 @@ impl Renderer {
                 {
                     item[5] = fx;
                     item[7] = adjustments;
+                } else if index == usize::from(grade.is_some())
+                    && let Some(rgb) = xfl
+                {
+                    let value =
+                        |i: usize| rgb[i].as_f64().unwrap_or(if i < 3 { 1. } else { 0. }) as f32;
+                    item[5] = [14., value(0), value(1), value(2)];
+                    item[7] = [value(3), value(4), value(5), 0.];
                 } else {
                     filter_params(&mut item, effect, width, height);
                 }
@@ -947,7 +962,7 @@ impl Renderer {
                 if effect["_fx"] == crate::effects::PLUGIN
                     && let Ok(fx) = self.filters.registry.resolve(&effect["_effectParams"])
                 {
-                    if pass == 0 || fx.api != 3 {
+                    if pass == 0 || fx.profile != "graph" {
                         sources.clear();
                     }
                     sources.push(previous.clone().expect("plugin requires previous pass"));

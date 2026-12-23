@@ -1,5 +1,6 @@
 pub(crate) mod final_cut;
 mod personal;
+mod production;
 pub(crate) mod quality;
 use crate::{agent, editor::*};
 use anyhow::{Context, Result, bail, ensure};
@@ -72,6 +73,8 @@ pub fn tools(delegate: bool) -> Vec<V> {
     }
     catalog.extend(tracks::project_specs());
     catalog.extend(personal::specs());
+    catalog.extend(production::specs());
+    catalog.push(feedback::self_check_spec());
     catalog
 }
 fn check_revision(s: &V, args: &V) -> Result<()> {
@@ -99,6 +102,11 @@ pub fn scoped(s: &V, name: &str, args: &V) -> Result<Outcome> {
             json!([{"id":s["id"],"title":s["title"],"revision":version(s)}]),
         )),
         "read_scene" if args["scene"] == s["id"] => Ok(Outcome::Read(snapshot(s))),
+        "diagnose_timeline" => Ok(Outcome::Read(production::diagnose(s, args)?)),
+        "list_production_tasks" => Ok(Outcome::Read(production::report(s, args, None)?)),
+        "preview_scene_batch" | "apply_scene_batch" => {
+            production::scene_batch(s, args, name == "apply_scene_batch")
+        }
         "check_final_cut" => Ok(Outcome::Read(final_cut::check(s, args, None)?)),
         "preview_video_edits" => Ok(Outcome::Read(quality::preview(
             s,
@@ -178,6 +186,24 @@ fn tool_result(name: &str, result: Result<V>) -> V {
     json!({"content":blocks,"isError":false})
 }
 pub(crate) fn project_read(project: &V, root: &Path, name: &str, args: &V) -> Result<Option<V>> {
+    match name {
+        "diagnose_project" => return production::project(project, root, args).map(Some),
+        "preview_project_batch" => {
+            return production::project_batch(&mut project.clone(), args, false).map(Some);
+        }
+        "list_production_tasks" | "diagnose_timeline" => {
+            let (e, i) =
+                tracks::scene_position(project, args["scene"].as_str().context("需要场景 ID")?)?;
+            let s = &project["episodes"][e]["scenes"][i];
+            return if name == "diagnose_timeline" {
+                production::diagnose(s, args)
+            } else {
+                production::report(s, args, Some((project, root)))
+            }
+            .map(Some);
+        }
+        _ => {}
+    }
     if name == "check_final_cut" {
         let s = scene(project, args["scene"].as_str().context("scene required")?)?;
         return Ok(Some(final_cut::check(s, args, Some((project, root)))?));
@@ -248,6 +274,10 @@ pub(crate) fn agent_tools() -> Vec<V> {
                         | "apply_track_edits"
                         | "check_final_cut"
                         | "check_animation_quality"
+                        | "diagnose_timeline"
+                        | "list_production_tasks"
+                        | "preview_scene_batch"
+                        | "apply_scene_batch"
                         | "preview_commands"
                         | "preview_track_edits"
                         | "preview_scene"
@@ -262,7 +292,10 @@ pub(crate) fn agent_tools() -> Vec<V> {
         .collect()
 }
 pub(crate) fn is_render(name: &str) -> bool {
-    matches!(name, "render_scene_frame" | "render_scene_contact_sheet")
+    matches!(
+        name,
+        "render_scene_frame" | "render_scene_contact_sheet" | "render_self_check"
+    )
 }
 fn err(id: V, code: i32, message: &str) -> V {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
