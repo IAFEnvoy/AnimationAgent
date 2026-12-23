@@ -1,4 +1,6 @@
 use super::*;
+mod keymap;
+pub(super) use keymap::{Action, Keymap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Command {
@@ -13,6 +15,9 @@ pub(super) enum Command {
     Fit,
     Inspector,
     Agent,
+    Settings,
+    Models,
+    Shortcuts,
     AiSettings,
     RefreshEffects,
     Cut,
@@ -97,7 +102,7 @@ const ENTRIES: &[Entry] = &[
         group: "编辑",
         name: "删除对象",
         keywords: "remove",
-        shortcut: None,
+        shortcut: key(e::Modifiers::NONE, e::Key::Delete),
     },
     Entry {
         id: Command::All,
@@ -316,6 +321,27 @@ const ENTRIES: &[Entry] = &[
         shortcut: None,
     },
     Entry {
+        id: Command::Settings,
+        group: "文件",
+        name: "设置…",
+        keywords: "settings preferences 偏好 常规",
+        shortcut: key(e::Modifiers::COMMAND, e::Key::Comma),
+    },
+    Entry {
+        id: Command::Models,
+        group: "设置",
+        name: "模型与服务",
+        keywords: "AI 模型中心 api 推理 语音 tts asr",
+        shortcut: None,
+    },
+    Entry {
+        id: Command::Shortcuts,
+        group: "设置",
+        name: "键盘快捷键",
+        keywords: "keyboard shortcuts 热键",
+        shortcut: None,
+    },
+    Entry {
         id: Command::AiSettings,
         group: "Agent",
         name: "AI 设置…",
@@ -343,7 +369,13 @@ impl Command {
         let open = !app.doc.p.is_null();
         let scene = open && !app.doc.scene().is_null();
         match self {
-            Self::New | Self::Open | Self::AiSettings | Self::RefreshEffects => true,
+            Self::New
+            | Self::Open
+            | Self::Settings
+            | Self::Models
+            | Self::Shortcuts
+            | Self::AiSettings
+            | Self::RefreshEffects => true,
             Self::Save | Self::Inspector | Self::Agent => open,
             Self::Undo => open && (!app.doc.undo.is_empty() || app.doc.dirty()),
             Self::Redo => open && !app.doc.redo.is_empty(),
@@ -407,6 +439,9 @@ impl Command {
                 app.inspector_hidden = false;
                 app.workspace.request(PanelId::Agent);
             }
+            Self::Settings => app.preferences.open(settings::Page::General),
+            Self::Models => app.preferences.open(settings::Page::Models),
+            Self::Shortcuts => app.preferences.open(settings::Page::Keys),
             Self::AiSettings => app.chat.settings(),
             Self::RefreshEffects => app.refresh_effects(),
             other => app.edit_command(other)?,
@@ -414,23 +449,6 @@ impl Command {
         Ok(())
     }
 
-    pub(super) fn shortcut_list(ui: &mut Ui) {
-        ui.set_min_width(230.);
-        let mut row = |name: &str, key: e::KeyboardShortcut| {
-            ui.horizontal(|ui| {
-                ui.label(name);
-                ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                    ui.weak(ui.ctx().format_shortcut(&key));
-                });
-            });
-        };
-        row("搜索命令", TOGGLE_PALETTE);
-        for entry in ENTRIES {
-            if let Some(key) = entry.shortcut {
-                row(entry.name, key);
-            }
-        }
-    }
     pub(super) fn menu(self, app: &mut Studio, ui: &mut Ui) -> Result<()> {
         let entry = self.entry();
         let mut button = if matches!(self, Self::Fit | Self::Play) {
@@ -438,8 +456,9 @@ impl Command {
         } else {
             e::Button::new(entry.name)
         };
-        if let Some(shortcut) = entry.shortcut {
-            button = button.shortcut_text(ui.ctx().format_shortcut(&shortcut));
+        let shortcut = app.keymap.label(ui.ctx(), Action::Cmd(self));
+        if !shortcut.is_empty() {
+            button = button.shortcut_text(shortcut);
         }
         if ui.add_enabled(self.available(app), button).clicked() {
             ui.close();
@@ -479,7 +498,7 @@ impl Studio {
             && self.importing.is_none()
             && self.import_screenplay.is_none()
             && !self.chat.busy()
-            && !self.chat.settings_open()
+            && !self.settings_active()
     }
 
     pub(super) fn open_palette(&mut self) {
@@ -491,7 +510,7 @@ impl Studio {
     }
 
     pub(super) fn palette_button(&mut self, ui: &mut Ui, reserve_mark: bool) {
-        let shortcut = ui.ctx().format_shortcut(&TOGGLE_PALETTE);
+        let shortcut = self.keymap.label(ui.ctx(), Action::Palette);
         let button = if reserve_mark {
             e::Button::new((super::menu::mark(false), "搜索命令…"))
         } else {
@@ -508,7 +527,9 @@ impl Studio {
             self.palette = Palette::default();
             return Ok(false);
         }
-        if ui.input_mut(|i| i.consume_shortcut(&TOGGLE_PALETTE)) {
+        if (self.palette.open || !ui.ctx().egui_wants_keyboard_input())
+            && self.keymap.hit(ui, Action::Palette)
+        {
             self.palette = Palette {
                 open: !self.palette.open,
                 focus_search: true,
@@ -584,8 +605,9 @@ impl Studio {
                                 e::Button::new(format!("{}  /  {}", item.group, item.name))
                                     .selected(state.index == i)
                                     .min_size(vec2(ui.available_width(), 28.));
-                            if let Some(shortcut) = item.shortcut {
-                                row = row.shortcut_text(ctx.format_shortcut(&shortcut));
+                            let shortcut = self.keymap.label(ctx, Action::Cmd(item.id));
+                            if !shortcut.is_empty() {
+                                row = row.shortcut_text(shortcut);
                             }
                             let response = ui.add(row);
                             if response.clicked() {
@@ -611,36 +633,18 @@ impl Studio {
     }
 
     pub(super) fn command_shortcuts(&mut self, ui: &Ui) -> Result<()> {
-        if self.path_editor.is_none() {
-            for (event, cmd) in [
-                (e::Event::Copy, Command::Copy),
-                (e::Event::Cut, Command::Cut),
-            ] {
-                if ui.input(|i| i.events.contains(&event)) {
-                    return cmd.run(self);
-                }
-            }
-            if ui.input(|i| i.events.iter().any(|e| matches!(e, e::Event::Paste(_)))) {
-                return if ui.input(|i| i.modifiers.shift) {
-                    Command::PasteHere
-                } else {
-                    Command::Paste
-                }
-                .run(self);
-            }
-        }
-        // Match Shift+Ctrl+Z before Ctrl+Z; egui logical matching ignores extra Shift.
         for item in ENTRIES.iter().rev() {
+            // Delete also handles path points and recording guards in the canvas.
+            if item.id == Command::Remove {
+                continue;
+            }
             if self.path_editor.is_some()
                 && matches!(item.group, "编辑" | "插入" | "修改")
                 && !matches!(item.id, Command::Undo | Command::Redo)
             {
                 continue;
             }
-            if item
-                .shortcut
-                .is_some_and(|s| ui.input_mut(|i| i.consume_shortcut(&s)))
-            {
+            if self.keymap.hit(ui, Action::Cmd(item.id)) {
                 item.id.run(self)?;
                 break;
             }

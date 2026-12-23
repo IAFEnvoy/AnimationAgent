@@ -423,18 +423,19 @@ impl Chat {
         });
         Ok(())
     }
-    fn configure(&mut self, ctx: &e::Context) {
+    pub(super) fn cancel_settings(&mut self) {
+        if self.settings.take().is_some() {
+            self.config_error = Config::load()
+                .err()
+                .map(|e| format!("读取配置失败 · {e}"))
+                .unwrap_or_default();
+        }
+    }
+    pub(super) fn configure(&mut self, ui: &mut Ui) {
         let Some(c) = &mut self.settings else { return };
         let mut save = false;
         let mut close = false;
-        let settings = e::Window::new("AI 设置")
-            .collapsible(false)
-            .resizable(true)
-            .default_width(440.)
-            .default_height(570.)
-            .anchor(e::Align2::CENTER_CENTER, e::Vec2::ZERO)
-            .vscroll(true);
-        settings.show(ctx, |ui| {
+        ui.vertical(|ui| {
             ui.visuals_mut().weak_text_alpha = 0.8;
             ui.label("Base URL  ·  OpenAI 兼容 Chat Completions");
             if ui
@@ -516,11 +517,7 @@ impl Chat {
             }
         }
         if close {
-            self.settings = None;
-            self.config_error = Config::load()
-                .err()
-                .map(|e| format!("读取配置失败 · {e}"))
-                .unwrap_or_default();
+            self.cancel_settings();
         }
     }
 }
@@ -630,9 +627,6 @@ impl Studio {
         }
         if !chat.busy() && chat.store.project != self.doc.path {
             chat.attach(&self.doc.path);
-        }
-        if !chat.busy() {
-            chat.configure(ui.ctx());
         }
     }
     pub(super) fn chat_ui(&mut self, ui: &mut Ui) {

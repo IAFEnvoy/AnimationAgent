@@ -1,6 +1,8 @@
+mod browser;
 pub(in crate::desktop) mod mounts;
 use super::*;
 pub(in crate::desktop) struct Picker {
+    browser: browser::Browser,
     source: std::sync::Arc<Source>,
     partial: bool,
     no_match: bool,
@@ -104,10 +106,11 @@ fn thumbnails(req: Selection) -> Result<Vec<image::RgbaImage>> {
 }
 impl Picker {
     fn open(path: PathBuf) -> Result<Self> {
-        let source = Source::open(path)?;
+        let source = Source::open(path.clone())?;
         let entries = Batch::list_media(&source.path)?;
         let end = entries.first().context("没有可选媒体")?.count.min(32);
         Ok(Picker {
+            browser: browser::Browser::new(&path, &entries),
             source: std::sync::Arc::new(source),
             partial: true,
             no_match: false,
@@ -125,6 +128,9 @@ impl Picker {
         })
     }
     fn show(&mut self, ui: &mut Ui, mounted: bool) {
+        if mounted {
+            self.navigation(ui);
+        }
         let narrow = ui.available_width() < 600.;
         ui.horizontal_wrapped(|ui| {
             ui.add(
@@ -142,15 +148,16 @@ impl Picker {
             .iter()
             .enumerate()
             .filter(|(_, v)| {
-                (self.kind == 0
-                    || self.kind
-                        == if v.symbol {
-                            1
-                        } else if v.sequence {
-                            2
-                        } else {
-                            3
-                        })
+                self.browser.matches(v)
+                    && (self.kind == 0
+                        || self.kind
+                            == if v.symbol {
+                                1
+                            } else if v.sequence {
+                                2
+                            } else {
+                                3
+                            })
                     && (search.is_empty() || v.name.to_lowercase().contains(&search))
             })
             .map(|(i, _)| i)
@@ -303,10 +310,11 @@ impl Picker {
                     start,
                     end,
                 };
+                let stamp = self.browser.stamp.clone();
                 self.preview = Some((
                     key,
                     std::thread::spawn(move || {
-                        let result = thumbnails(req);
+                        let result = browser::cached(req, stamp);
                         drop(source);
                         result
                     }),

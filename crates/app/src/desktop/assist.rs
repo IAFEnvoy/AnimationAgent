@@ -148,13 +148,10 @@ impl Studio {
         if self.doc.scene().is_null() || self.path_editor.is_some() {
             return;
         }
-        let key = ui.input_mut(|i| {
-            [e::Key::I, e::Key::O]
-                .into_iter()
-                .find(|k| i.modifiers.is_none() && i.consume_key(e::Modifiers::NONE, *k))
-        });
-        if let Some(k) = key {
-            self.mark(k == e::Key::I);
+        if self.keymap.hit(ui, commands::Action::In) {
+            self.mark(true);
+        } else if self.keymap.hit(ui, commands::Action::Out) {
+            self.mark(false);
         }
     }
     pub(super) fn range_menu(&mut self, ui: &mut Ui) {
@@ -163,11 +160,19 @@ impl Studio {
             ui.close();
         }
         for (first, label, point) in [
-            (true, "设置入点   I", self.tools.range.start),
-            (false, "设置出点   O", self.tools.range.end),
+            (true, "设置入点", self.tools.range.start),
+            (false, "设置出点", self.tools.range.end),
         ] {
             let text = point.map_or_else(|| label.into(), |n| format!("{label}   ·   {n} 帧"));
-            if ui.button(text).clicked() {
+            let action = if first {
+                commands::Action::In
+            } else {
+                commands::Action::Out
+            };
+            if ui
+                .add(e::Button::new(text).shortcut_text(self.keymap.label(ui.ctx(), action)))
+                .clicked()
+            {
                 self.mark(first);
                 ui.close();
             }

@@ -22,6 +22,7 @@ mod performance;
 mod playback;
 mod plugins;
 mod recovery;
+mod settings;
 mod sharing;
 #[cfg(all(test, windows))]
 pub(crate) use sharing::choose_conflict;
@@ -213,6 +214,8 @@ struct Studio {
     group: BTreeSet<String>,
     chat: chat::Chat,
     models: models::Center,
+    preferences: settings::Preferences,
+    keymap: commands::Keymap,
     about_open: bool,
     video_overlay_draft: Option<V>,
     video_overlay: video_overlay::Preview,
@@ -789,7 +792,7 @@ impl Studio {
         }
         let chatting = self.chat.busy();
         let busy = busy || chatting;
-        if !busy && !self.palette.is_open() {
+        if !busy && !self.palette.is_open() && !self.settings_active() {
             let mut imports = vec![];
             let mut sounds = vec![];
             for file in ui.input(|i| i.raw.dropped_files.clone()) {
@@ -834,7 +837,7 @@ impl Studio {
         }
         let overlay_active = reporting
             || self.import_screenplay.is_some()
-            || self.models.show(ui, &mut self.doc)
+            || self.settings_dialog(ui)
             || self.video_overlay_dialog(ui)
             || self.export_dialog(ui)?
             || self.about_dialog(ui)
@@ -860,47 +863,25 @@ impl Studio {
             && !self.tools.jump_open
             && self.can_run_commands()
             && !ui.ctx().egui_wants_keyboard_input()
-            && ui.input(|i| !i.modifiers.command && !i.modifiers.alt && !i.modifiers.ctrl)
         {
+            use commands::{Action, Command};
+            let delete = self.keymap.hit(ui, Action::Cmd(Command::Remove));
+            let (dx, dy) = self.keymap.movement(ui);
             if let Some(path) = &mut self.path_editor {
-                let (dx, dy, delete, exit) = ui.input(|i| {
-                    let amount = if i.modifiers.shift { 10. } else { 1. };
-                    let axis = |plus, minus| {
-                        amount * (i.key_pressed(plus) as i32 - i.key_pressed(minus) as i32) as f32
-                    };
-                    (
-                        axis(e::Key::ArrowRight, e::Key::ArrowLeft),
-                        axis(e::Key::ArrowDown, e::Key::ArrowUp),
-                        i.key_pressed(e::Key::Delete),
-                        i.key_pressed(e::Key::Escape),
-                    )
-                });
+                let exit = self.keymap.hit(ui, Action::Exit);
                 if exit {
                     self.path_editor = None;
                 } else if dx != 0. || dy != 0. || delete {
                     path.edit_selected(&mut self.doc, dx, dy, delete);
                 }
             } else if let Some(i) = self.doc.selected() {
-                if ui.input(|i| i.key_pressed(e::Key::Delete)) {
+                if delete {
                     if self.edit.record.is_some() {
                         self.status = "请先结束录制再删除布景对象".into();
                     } else {
                         self.doc.remove_object(i)?;
                     }
                 } else {
-                    let (dx, dy) = ui.input(|i| {
-                        let step = if i.modifiers.shift { 10. } else { 1. };
-                        (
-                            (i.key_pressed(e::Key::ArrowRight) as i32
-                                - i.key_pressed(e::Key::ArrowLeft) as i32)
-                                as f32
-                                * step,
-                            (i.key_pressed(e::Key::ArrowDown) as i32
-                                - i.key_pressed(e::Key::ArrowUp) as i32)
-                                as f32
-                                * step,
-                        )
-                    });
                     if dx != 0. || dy != 0. {
                         let old = self
                             .edit
@@ -1208,6 +1189,7 @@ fn launch(
     crate::bridge::check_desktop()?;
     let mut app = Studio {
         models: models::Center::new(),
+        keymap: commands::Keymap::load(),
         about_open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("about"),
         pending_http,
         pending_screenplay_import,

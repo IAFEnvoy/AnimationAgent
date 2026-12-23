@@ -22,8 +22,10 @@ pub(in crate::desktop) struct Placement {
     scene: String,
     point: [f32; 2],
     batch: Batch,
+    source: Arc<Source>,
+    mark: browser::Mark,
 }
-fn config() -> Result<PathBuf> {
+pub(super) fn config() -> Result<PathBuf> {
     Ok(PathBuf::from(
         std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("HOME"))
@@ -155,6 +157,7 @@ impl Studio {
         if picker.no_match {
             return Ok(());
         }
+        picker.star(ui);
         let entry = &picker.entries[picker.index];
         let multi = !entry.sequence && !entry.symbol && picker.start != picker.end;
         if multi {
@@ -222,12 +225,14 @@ impl Studio {
         self.status = "正在读取选中元件…".into();
         self.job(move || {
             let batch = Batch::extract_media(&req)?;
-            drop(source);
+            let mark = browser::Mark::new(&req.entry, req.start, req.end, req.partial);
             Ok(Finished::Placed(Placement {
                 project,
                 scene,
                 point,
                 batch,
+                source,
+                mark,
             }))
         });
         Ok(())
@@ -240,6 +245,11 @@ impl Studio {
         );
         self.doc.save()?;
         item.batch.place_symbol(&mut self.doc, item.point)?;
+        if let Some((_, picker)) = &mut self.mounts.current
+            && Arc::ptr_eq(&item.source, &picker.source)
+        {
+            picker.browser.record(item.mark);
+        }
         self.status = format!("已插入 {}", item.batch.title);
         self.setup = true;
         self.invalidate_stage();

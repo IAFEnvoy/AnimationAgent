@@ -1,6 +1,6 @@
 # 声音 API 适配器（JSON v1）
 
-窗口 → AI 模型中心。左侧选择默认配音或转写服务，点「保存默认设置」后下次启动生效。右侧「API 服务」可添加、修改、删除。保存服务时也保存当前默认设置。服务名称唯一。Windows DPAPI 加密配置保存在 `%LOCALAPPDATA%/AnimationAgent/AI/services.dat`，不随工程分享。此说明取代早期设计中「仅预留 API」的描述。
+文件 → 设置 → 模型与服务。在默认服务区选择配音或转写服务，点「保存默认设置」后下次启动生效。左侧分类「API 服务」可添加、修改、删除。保存服务时也保存当前默认设置。服务名称唯一。Windows DPAPI 加密配置保存在 `%LOCALAPPDATA%/AnimationAgent/AI/services.dat`，不随工程分享。此说明取代早期设计中「仅预留 API」的描述。
 
 ## 平台与服务实例
 

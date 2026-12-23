@@ -307,6 +307,8 @@ impl Studio {
             Ok(())
         })?;
         ui.separator();
+        Command::Settings.menu(self, ui)?;
+        ui.separator();
         if action(
             ui,
             opened && self.can_run_commands(),
@@ -345,8 +347,7 @@ impl Studio {
             submenu(ui, "勾选对象", has_scene, |ui| {
                 self.items(ui, &[All, NoneSelected, Invert])
             })?;
-            ui.separator();
-            Command::AiSettings.menu(self, ui)
+            Ok(())
         })?;
         dropdown(ui, smoke, "视图", |ui| {
             if !has_scene {
@@ -486,19 +487,12 @@ impl Studio {
         })?;
         dropdown(ui, smoke, "控制", |ui| self.control_menu(ui))?;
         dropdown(ui, smoke, "窗口", |ui| {
-            if aligned_action(ui, "AI 模型中心…") {
-                self.models.open = true;
-            }
-            ui.separator();
             self.window_menu(ui);
             Ok(())
         })?;
         dropdown(ui, smoke, "帮助", |ui| {
             self.palette_button(ui, true);
             ui.menu_button((mark(false), "快速入门"),|ui|{ui.set_width(282.);ui.label("从“文件 → 打开示例工程”开始。布景模式可编辑对象，按空格播放演出。");ui.label("复制、剪切、变换和排列作用于当前对象。复制可跨场景粘贴，关闭工程后清空。勾选多个对象用于编组和对齐。");ui.label("从“文件 → 导出”保存视频或当前帧。编辑 FLA / XFL 时另存 AniCraft 副本，不覆盖原素材。");});
-            ui.menu_button((mark(false), "键盘快捷键"), |ui| {
-                Command::shortcut_list(ui)
-            });
             ui.menu_button((mark(false), "工作区与面板"), |ui| {
                 ui.set_width(265.);
                 ui.label(
@@ -516,9 +510,6 @@ impl Studio {
             }
             if aligned_action(ui, "通知记录…") {
                 self.notices.history = true;
-            }
-            if check_item(ui, "报错时显示趣味图标", self.notices.mascot) {
-                self.notices.toggle(ui.ctx());
             }
             ui.separator();
             if aligned_action(ui, "关于 AnimationAgent…") {

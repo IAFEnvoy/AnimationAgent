@@ -25,7 +25,6 @@ pub(crate) struct Center {
     recognition: String,
     draft: Option<Profile>,
     editing: String,
-    apis: bool,
     runtimes: runtimes::Page,
     stage: Arc<std::sync::Mutex<String>>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -63,7 +62,6 @@ impl Center {
             }
         }
         if std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("api-editor") {
-            state.apis = true;
             state.draft = Some(PLATFORMS[0].instance());
         }
         state
@@ -133,36 +131,21 @@ impl Center {
             }
         }
     }
-    pub fn show(&mut self, ui: &Ui, doc: &mut super::Document) -> bool {
-        if !self.open {
-            return false;
-        }
+    pub(super) fn profile_count(&self) -> usize { self.profiles.len() }
+    pub(super) fn requested_page(&self) -> super::settings::Page {
+        use super::settings::Page;
+        if self.draft.is_some() { Page::Api } else { Page::Models }
+    }
+    pub(super) fn settings_page(&mut self, ui:&mut Ui, doc:&mut super::Document,height:f32,page:super::settings::Page) {
+        use super::settings::Page;
         if self.entries.is_none() {
             match catalog() {
                 Ok(list) => self.entries = Some(list),
                 Err(e) => self.message = e.to_string(),
             }
         }
-        let modal = egui::Modal::new(egui::Id::unique("ai-center"))
-            .frame(
-                egui::Frame::window(&ui.ctx().global_style())
-                    .fill(Color32::from_rgb(37, 40, 46))
-                    .inner_margin(18.),
-            )
-            .show(ui.ctx(), |ui| {
-                let w = (ui.ctx().content_rect().width() - 90.).clamp(560., 900.);
-                let h = (ui.ctx().content_rect().height() - 210.).clamp(250., 490.);
-                ui.set_width(w);
-                ui.horizontal(|ui| {
-                    ui.heading("AI 模型中心");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("关闭").clicked() {
-                            ui.close();
-                        }
-                    });
-                });
-                ui.add_space(8.);
-                ui.separator();
+        let w=ui.available_width();
+        let h=(height-48.).max(180.);
                 ui.horizontal_top(|ui| {
                     let left = (w * 0.32).min(268.);
                     ui.vertical(|ui| {
@@ -175,20 +158,9 @@ impl Center {
                     ui.add_sized([1., h], egui::Separator::default().vertical());
                     ui.vertical(|ui| {
                         ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(!self.runtimes.open && !self.apis,"本地模型").clicked(){self.apis=false;self.runtimes.open=false;}
-                            if ui.selectable_label(self.runtimes.open,"推理运行时").clicked(){self.runtimes.open=true;self.apis=false;}
-                            ui.selectable_value(
-                                &mut self.apis,
-                                true,
-                                format!("API 服务 · {}", self.profiles.len()),
-                            );
-                            if self.apis{self.runtimes.open=false;}
-                        });
-                        ui.add_space(6.);
                         if self.matte.is_some() && ui.button("取消抠图").clicked(){self.cancel.store(true,Ordering::Relaxed);}
-                        if self.runtimes.open{egui::ScrollArea::vertical().max_height(h-38.).show(ui,|ui|self.runtimes.show(ui,self.entries.as_deref().unwrap_or_default(),self.matte.is_some()));return;}
-                        if self.apis {
+                        if page == Page::Runtime {egui::ScrollArea::vertical().max_height(h-38.).show(ui,|ui|self.runtimes.show(ui,self.entries.as_deref().unwrap_or_default(),self.matte.is_some()));return;}
+                        if page == Page::Api {
                             egui::ScrollArea::vertical()
                                 .id_salt("apis")
                                 .max_height(h - 38.)
@@ -213,7 +185,7 @@ impl Center {
 
                         ui.separator();
                         egui::ScrollArea::vertical()
-                            .max_height(h - 93.)
+                            .max_height(h - 70.)
                             .show(ui, |ui| {
                                 for m in self.entries.iter().flatten() {
                                     if !format!("{} {} {}", m.name, m.category, m.repo)
@@ -352,9 +324,6 @@ impl Center {
                 } else {
                     ui.label(&self.message);
                 }
-            });
-        self.open = !modal.should_close();
-        true
     }
 }
 impl Center {

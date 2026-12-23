@@ -4,7 +4,6 @@ use anyhow::Result;
 use std::sync::atomic::AtomicBool;
 #[derive(Default)]
 pub(super) struct Page {
-    pub open: bool,
     hash: String,
     status: String,
     job: Option<std::thread::JoinHandle<Result<String>>>,
