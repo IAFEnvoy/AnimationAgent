@@ -17,6 +17,7 @@ smoke-index = []
 smoke-sp06 = ["smoke-index", "smoke-workflow"]
 
 [dependencies]
+aa-markdown-ui = { path = "../markdown-ui" }
 aa-agent-api = { path = "../agent-api" }
 screenplay-core = { path = "../screenplay-core" }
 anyhow = "1"

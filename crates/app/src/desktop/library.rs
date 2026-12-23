@@ -10,6 +10,8 @@ use egui::Ui;
 use serde_json::{Value as V, json};
 use std::{fs, path::Path};
 
+#[path = "cast.rs"]
+mod cast_ui;
 mod character;
 mod config;
 mod expression;
@@ -312,7 +314,7 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
             json!({"id":uid(),"name":format!("人物 {count}"),"models":[],"voice":{}}),
         );
     }
-    let templates = arr(&d.p, "compositeCharacters").to_vec();
+    let mut preview_switch = None;
     let actors = arr(&d.p, "actors").to_vec();
     if actors.is_empty() {
         ui.weak("创建人物后，可在剧本里选作说话人。");
@@ -376,6 +378,7 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
                 if variants.is_empty() {
                     ui.weak("暂无模型。可在素材页把选中的图层存为模型。");
                 }
+                let templates = arr(&d.p, "compositeCharacters");
                 for model in &mut updated {
                     let id = st(model, "id").to_owned();
                     ui.push_id(&id, |ui| {
@@ -385,7 +388,7 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
                             let label = if current {
                                 "本场使用中"
                             } else if visible {
-                                "切换到此模型"
+                                "直接切换（自动映射）"
                             } else {
                                 "放入本场"
                             };
@@ -401,6 +404,13 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
                         if let Some(template) =
                             templates.iter().find(|t| t["id"] == model["characterId"])
                         {
+                            if let Some(current) = active.as_deref()
+                                && current != id
+                                && let Some(next) =
+                                    cast_ui::panel(ui, d, person, &id, template, current)
+                            {
+                                preview_switch = Some(next);
+                            }
                             let cover = st(template, "thumbnailPath");
                             if !cover.is_empty() {
                                 expression::thumb(ui, d.root(), cover, 60.);
@@ -409,10 +419,9 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
                         }
                     });
                 }
-                let actor = &mut d.p["actors"][i];
                 ui.add_enabled_ui(!templates.is_empty(), |ui| {
                     ui.menu_button("＋ 绑定模型", |ui| {
-                        for template in &templates {
+                        for template in templates {
                             if ui.button(st(template, "name")).clicked() {
                                 let name = format!("阶段 {}", updated.len() + 1);
                                 updated.push(
@@ -423,6 +432,7 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
                         }
                     });
                 });
+                let actor = &mut d.p["actors"][i];
                 if updated != variants {
                     actor["models"] = json!(updated);
                     actor.as_object_mut().unwrap().remove("characterId");
@@ -446,6 +456,11 @@ pub fn actors(ui: &mut Ui, d: &mut Document, center: &mut super::models::Center)
             .and_then(|objects| objects.iter_mut().find(|o| o["id"] == id))
     {
         layer["visible"] = json!(false);
+    }
+    if let Some((scene, object)) = preview_switch {
+        *d.scene_mut() = scene;
+        d.object = object;
+        return Ok(true);
     }
     if let Some((actor, model)) = placement {
         d.cast_model(&actor, &model)?;

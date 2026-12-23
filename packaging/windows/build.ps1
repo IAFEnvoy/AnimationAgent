@@ -68,6 +68,8 @@ try {
     }
     Copy-Item -LiteralPath 'LICENSE','NOTICE','mcp.example.json' -Destination $stage
     Copy-Item -LiteralPath "$PSScriptRoot/user-guide.md" -Destination "$stage/README.md"
+    New-Item -ItemType Directory -Path "$stage/docs" | Out-Null
+    Copy-Item -Path "$PSScriptRoot/help/*.md" -Destination "$stage/docs"
     foreach ($skill in 'animationagent-mcp','animationagent-effects') {
         $dir = Join-Path $stage "skills/$skill"
         New-Item -ItemType Directory -Force -Path $dir | Out-Null

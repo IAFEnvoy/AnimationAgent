@@ -24,6 +24,11 @@ const CREDITS: &[(&str, &[Credit])] = &[
         &[
             ("egui / eframe", "MIT 或 Apache-2.0", "emilk/egui"),
             (
+                "egui_commonmark",
+                "MIT 或 Apache-2.0",
+                "lampsitter/egui_commonmark",
+            ),
+            (
                 "egui-elegance",
                 "MIT 或 Apache-2.0",
                 "matrix-research-inc/egui-elegance",
@@ -491,25 +496,17 @@ impl Studio {
             Ok(())
         })?;
         dropdown(ui, smoke, "帮助", |ui| {
+            Command::Help.menu(self, ui)?;
             self.palette_button(ui, true);
-            ui.menu_button((mark(false), "快速入门"),|ui|{ui.set_width(282.);ui.label("从“文件 → 打开示例工程”开始。布景模式可编辑对象，按空格播放演出。");ui.label("复制、剪切、变换和排列作用于当前对象。复制可跨场景粘贴，关闭工程后清空。勾选多个对象用于编组和对齐。");ui.label("从“文件 → 导出”保存视频或当前帧。编辑 FLA / XFL 时另存 AniCraft 副本，不覆盖原素材。");});
-            ui.menu_button((mark(false), "工作区与面板"), |ui| {
-                ui.set_width(265.);
-                ui.label(
-                    "拖动面板标签到边缘停靠，拖到舞台中央浮动。关闭的面板可从“窗口”菜单重新打开。",
-                );
-                ui.label("通过“窗口 → 工作区”切换、保存或重置布局。");
-            });
             ui.separator();
-            if aligned_action(ui, "性能诊断与视频代理缓存…") {
-                self.performance.open();
+            if aligned_action(ui, "打开 Markdown 文档…")
+                && let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown"]).pick_file()
+            {
+                self.markdown = Some(aa_markdown_ui::Reader::open(&path).context("无法打开 Markdown 文档，请使用 UTF-8 文本")?);
             }
             if aligned_action(ui, "复制系统诊断信息") {
                 ui.ctx().copy_text(self.tools.diagnostics.clone());
                 self.status = "已复制系统诊断信息（不含工程路径和凭据）".into();
-            }
-            if aligned_action(ui, "通知记录…") {
-                self.notices.history = true;
             }
             ui.separator();
             if aligned_action(ui, "关于 AnimationAgent…") {
@@ -518,6 +515,15 @@ impl Studio {
             Ok(())
         })?;
         Ok(())
+    }
+    pub(super) fn markdown_dialog(&mut self, ui: &Ui) -> bool {
+        if let Some(help) = &mut self.help {
+            if help.dialog(ui.ctx()) { self.help = None; }
+            return true;
+        }
+        let Some(reader) = &mut self.markdown else { return false; };
+        if reader.dialog(ui.ctx()) { self.markdown = None; }
+        true
     }
     pub(super) fn about_dialog(&mut self, ui: &Ui) -> bool {
         if !self.about_open {
@@ -556,8 +562,14 @@ impl Studio {
                     ui.allocate_ui(vec2(16., height), |ui| {
                         ui.add(e::Separator::default().vertical());
                     });
+                    let credits_width = ui.available_width();
                     ui.vertical(|ui| {
-                        ui.set_width(410.);
+                        ui.set_width(credits_width);
+                        let scroll = &mut ui.spacing_mut().scroll;
+                        scroll.floating = false;
+                        scroll.bar_width = 7.;
+                        scroll.bar_inner_margin = 12.;
+                        scroll.bar_outer_margin = 0.;
                         e::ScrollArea::vertical()
                             .max_height(height)
                             .auto_shrink([false, false])

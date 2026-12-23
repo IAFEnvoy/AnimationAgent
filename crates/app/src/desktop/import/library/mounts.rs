@@ -9,6 +9,7 @@ pub(in crate::desktop) struct Mounts {
     paths: Vec<PathBuf>,
     current: Option<(PathBuf, Picker)>,
 }
+#[derive(Clone)]
 pub(in crate::desktop) struct SymbolDrag {
     pub(super) source: Arc<Source>,
     pub(super) index: usize,
@@ -24,6 +25,8 @@ pub(in crate::desktop) struct Placement {
     batch: Batch,
     source: Arc<Source>,
     mark: browser::Mark,
+    pending: Vec<SymbolDrag>,
+    total: usize,
 }
 pub(super) fn config() -> Result<PathBuf> {
     Ok(PathBuf::from(
@@ -146,13 +149,17 @@ impl Studio {
             });
             return Ok(());
         }
-        let Some((_, picker)) = &mut self.mounts.current else {
+        let Some((path, picker)) = &mut self.mounts.current else {
             if !self.mounts.paths.is_empty() {
                 ui.weak("点击文件名重新加载元件库。");
             }
             return Ok(());
         };
         ui.separator();
+        if picker.browser.changed(path) {
+            ui.label("源文件已更改或不可用，请刷新或重新挂载后再插入。");
+            return Ok(());
+        }
         picker.show(ui, true);
         if picker.no_match {
             return Ok(());
@@ -164,6 +171,70 @@ impl Studio {
             ui.weak("独立图片请单选一张后插入。");
         }
         let ready = !busy && !multi && picker.preview.is_none() && picker.end - picker.start < 4096;
+        let drag = SymbolDrag {
+            source: picker.source.clone(),
+            index: picker.index,
+            entry: entry.clone(),
+            start: picker.start - 1,
+            end: picker.end,
+            partial: picker.partial,
+        };
+        let duplicate = picker
+            .queue
+            .iter()
+            .any(|d| d.index == drag.index && d.start == drag.start && d.end == drag.end);
+        let mut launch = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    ready && !duplicate && picker.queue.len() < 16,
+                    e::Button::new(if duplicate {
+                        "已加入"
+                    } else {
+                        "加入批量"
+                    }),
+                )
+                .on_hover_text("最多 16 个选区，按顺序逐项插入；失败停止，保留已插入项")
+                .clicked()
+            {
+                picker.queue.push(drag.clone());
+            }
+            if !picker.queue.is_empty() {
+                launch = ui
+                    .add_enabled(
+                        !busy,
+                        e::Button::new(format!("批量插入 ({})", picker.queue.len())),
+                    )
+                    .clicked();
+                if ui.add_enabled(!busy, e::Button::new("清空")).clicked() {
+                    picker.queue.clear();
+                }
+            }
+        });
+        if !picker.queue.is_empty() {
+            ui.collapsing("待插入选区", |ui| {
+                picker.queue.retain(|d| {
+                    ui.horizontal(|ui| {
+                        let keep = !ui.add_enabled(!busy, e::Button::new("×")).clicked();
+                        ui.add(
+                            e::Label::new(format!("{}–{} · {}", d.start + 1, d.end, d.entry.name))
+                                .truncate(),
+                        )
+                        .on_hover_text(&d.entry.name);
+                        keep
+                    })
+                    .inner
+                });
+            });
+        }
+        if launch && !picker.queue.is_empty() {
+            let mut pending = picker.queue.clone();
+            let total = pending.len();
+            pending.reverse();
+            let first = pending.pop().unwrap();
+            self.place_next(&first, vec2(0.5, 0.5), pending, total)?;
+            return Ok(());
+        }
         let response = ui.add_enabled(
             ready,
             e::Button::new("拖到舞台 · 点击居中插入")
@@ -171,14 +242,6 @@ impl Studio {
                 .truncate(),
         );
         if response.clicked() || response.drag_started_by(e::PointerButton::Primary) {
-            let drag = SymbolDrag {
-                source: picker.source.clone(),
-                index: picker.index,
-                entry: entry.clone(),
-                start: picker.start - 1,
-                end: picker.end,
-                partial: picker.partial,
-            };
             if response.clicked() {
                 self.place_symbol(&drag, vec2(0.5, 0.5))?;
             } else {
@@ -198,6 +261,15 @@ impl Studio {
         &mut self,
         drag: &SymbolDrag,
         uv: e::Vec2,
+    ) -> Result<()> {
+        self.place_next(drag, uv, vec![], 0)
+    }
+    fn place_next(
+        &mut self,
+        drag: &SymbolDrag,
+        uv: e::Vec2,
+        pending: Vec<SymbolDrag>,
+        total: usize,
     ) -> Result<()> {
         self.can_place()?;
         ensure!(self.worker.is_none(), "正在处理其他任务");
@@ -222,9 +294,15 @@ impl Studio {
             end: drag.end,
             partial: drag.partial,
         };
-        self.status = "正在读取选中元件…".into();
+        let progress = if total > 0 {
+            format!("{}/{} · ", total - pending.len(), total)
+        } else {
+            String::new()
+        };
+        self.status = format!("{progress}正在读取 {}…", drag.entry.name);
         self.job(move || {
-            let batch = Batch::extract_media(&req)?;
+            let batch = Batch::extract_media(&req)
+                .with_context(|| format!("{progress}读取 {} 失败", req.entry.name))?;
             let mark = browser::Mark::new(&req.entry, req.start, req.end, req.partial);
             Ok(Finished::Placed(Placement {
                 project,
@@ -233,11 +311,13 @@ impl Studio {
                 batch,
                 source,
                 mark,
+                pending,
+                total,
             }))
         });
         Ok(())
     }
-    pub(in crate::desktop) fn finish_placement(&mut self, item: Placement) -> Result<()> {
+    pub(in crate::desktop) fn finish_placement(&mut self, mut item: Placement) -> Result<()> {
         self.can_place()?;
         ensure!(
             self.doc.path == item.project && self.doc.scene()["id"] == item.scene,
@@ -248,11 +328,28 @@ impl Studio {
         if let Some((_, picker)) = &mut self.mounts.current
             && Arc::ptr_eq(&item.source, &picker.source)
         {
+            if item.total > 0 && !picker.queue.is_empty() {
+                picker.queue.remove(0);
+            }
             picker.browser.record(item.mark);
         }
         self.status = format!("已插入 {}", item.batch.title);
         self.setup = true;
         self.invalidate_stage();
+        if let Some(next) = item.pending.pop() {
+            let offset = (item.total - item.pending.len() - 1) as f32;
+            self.place_next(
+                &next,
+                vec2(
+                    0.5 + 0.06 * (offset % 4.),
+                    0.5 + 0.06 * (offset / 4.).floor(),
+                ),
+                item.pending,
+                item.total,
+            )?;
+        } else if item.total > 0 {
+            self.status = format!("已插入 {} 个选区", item.total);
+        }
         Ok(())
     }
 }
@@ -264,7 +361,7 @@ fn mounted_sample_roundtrip() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let target = dir.path().join("test.aaproj");
     crate::editor::create(&target)?;
-    let mut doc = Document::open(&target)?;
+    let doc = Document::open(&target)?;
     let count = doc.objs().len();
     let scene = doc.scene()["id"].clone();
     let camera = doc.scene()["setup"]["camera"].clone();
@@ -275,18 +372,39 @@ fn mounted_sample_roundtrip() -> Result<()> {
         .enumerate()
         .find(|(_, e)| e.name == name)
         .context("没有指定元件")?;
-    let req = Selection {
+    let first = SymbolDrag {
+        source: picker.source.clone(),
         partial: true,
-        path: picker.source.path.clone(),
         index,
         entry: entry.clone(),
         start: 0,
         end: 1,
     };
-    let point = [n(&camera, "x", 3360.), n(&camera, "y", 1400.)];
-    for _ in 0..2 {
-        Batch::extract_media(&req)?.place_symbol(&mut doc, point)?;
+    let mut second = first.clone();
+    if entry.count > 1 {
+        second.start = 1;
+        second.end = 2;
     }
+    let mut studio = Studio {
+        doc,
+        ..Default::default()
+    };
+    studio.place_next(&first, vec2(0.5, 0.5), vec![second], 2)?;
+    for _ in 0..2 {
+        let result = studio
+            .worker
+            .as_ref()
+            .context("未启动元件任务")?
+            .recv_timeout(std::time::Duration::from_secs(90))??;
+        studio.finish_task();
+        let Finished::Placed(item) = result else {
+            anyhow::bail!("非插入任务")
+        };
+        studio.finish_placement(item)?;
+    }
+    assert!(studio.worker.is_none());
+    assert_eq!(studio.status, "已插入 2 个选区");
+    let mut doc = studio.doc;
     drop(picker);
     doc.save()?;
     drop(doc);

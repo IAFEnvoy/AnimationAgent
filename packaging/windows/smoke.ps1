@@ -48,7 +48,7 @@ try {
     foreach ($name in 'effect.xml','effect.wgsl') {
         if (!(Test-Path -LiteralPath "$dest/effects/soft_light/$name")) { throw "柔光特效缺失 $name" }
     }
-    if (Test-Path -LiteralPath "$dest/docs") { throw '安装包不应包含开发文档' }
+    if (!(Test-Path -LiteralPath "$dest/docs/01-start.md") -or (Test-Path -LiteralPath "$dest/docs/TODO.md")) { throw '帮助中心文件异常' }
     foreach ($skill in 'animationagent-mcp','animationagent-effects') {
         $body = Get-Content -Raw -LiteralPath "$dest/skills/$skill/SKILL.md"
         if ($body -notmatch "(?m)^name: $skill\s*$" -or $body -notmatch '(?m)^description: .+') { throw "Skill 元数据错误 $skill" }

@@ -678,7 +678,7 @@ fn chat_turn(ui: &mut Ui, turn: &ChatTurn, busy: bool, is_last: bool, retry: &mu
                     });
             }
             if !turn.answer.is_empty() {
-                ui.add(e::Label::new(R::new(turn.answer.as_str()).size(14.)).wrap());
+                aa_markdown_ui::show(ui, turn.id, &turn.answer);
             }
             match turn.status {
                 TurnStatus::Streaming => {

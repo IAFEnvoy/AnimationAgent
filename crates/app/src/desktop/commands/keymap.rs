@@ -140,19 +140,43 @@ impl Keymap {
         }
     }
     fn read(path: &Path) -> Result<Self> {
+        Self::parse(path, false)
+    }
+    fn parse(path: &Path, import: bool) -> Result<Self> {
         let mut map = Self::default();
-        if !path.try_exists()? {
+        if !import && !path.try_exists()? {
             return Ok(map);
         }
         let data: FileMap = serde_json::from_slice(&std::fs::read(path)?)?;
+        if import {
+            anyhow::ensure!(!data.is_empty(), "快捷键文件为空");
+            for id in data.keys() {
+                anyhow::ensure!(
+                    map.rows.iter().any(|r| format!("{:?}", r.action) == *id),
+                    "未知操作：{id}"
+                );
+            }
+        }
         let mut seen = vec![];
         for row in &mut map.rows {
             if let Some(keys) = data.get(&format!("{:?}", row.action)) {
                 anyhow::ensure!(keys.len() <= 2, "快捷键数量超限");
                 row.keys.clear();
                 for v in keys {
+                    let key = Key::from_name(&v.key).context("未知按键")?;
+                    anyhow::ensure!(
+                        pressed(&e::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            physical_key: None,
+                            modifiers: Modifiers::NONE
+                        })
+                        .is_some(),
+                        "不能单独绑定修饰键"
+                    );
                     row.keys.push(chord(
-                        Key::from_name(&v.key).context("未知按键")?,
+                        key,
                         Modifiers {
                             command: v.ctrl,
                             shift: v.shift,
@@ -193,6 +217,20 @@ impl Keymap {
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(&mut file, &data)?;
         file.persist(path)?;
+        Ok(())
+    }
+    fn restore(&mut self, index: usize, path: &Path) -> Result<()> {
+        let keys = Self::default().rows[index].keys.clone();
+        for (i, row) in self.rows.iter().enumerate() {
+            if i != index && row.keys.iter().any(|k| keys.contains(k)) {
+                anyhow::bail!("默认快捷键已用于「{}」", row.name);
+            }
+        }
+        let old = std::mem::replace(&mut self.rows[index].keys, keys);
+        if let Err(err) = self.save(path) {
+            self.rows[index].keys = old;
+            return Err(err);
+        }
         Ok(())
     }
     fn change(
@@ -317,11 +355,40 @@ impl Keymap {
                 .add(
                     e::TextEdit::singleline(query)
                         .hint_text("搜索操作或按键")
-                        .desired_width((ui.available_width() - 115.).max(100.)),
+                        .desired_width((ui.available_width() - 222.).max(100.)),
                 )
                 .has_focus()
             {
                 self.cancel();
+            }
+            let picker = || rfd::FileDialog::new().add_filter("快捷键 JSON", &["json"]);
+            if ui
+                .button("导入")
+                .on_hover_text("替换整个方案，缺省操作恢复默认")
+                .clicked()
+            {
+                self.cancel();
+                if let Some(path) = picker().pick_file() {
+                    match Self::parse(&path, true).and_then(|map| {
+                        map.save(&Self::path()?)?;
+                        Ok(map)
+                    }) {
+                        Ok(map) => {
+                            *self = map;
+                            self.note = "已导入快捷键".into()
+                        }
+                        Err(err) => self.note = format!("导入失败，未修改：{err}"),
+                    }
+                }
+            }
+            if ui.button("导出").clicked() {
+                self.cancel();
+                if let Some(path) = picker().set_file_name("keymap.json").save_file() {
+                    self.note = match self.save(&path) {
+                        Ok(()) => "已导出快捷键".into(),
+                        Err(err) => format!("导出失败：{err}"),
+                    };
+                }
             }
             ui.menu_button("恢复默认", |ui| {
                 if ui.button("确认恢复全部快捷键").clicked() {
@@ -343,6 +410,8 @@ impl Keymap {
         }
         ui.separator();
         let mut clear = None;
+        let mut restore = None;
+        let defaults = Self::default();
         e::ScrollArea::vertical()
             .max_height(h - 75.)
             .show(ui, |ui| {
@@ -364,7 +433,17 @@ impl Keymap {
                     found = true;
                     ui.push_id(i, |ui| {
                         ui.horizontal(|ui| {
-                            let w = ui.available_width();
+                            let w = ui.available_width() - 56.;
+                            if ui
+                                .add_enabled(
+                                    row.keys != defaults.rows[i].keys,
+                                    e::Button::new("恢复"),
+                                )
+                                .on_hover_text("恢复此操作的默认快捷键")
+                                .clicked()
+                            {
+                                restore = Some(i);
+                            }
                             let slot = ((w - 180.) / 2.).clamp(105., 190.);
                             ui.add_sized(
                                 [(w - 2. * slot - 24.).max(65.), 30.],
@@ -407,6 +486,13 @@ impl Keymap {
                     ui.weak("没有匹配的操作");
                 }
             });
+        if let Some(i) = restore {
+            self.cancel();
+            self.note = match Self::path().and_then(|path| self.restore(i, &path)) {
+                Ok(()) => "已恢复此操作".into(),
+                Err(err) => format!("未修改：{err}"),
+            };
+        }
         if let Some((i, j)) = clear {
             self.update(i, j, None);
         }
@@ -460,6 +546,22 @@ mod tests {
         assert_eq!(map.rows[i].keys, [second]);
         map.change(i, 0, None, &path)?;
         assert!(Keymap::read(&path)?.rows[i].keys.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn import_and_restore_one() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("map.json");
+        let mut map = Keymap::default();
+        map.change(0, 0, None, &path)?;
+        let mut map = Keymap::parse(&path, true)?;
+        assert!(map.rows[0].keys.is_empty());
+        assert!(map.restore(0, dir.path()).is_err());
+        assert!(map.rows[0].keys.is_empty());
+        map.restore(0, &path)?;
+        assert_eq!(Keymap::read(&path)?.rows[0].keys, [TOGGLE_PALETTE]);
+        std::fs::write(&path, r#"{"unknown":[]}"#)?;
+        assert!(Keymap::parse(&path, true).is_err());
         Ok(())
     }
     #[test]

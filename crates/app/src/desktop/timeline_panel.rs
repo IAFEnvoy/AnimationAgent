@@ -1,4 +1,5 @@
 use super::*;
+mod edits;
 mod video;
 mod viewport;
 use viewport::ViewState;
@@ -168,6 +169,7 @@ impl Studio {
                         });
                 if let Some(nearest) = std::iter::once(0.)
                     .chain(boundaries)
+                    .chain(edits::markers(self.doc.scene(), total))
                     .chain(videos.iter().flat_map(|&i| {
                         let object = &self.doc.objs()[i];
                         let clip = VideoClip::read(object, asset(&self.doc.p, object));
@@ -413,6 +415,24 @@ impl Studio {
                     color,
                 );
             }
+        }
+        for ms in edits::markers(self.doc.scene(), total) {
+            let px = x(ms);
+            let gold = C::from_rgb(250, 190, 65);
+            painter.vline(
+                px,
+                ruler_y + 12.0..=rect.bottom(),
+                Stroke::new(1., gold.gamma_multiply(0.5)),
+            );
+            painter.add(e::Shape::convex_polygon(
+                vec![
+                    pos2(px - 5., ruler_y + 10.),
+                    pos2(px + 5., ruler_y + 10.),
+                    pos2(px, ruler_y + 17.),
+                ],
+                gold,
+                Stroke::NONE,
+            ));
         }
         let px = x(self.time);
         let playhead = C::from_rgb(248, 92, 106);

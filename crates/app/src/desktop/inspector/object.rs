@@ -1,4 +1,5 @@
 use super::*;
+mod batch;
 mod grading;
 mod video;
 pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
@@ -56,6 +57,7 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
     ui.separator();
 
     if tab == 0 {
+        section(ui, "属性粘贴与批量调整", false, |ui| batch::panel(ui, d, i));
         section(ui, "变换", true, |ui| {
             layer_transform(ui, &mut d.scene_mut()["setup"]["objects"][i]);
         });

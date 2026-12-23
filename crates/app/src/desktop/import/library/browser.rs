@@ -34,6 +34,8 @@ impl Mark {
 }
 #[derive(Default, Serialize, Deserialize)]
 struct History {
+    #[serde(default)]
+    tags: std::collections::BTreeMap<String, String>,
     stars: Vec<Mark>,
     recent: Vec<Mark>,
 }
@@ -69,6 +71,11 @@ pub(super) struct Browser {
     history: History,
     warning: String,
     folder: String,
+    check_at: std::time::Instant,
+    stale: bool,
+    categories: Vec<&'static str>,
+    category: &'static str,
+    editing: Option<(usize, String)>,
     folders: std::collections::BTreeMap<String, BTreeSet<String>>,
     tab: usize,
     pub(super) stamp: Option<String>,
@@ -104,6 +111,11 @@ impl Browser {
             history,
             warning,
             folder: String::new(),
+            check_at: std::time::Instant::now(),
+            stale: false,
+            categories: entries.iter().map(|e| category(&e.name)).collect(),
+            category: "全部分类",
+            editing: None,
             folders,
             tab: 0,
             stamp,
@@ -120,9 +132,60 @@ impl Browser {
             self.warning = e.to_string();
         }
     }
-    pub(super) fn matches(&self, e: &Entry) -> bool {
+    pub(super) fn matches(&self, i: usize, e: &Entry, search: &str) -> bool {
+        let cat = self.categories[i];
         e.name.starts_with(&self.folder)
+            && (self.category == "全部分类" || cat == self.category)
+            && (search.is_empty()
+                || e.name.to_lowercase().contains(search)
+                || cat.contains(search)
+                || self
+                    .history
+                    .tags
+                    .get(&e.name)
+                    .is_some_and(|tags| tags.to_lowercase().contains(search)))
     }
+    pub(super) fn changed(&mut self, path: &Path) -> bool {
+        let now = std::time::Instant::now();
+        if now >= self.check_at {
+            self.check_at = now + std::time::Duration::from_secs(3);
+            self.stale = stamp(path, &self.key) != self.stamp || self.stamp.is_none();
+        }
+        self.stale
+    }
+}
+const CATEGORIES: &[(&str, &[&str])] = &[
+    ("嘴型", &["嘴", "口型", "mouth", "lip sync"]),
+    (
+        "表情",
+        &["表情", "眼", "眉", "笑", "哭", "eye", "expression"],
+    ),
+    ("头部", &["头", "脸", "发型", "head", "face"]),
+    (
+        "身体",
+        &[
+            "身", "手", "脚", "腿", "胳膊", "衣服", "arm", "hand", "body", "leg",
+        ],
+    ),
+    (
+        "动作",
+        &[
+            "动作", "走路", "跳跃", "跑步", "攻击", "walk", "run", "jump",
+        ],
+    ),
+    ("背景", &["背景", "场景", "background"]),
+    ("特效", &["特效", "爆炸", "光效", "effect"]),
+];
+fn category(name: &str) -> &'static str {
+    let lower = name.to_lowercase();
+    for part in lower.rsplit('/') {
+        for &(label, words) in CATEGORIES {
+            if words.iter().any(|w| part.contains(w)) {
+                return label;
+            }
+        }
+    }
+    "其他"
 }
 fn stamp(path: &Path, key: &str) -> Option<String> {
     let m = fs::metadata(path).ok()?;
@@ -142,6 +205,16 @@ impl Picker {
                 ui.selectable_value(&mut b.tab, i, *label);
             }
         });
+        e::ComboBox::from_id_salt("symbol category")
+            .selected_text(b.category)
+            .show_ui(ui, |ui| {
+                for label in std::iter::once("全部分类")
+                    .chain(CATEGORIES.iter().map(|v| v.0))
+                    .chain(["其他"])
+                {
+                    ui.selectable_value(&mut b.category, label, label);
+                }
+            });
         if !b.warning.is_empty() {
             ui.add(e::Label::new("收藏未能读写").truncate())
                 .on_hover_text(&b.warning);
@@ -237,6 +310,7 @@ impl Picker {
                 }
                 self.search.clear();
                 self.kind = 0;
+                b.category = "全部分类";
                 b.folder.clear();
             } else {
                 self.error = "该记录与当前元件库不匹配".into();
@@ -245,6 +319,49 @@ impl Picker {
     }
     pub(super) fn star(&mut self, ui: &mut Ui) {
         let b = &mut self.browser;
+        let name = &self.entries[self.index].name;
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(b.categories[self.index]);
+            if ui.small_button("编辑标签").clicked() {
+                b.editing = Some((
+                    self.index,
+                    b.history.tags.get(name).cloned().unwrap_or_default(),
+                ));
+            }
+            if let Some(tags) = b.history.tags.get(name) {
+                ui.label(tags);
+            }
+        });
+        if let Some((i, text)) = &mut b.editing {
+            if *i != self.index {
+                b.editing = None;
+            } else {
+                ui.add(
+                    e::TextEdit::singleline(text)
+                        .hint_text("标签用空格分开，留空清除")
+                        .char_limit(80)
+                        .desired_width(f32::INFINITY),
+                );
+                let mut done = false;
+                ui.horizontal(|ui| {
+                    if ui.button("保存标签").clicked() {
+                        if text.trim().is_empty() {
+                            b.history.tags.remove(name);
+                        } else {
+                            b.history.tags.insert(name.clone(), text.trim().to_owned());
+                        }
+                        done = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        done = true;
+                    }
+                });
+                if done {
+                    b.editing = None;
+                    b.persist();
+                }
+            }
+        }
         let mark = Mark::new(
             &self.entries[self.index],
             self.start - 1,
@@ -362,6 +479,14 @@ pub(super) fn cached(req: Selection, stamp: Option<String>) -> Result<Vec<image:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn category_and_legacy_history() {
+        assert_eq!(category("身体/HEAD/嘴型 2"), "嘴型");
+        assert_eq!(category("表情/元件 1"), "表情");
+        assert_eq!(category("元件 1"), "其他");
+        let old: History = serde_json::from_str(r#"{"recent":[],"stars":[]}"#).unwrap();
+        assert!(old.tags.is_empty());
+    }
     #[test]
     fn ranges_and_navigation() {
         let e = Entry {

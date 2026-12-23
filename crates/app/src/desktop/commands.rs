@@ -15,6 +15,7 @@ pub(super) enum Command {
     Fit,
     Inspector,
     Agent,
+    Help,
     Settings,
     Models,
     Shortcuts,
@@ -321,6 +322,13 @@ const ENTRIES: &[Entry] = &[
         shortcut: None,
     },
     Entry {
+        id: Command::Help,
+        group: "帮助",
+        name: "帮助中心",
+        keywords: "help 文档 快速入门 使用指南 工作区",
+        shortcut: key(e::Modifiers::NONE, e::Key::F1),
+    },
+    Entry {
         id: Command::Settings,
         group: "文件",
         name: "设置…",
@@ -371,6 +379,7 @@ impl Command {
         match self {
             Self::New
             | Self::Open
+            | Self::Help
             | Self::Settings
             | Self::Models
             | Self::Shortcuts
@@ -439,6 +448,7 @@ impl Command {
                 app.inspector_hidden = false;
                 app.workspace.request(PanelId::Agent);
             }
+            Self::Help => app.help = Some(aa_markdown_ui::HelpCenter::open()),
             Self::Settings => app.preferences.open(settings::Page::General),
             Self::Models => app.preferences.open(settings::Page::Models),
             Self::Shortcuts => app.preferences.open(settings::Page::Keys),
@@ -451,7 +461,7 @@ impl Command {
 
     pub(super) fn menu(self, app: &mut Studio, ui: &mut Ui) -> Result<()> {
         let entry = self.entry();
-        let mut button = if matches!(self, Self::Fit | Self::Play) {
+        let mut button = if matches!(self, Self::Fit | Self::Play | Self::Help) {
             e::Button::new((super::menu::mark(false), entry.name))
         } else {
             e::Button::new(entry.name)

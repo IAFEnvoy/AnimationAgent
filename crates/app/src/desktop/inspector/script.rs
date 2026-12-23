@@ -1,4 +1,5 @@
 mod acting;
+mod reuse;
 use super::*;
 use crate::project::cast::{bind, on_stage, speaker_actor};
 pub fn script_panel(
@@ -457,6 +458,7 @@ pub(in crate::desktop) fn actions_panel(
         }
     });
     let max = boundaries.len() - 1;
+    reuse::paste(ui, b, obj, slot, max);
     let marks = arr(&b["ttsConfig"], "aaCharacters").to_vec();
     let mut remove = None;
     if let Some(actions) = b.get_mut("actions").and_then(V::as_array_mut) {
@@ -490,6 +492,7 @@ pub(in crate::desktop) fn actions_panel(
                 let k = st(a, "type").to_string();
                 ui.horizontal(|ui| {
                     ui.strong(format!("{} · {}", rank + 1, k));
+                    reuse::copy(ui, a);
                     if ui.small_button("删除").clicked() {
                         remove = Some(i)
                     }

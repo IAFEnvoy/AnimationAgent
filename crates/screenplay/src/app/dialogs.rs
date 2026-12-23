@@ -282,7 +282,7 @@ impl ScreenplayApp {
                             ("与动画编辑器协作", "将已保存的剧本发送到动画编辑器，在导入前确认人物和场景的对应关系。")
                         ] {ui.strong(title);ui.weak(detail);ui.add_space(8.);}
                         ui.separator();ui.strong("主要开源依赖");
-                        for (name,license,repo) in [("egui / eframe","MIT 或 Apache-2.0","emilk/egui"),("egui-elegance","MIT 或 Apache-2.0","matrix-research-inc/egui-elegance"),("rusqlite","MIT","rusqlite/rusqlite")] {
+                        for (name,license,repo) in [("egui / eframe","MIT 或 Apache-2.0","emilk/egui"),("egui_commonmark","MIT 或 Apache-2.0","lampsitter/egui_commonmark"),("egui-elegance","MIT 或 Apache-2.0","matrix-research-inc/egui-elegance"),("rusqlite","MIT","rusqlite/rusqlite")] {
                             ui.horizontal(|ui| {ui.hyperlink_to(name,format!("https://github.com/{repo}"));ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.weak(license);});});
                         }
                     });

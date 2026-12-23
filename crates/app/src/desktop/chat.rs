@@ -656,13 +656,6 @@ impl Studio {
                     chat.sessions.push(Session::default());
                     chat.active = chat.sessions.len() - 1;
                 }
-                if ui
-                    .add(e::Button::new("设置").frame(false))
-                    .on_hover_text("AI 设置")
-                    .clicked()
-                {
-                    chat.settings();
-                }
                 if chat.active != id {
                     chat.error.clear();
                     chat.persist();
@@ -773,7 +766,7 @@ impl Studio {
                             });
                     }
                     if !r.answer.is_empty() {
-                        answer(ui, &r.answer);
+                        aa_markdown_ui::show(ui, (active, i, j), &r.answer);
                     }
                     r.question_ui(ui);
                 }
@@ -983,44 +976,6 @@ impl Studio {
             ui.ctx().request_repaint();
         }
     }
-}
-
-// Lightweight Markdown for streamed answers. Never load remote resources.
-fn answer(ui: &mut Ui, text: &str) {
-    let mut job = e::text::LayoutJob::default();
-    let mut code = false;
-    for line in text.lines() {
-        if line.starts_with("```") {
-            code = !code;
-            continue;
-        }
-        let heading =
-            !code && line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
-        let line = if heading {
-            line.trim_start_matches('#').trim_start()
-        } else {
-            line
-        };
-        if !job.text.is_empty() {
-            job.append("\n", 0., Default::default())
-        }
-        for (i, span) in line.split("**").enumerate() {
-            let mut style = e::TextFormat::simple(
-                e::FontId::proportional(if heading { 16. } else { 14. }),
-                if heading || i % 2 == 1 {
-                    MINT
-                } else {
-                    C::from_gray(225)
-                },
-            );
-            if code {
-                style.font_id = e::FontId::monospace(13.);
-                style.background = INK
-            }
-            job.append(span, 0., style);
-        }
-    }
-    ui.add(e::Label::new(job).wrap().selectable(true));
 }
 
 #[test]

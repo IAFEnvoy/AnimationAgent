@@ -3,6 +3,7 @@ pub(in crate::desktop) mod mounts;
 use super::*;
 pub(in crate::desktop) struct Picker {
     browser: browser::Browser,
+    queue: Vec<mounts::SymbolDrag>,
     source: std::sync::Arc<Source>,
     partial: bool,
     no_match: bool,
@@ -110,6 +111,7 @@ impl Picker {
         let entries = Batch::list_media(&source.path)?;
         let end = entries.first().context("没有可选媒体")?.count.min(32);
         Ok(Picker {
+            queue: Vec::new(),
             browser: browser::Browser::new(&path, &entries),
             source: std::sync::Arc::new(source),
             partial: true,
@@ -135,7 +137,7 @@ impl Picker {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 e::TextEdit::singleline(&mut self.search)
-                    .hint_text("搜索元件或序列")
+                    .hint_text("搜索名称、标签或分类")
                     .desired_width(220_f32.min(ui.available_width())),
             );
             for (i, label) in ["全部", "元件", "序列", "图片"].iter().enumerate() {
@@ -147,8 +149,8 @@ impl Picker {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, v)| {
-                self.browser.matches(v)
+            .filter(|(i, v)| {
+                self.browser.matches(*i, v, &search)
                     && (self.kind == 0
                         || self.kind
                             == if v.symbol {
@@ -158,7 +160,6 @@ impl Picker {
                             } else {
                                 3
                             })
-                    && (search.is_empty() || v.name.to_lowercase().contains(&search))
             })
             .map(|(i, _)| i)
             .collect();
@@ -364,6 +365,20 @@ impl Picker {
                             button
                         },
                     );
+                    if mounted && self.textures.len() > 1 && !tile.dragged() {
+                        tile.clone().on_hover_ui(|ui| {
+                            let n = self.textures.len();
+                            let index = (i - start + (ui.input(|i| i.time) * 10.) as usize) % n;
+                            ui.add(
+                                e::Image::new(&self.textures[index])
+                                    .fit_to_exact_size(vec2(180., 135.))
+                                    .maintain_aspect_ratio(true),
+                            );
+                            ui.weak(format!("本页预览 · 第 {} 帧", start + index + 1));
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(100));
+                        });
+                    }
                     if mounted && tile.drag_started_by(e::PointerButton::Primary) {
                         tile.dnd_set_drag_payload(mounts::SymbolDrag {
                             source: self.source.clone(),

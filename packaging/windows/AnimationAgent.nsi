@@ -162,6 +162,58 @@ integrate:
 done:
 SectionEnd
 
+LangString DesktopGroup ${LANG_SIMPCHINESE} "创建桌面快捷方式"
+LangString DesktopGroup ${LANG_ENGLISH} "Create desktop shortcuts"
+!ifdef AA_TEST_ROOT
+  !define LINKDIR "$INSTDIR\test-desktop"
+!else
+  !define LINKDIR "$DESKTOP"
+!endif
+SectionGroup "$(DesktopGroup)"
+  Section "AnimationAgent" SecDesktop
+  SectionEnd
+  Section /o "AnimationAgent Script" SecScriptDesktop
+  SectionEnd
+SectionGroupEnd
+
+!macro ReadDesktopChoice SECTION VALUE OPTION
+  ClearErrors
+  ${GetOptions} $0 "/${OPTION}=" $1
+  ${If} ${Errors}
+    ClearErrors
+    ReadRegDWORD $1 HKCU "${UNKEY}" "${VALUE}"
+  ${EndIf}
+  ${IfNot} ${Errors}
+    ${If} $1 == 1
+      !insertmacro SelectSection ${SECTION}
+    ${ElseIf} $1 == 0
+      !insertmacro UnselectSection ${SECTION}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro RemoveDesktopLink VALUE NAME
+  ReadRegDWORD $2 HKCU "${UNKEY}" "${VALUE}"
+  ${If} $2 == 1
+    Delete "${LINKDIR}\${NAME}.lnk"
+  ${EndIf}
+!macroend
+
+!macro ApplyDesktopLink SECTION VALUE NAME EXE
+  ${If} ${SectionIsSelected} ${SECTION}
+    ClearErrors
+    CreateShortcut "${LINKDIR}\${NAME}.lnk" "$INSTDIR\${EXE}"
+    ${If} ${Errors}
+      DetailPrint "Failed to create ${NAME} desktop shortcut"
+    ${Else}
+      WriteRegDWORD HKCU "${UNKEY}" "${VALUE}" 1
+    ${EndIf}
+  ${Else}
+    !insertmacro RemoveDesktopLink ${VALUE} "${NAME}"
+    WriteRegDWORD HKCU "${UNKEY}" "${VALUE}" 0
+  ${EndIf}
+!macroend
+
 SectionGroup "$(AssocGroup)"
   Section "$(ProjectType) (.aaproj)" SecProject
   SectionEnd
@@ -179,6 +231,12 @@ Section -RegisterFiles
   ${GetOptions} $0 "/NOINTEGRATION" $1
   IfErrors +2
   Goto skipFiles
+  SetOutPath "$INSTDIR"
+  !ifdef AA_TEST_ROOT
+    CreateDirectory "${LINKDIR}"
+  !endif
+  !insertmacro ApplyDesktopLink ${SecDesktop} DesktopEditor "AnimationAgent" animation-agent.exe
+  !insertmacro ApplyDesktopLink ${SecScriptDesktop} DesktopScript "AnimationAgent Script" screenplay.exe
   !insertmacro ApplyAssociations
 skipFiles:
 SectionEnd
@@ -196,6 +254,8 @@ Section "un.$(KeepData)"
     Delete "$SMPROGRAMS\AnimationAgent Script.lnk"
     Delete "$SMPROGRAMS\AnimationAgent.lnk"
   !endif
+    !insertmacro RemoveDesktopLink DesktopEditor "AnimationAgent"
+    !insertmacro RemoveDesktopLink DesktopScript "AnimationAgent Script"
     !insertmacro RemoveAssociations
     DeleteRegKey HKCU "${UNKEY}"
   ${EndIf}
@@ -240,6 +300,9 @@ runtimeMissing:
     SetErrorLevel 2
     Abort
 runtimeReady:
+  ${GetParameters} $0
+  !insertmacro ReadDesktopChoice ${SecDesktop} DesktopEditor DESKTOP
+  !insertmacro ReadDesktopChoice ${SecScriptDesktop} DesktopScript SCRIPTDESKTOP
   !insertmacro RestoreChoice ${SecProject} .aaproj
   !insertmacro RestoreChoice ${SecPack} .aapack
   !insertmacro RestoreChoice ${SecScript} .aascript

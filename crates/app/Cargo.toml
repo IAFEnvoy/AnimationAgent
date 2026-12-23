@@ -10,6 +10,7 @@ name = "aa_core"
 path = "src/runtime.rs"
 
 [dependencies]
+aa-markdown-ui = { path = "../markdown-ui" }
 aa-agent-api = { path = "../agent-api" }
 aa-animate-core = { path = "../animate-core" }
 aa-typed-xml = { path = "../typed-xml" }

@@ -83,6 +83,7 @@ impl ViewState {
                     }
                 }
             });
+            edits::controls(ui, studio);
             let label = if studio.tools.range.enabled {
                 "I–O 循环中"
             } else {

@@ -11,6 +11,18 @@ function Run([string]$exe,[string]$arguments) {
     $p = Start-Process -WindowStyle Hidden -FilePath $exe -ArgumentList $arguments -PassThru -Wait
     if ($p.ExitCode) { throw "$exe returned $($p.ExitCode)" }
 }
+function CheckDesktop([bool]$editor,[bool]$scriptLink) {
+    $shell=New-Object -ComObject WScript.Shell
+    foreach ($name in 'AnimationAgent','AnimationAgent Script') {
+        $file="$dest\test-desktop\$name.lnk"
+        $expected=if($name -eq 'AnimationAgent'){$editor}else{$scriptLink}
+        if ((Test-Path -LiteralPath $file) -ne $expected) {throw "Unexpected shortcut state: $name"}
+        if ($expected) {
+            $exe=if($name -eq 'AnimationAgent'){'animation-agent.exe'}else{'screenplay.exe'}
+            if ($shell.CreateShortcut($file).TargetPath -ne "$dest\$exe") {throw "Bad target: $name"}
+        }
+    }
+}
 function Expect([string]$sub,[string]$name,$expected) {
     $actual = [Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\$key\Classes\$sub",$name,$null)
     if ($actual -cne $expected) { throw "$sub [$name]: expected <$expected>, got <$actual>" }
@@ -38,9 +50,17 @@ try {
     & $MakeNSIS /V2 /INPUTCHARSET UTF8 "/DAA_PROJECT_HASH=$projectHash" "/DAA_AUDIO_HASH=$audioHash" /DVERSION=0.1 /DEDITION=Lite "/DOUTPUT=$installer" "/DPAYLOAD=$work\payload" "/DREMOVE_LIST=$work\remove.nsh" "/DAA_TEST_ROOT=$key" "$PSScriptRoot\AnimationAgent.nsi"
     if ($LASTEXITCODE) { throw 'NSIS failed' }
     Run $installer "/S /NOINTEGRATION /D=$dest"
+    CheckDesktop $false $false
     if ($hk.OpenSubKey($key)) { throw 'Unexpected shell integration' }
     $hk.CreateSubKey("$key\Classes\.aapack").SetValue('', 'Other.Package')
     Run $installer "/S /D=$dest"
+    CheckDesktop $true $false
+    Run $installer "/S /DESKTOP=1 /SCRIPTDESKTOP=1 /D=$dest"
+    CheckDesktop $true $true
+    Run $installer "/S /DESKTOP=0 /SCRIPTDESKTOP=1 /D=$dest"
+    CheckDesktop $false $true
+    Run $installer "/S /D=$dest"
+    CheckDesktop $false $true
     Expect .aaproj '' AnimationAgent.Project
     Expect .aascript '' AnimationAgent.Screenplay
     Expect .aapack '' Other.Package
@@ -92,6 +112,7 @@ try {
     $keep=@("$cache\mine.aavp","$profileRoot\library-v1\catalog.sqlite","$profileRoot\recovery-v1\test.pending")
     foreach ($file in ($keep + @($proxy,$layout))) { Set-Content -LiteralPath $file 'keep' }
     Run "$dest\Uninstall.exe" "/S _?=$dest"
+    CheckDesktop $false $false
     Expect .aascript '' Other.Script
     Expect .aapack '' Other.Package
     Expect '.aapack\OpenWithProgids' AnimationAgent.Package $null

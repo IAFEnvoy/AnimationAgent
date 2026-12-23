@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 pub(super) fn inspect_spec() -> V {
     tool(
         "inspect_character_model",
-        "List actor IDs and project model template IDs (no arguments), inspect one template's layer hierarchy (template), or inspect an actor's model variants and optional scene cast state (actor, optional scene). Use exact IDs. Read revision and scene_revision before casting or hiding.",
-        json!({"actor":string_schema(),"scene":string_schema(),"template":string_schema()}),
+        "List actor IDs and project model template IDs (no arguments), inspect one template's layer hierarchy (template), or inspect an actor's model variants and optional scene cast state (actor, optional scene). Use exact IDs. With actor + scene + model, preview a switch and inspect mapping.parts, targets and warnings. Optional part_map maps source scene part IDs to destination template part IDs.",
+        json!({"actor":string_schema(),"scene":string_schema(),"template":string_schema(),"model":string_schema(),"part_map":{"type":"object","additionalProperties":{"type":"string"}}}),
         &[],
     )
 }
@@ -14,8 +14,8 @@ pub(super) fn inspect_spec() -> V {
 pub(super) fn edit_spec() -> V {
     tool(
         "apply_character_model",
-        "Cast or switch an actor to an existing model variant with op=cast (requires model), or hide the actor with op=hide (omit model). Changes only the named scene, retains the actor's existing instance ID and dialogue/actions when switching or hiding, and does not change shared bindings/templates. Use revision and scene_revision from inspect_character_model for this actor and scene.",
-        json!({"scene":string_schema(),"actor":string_schema(),"model":string_schema(),"revision":string_schema(),"scene_revision":string_schema(),"op":{"type":"string","enum":["cast","hide"]}}),
+        "Cast or switch an actor to an existing model variant with op=cast (requires model; optional part_map as in inspect_character_model preview), or hide the actor with op=hide (omit model). Changes only the named scene, retains the actor's existing instance ID and dialogue/actions when switching or hiding, and does not change shared bindings/templates. Use revision and scene_revision from inspect_character_model for this actor and scene.",
+        json!({"scene":string_schema(),"actor":string_schema(),"model":string_schema(),"part_map":{"type":"object","additionalProperties":{"type":"string"}},"revision":string_schema(),"scene_revision":string_schema(),"op":{"type":"string","enum":["cast","hide"]}}),
         &["scene", "actor", "revision", "scene_revision", "op"],
     )
 }
@@ -26,6 +26,9 @@ struct Inspection {
     actor: Option<String>,
     scene: Option<String>,
     template: Option<String>,
+    model: Option<String>,
+    #[serde(default)]
+    part_map: HashMap<String, String>,
 }
 
 pub(super) fn inspect(project: &V, args: &V) -> Result<V> {
@@ -33,7 +36,14 @@ pub(super) fn inspect(project: &V, args: &V) -> Result<V> {
         actor,
         scene,
         template,
+        model,
+        part_map,
     } = serde_json::from_value(args.clone())?;
+    ensure!(
+        model.is_none() || (actor.is_some() && scene.is_some()),
+        "预览需要人物和场景"
+    );
+    ensure!(part_map.is_empty() || model.is_some(), "映射预览需要模型");
     let mut result = match (actor, scene, template) {
         (None, None, None) => {
             let actors: Vec<_> = arr(project, "actors").iter().map(summary).collect();
@@ -65,6 +75,10 @@ pub(super) fn inspect(project: &V, args: &V) -> Result<V> {
                 result["scene"] = json!(scene_key);
                 result["scene_revision"] = json!(version(scene));
                 result["cast"] = cast_summary(scene, &key)?;
+                if let Some(model) = model {
+                    let args = json!({"op":"cast","scene":scene_key,"actor":key,"model":model,"part_map":part_map,"revision":project_revision(project),"scene_revision":version(scene)});
+                    result["mapping"] = apply(&mut project.clone(), &args)?["mapping"].take();
+                }
             }
             result
         }
@@ -122,6 +136,8 @@ struct Write {
     scene: String,
     actor: String,
     model: Option<String>,
+    #[serde(default)]
+    part_map: HashMap<String, String>,
     revision: String,
     scene_revision: String,
 }
@@ -133,6 +149,7 @@ pub(super) fn apply(project: &mut V, args: &V) -> Result<V> {
         actor,
         model,
         revision,
+        part_map,
         scene_revision,
     } = serde_json::from_value(args.clone())?;
     check_project_revision(project, &revision)?;
@@ -145,9 +162,13 @@ pub(super) fn apply(project: &mut V, args: &V) -> Result<V> {
     crate::editor::validate(before)?;
     let entry = find(project, "actors", &actor)?;
     let stage = stage_actor(before, &actor)?;
+    let mut mapping = V::Null;
     let after = match op {
         Op::Hide => {
-            ensure!(model.is_none(), "隐藏人物不能指定模型");
+            ensure!(
+                model.is_none() && part_map.is_empty(),
+                "隐藏人物不能指定模型"
+            );
             let (i, _) = stage.context("人物尚未在本场上场")?;
             let mut next = before.clone();
             next["setup"]["objects"][i]["visible"] = json!(false);
@@ -180,12 +201,15 @@ pub(super) fn apply(project: &mut V, args: &V) -> Result<V> {
             }
             let mut draft = Document::default();
             draft.p = json!({"actors":[entry],"compositeCharacters":[template],"episodes":[{"scenes":[before]}]});
-            draft.cast_model(&actor, key)?;
+            mapping = draft.cast_with_parts(&actor, key, &part_map)?;
             draft.p["episodes"][0]["scenes"][0].take()
         }
     };
     crate::editor::validate(&after)?;
     let mut result = json!({"scene":scene,"scene_revision":version(&after),"actor":actor,"cast":cast_summary(&after,&actor)?});
+    if !mapping.is_null() {
+        result["mapping"] = mapping;
+    }
     project["episodes"][ep]["scenes"][sc] = after;
     result["revision"] = json!(project_revision(project));
     Ok(result)

@@ -67,9 +67,6 @@ impl Center {
         state
     }
     pub fn controls(&mut self, ui: &mut Ui, endpoint: &mut String, voice: &mut u32) {
-        if ui.button("AI 模型中心…").clicked() {
-            self.open = true;
-        }
         if let Provider::LocalCpu(repo) = &self.provider {
             ui.label(format!("本地 CPU · {repo}"));
             ui.add(
@@ -97,7 +94,7 @@ impl Center {
                 if ok {
                     "模型安装完成，校验通过。"
                 } else {
-                    "模型安装未完成，请查看模型中心。"
+                    "模型安装未完成，请查看文件 → 设置 → 模型与服务。"
                 },
                 !ok,
             );

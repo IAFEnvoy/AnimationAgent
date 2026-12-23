@@ -11,6 +11,7 @@ use std::{
 pub(super) struct Center {
     pub open: bool,
     checked: bool,
+    saved_limit: Option<usize>,
     timeline: Timeline,
     rows: Vec<Row>,
     pending: Option<(PathBuf, PathBuf, Instant)>,
@@ -158,13 +159,30 @@ fn restore(file: &Path) -> Result<PathBuf> {
     crate::package::write(&dest, &data, Some(root), false)?;
     Ok(dest)
 }
-fn finish(file: &Path, source: &Path) -> Result<()> {
+fn finish(file: &Path, source: &Path, limit: usize) -> Result<()> {
+    ensure!((1..=50).contains(&limit), "无效的归档保留数");
     let saved = file.with_extension("saved");
     ensure!(!saved.try_exists()?, "归档已存在");
     fs::rename(file, &saved)?;
-    timeline::trim(&saved, source, Kind::Saved)
+    // Always retain the newly archived file, even when its timestamp predates other versions.
+    for row in scan(saved.parent().context("缺少快照目录")?)?
+        .into_iter()
+        .filter(|row| {
+            row.kind == Kind::Saved && row.source.as_deref() == Some(source) && row.file != saved
+        })
+        .skip(limit - 1)
+    {
+        fs::remove_file(row.file)?;
+    }
+    Ok(())
 }
 impl Center {
+    pub(super) fn set_saved_limit(&mut self, limit: usize) {
+        self.saved_limit = Some(limit.clamp(1, 50));
+    }
+    fn saved_limit(&self) -> usize {
+        self.saved_limit.unwrap_or_else(|| Kind::Saved.limit())
+    }
     pub fn checkpoint(&mut self, doc: &Document, force: bool) -> Result<()> {
         if doc.path.as_os_str().is_empty() || !doc.dirty() {
             return Ok(());
@@ -187,7 +205,7 @@ impl Center {
     }
     pub fn saved(&mut self) -> Result<()> {
         if let Some((source, file, _)) = self.pending.take() {
-            finish(&file, &source)?;
+            finish(&file, &source, self.saved_limit())?;
             if self.open {
                 self.refresh();
             }
@@ -226,7 +244,9 @@ impl Center {
             .default_width(580.)
             .show(ctx, |ui| self.contents(ui, &mut discard));
         if let Some(file) = discard {
-            if let Err(e) = read_snapshot(&file).and_then(|(source, _)| finish(&file, &source)) {
+            if let Err(e) = read_snapshot(&file)
+                .and_then(|(source, _)| finish(&file, &source, self.saved_limit()))
+            {
                 self.message = format!("归档失败：{e}");
             }
             self.refresh();
@@ -235,7 +255,7 @@ impl Center {
     }
     fn contents(&mut self, ui: &mut Ui, discard: &mut Option<PathBuf>) {
         let ctx = ui.ctx().clone();
-        ui.weak("每工程保留保存前 20 份（首次及每隔至少 3 分钟）、保存时 5 份、手动 10 份，各自淘汰最旧版本。待恢复不自动清理，可能来自其他窗口。仅含工程数据，需保留原素材。恢复只在原目录新建副本。");
+        ui.weak(format!("每工程保留保存前 20 份（首次及每隔至少 3 分钟）、保存时 {} 份、手动 10 份，各自淘汰最旧版本。待恢复不自动清理，可能来自其他窗口。仅含工程数据，需保留原素材。恢复只在原目录新建副本。",self.saved_limit()));
         if self.fault.is_none() && self.timeline.current.is_absolute() {
             let full = self
                 .rows
@@ -384,13 +404,22 @@ mod tests {
         let a = dir.path().join("a");
         let b = dir.path().join("b");
         let pending = write_snapshot(dir.path(), None, &a, &json!(0))?;
-        finish(&write_snapshot(dir.path(), None, &b, &json!(1))?, &b)?;
+        finish(&write_snapshot(dir.path(), None, &b, &json!(1))?, &b, 5)?;
         for i in 0..7 {
-            finish(&write_snapshot(dir.path(), None, &a, &json!(i))?, &a)?;
+            finish(&write_snapshot(dir.path(), None, &a, &json!(i))?, &a, 5)?;
         }
         let rows = scan(dir.path())?;
         assert_eq!(rows.len(), 7);
         assert_eq!(rows[0].file, pending);
+        for limit in [10, 3, 1] {
+            for i in 0..12 {
+                finish(&write_snapshot(dir.path(), None, &a, &json!(i))?, &a, limit)?;
+            }
+            let versions = scan(dir.path())?;
+            assert_eq!(versions.len(), limit + 2);
+            assert_eq!(versions[0].file, pending);
+            assert!(versions.iter().any(|r| r.source.as_ref() == Some(&b)));
+        }
         assert!(rows.iter().any(|r| r.source.as_ref() == Some(&b)));
         Ok(())
     }

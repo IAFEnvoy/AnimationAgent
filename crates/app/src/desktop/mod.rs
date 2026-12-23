@@ -217,6 +217,8 @@ struct Studio {
     preferences: settings::Preferences,
     keymap: commands::Keymap,
     about_open: bool,
+    help: Option<aa_markdown_ui::HelpCenter>,
+    markdown: Option<aa_markdown_ui::Reader>,
     video_overlay_draft: Option<V>,
     video_overlay: video_overlay::Preview,
     window_title: String,
@@ -840,6 +842,7 @@ impl Studio {
             || self.settings_dialog(ui)
             || self.video_overlay_dialog(ui)
             || self.export_dialog(ui)?
+            || self.markdown_dialog(ui)
             || self.about_dialog(ui)
             || self.palette_ui(ui)?;
         e::Panel::bottom("status")
@@ -924,14 +927,19 @@ impl Studio {
             if ui.input(|i| i.pointer.any_down() || !i.events.is_empty()) {
                 *timer = Instant::now();
             }
-            if timer.elapsed().as_millis() > 450 {
+            let remaining = self
+                .preferences
+                .autosave_delay()
+                .saturating_sub(timer.elapsed());
+            if remaining.is_zero() {
                 *timer = Instant::now();
                 self.save_with_recovery()?;
                 self.last_change = None;
                 self.status = format!("已自动保存 {}", self.doc.path.display());
             } else {
                 self.checkpoint(false);
-                ui.ctx().request_repaint_after(Duration::from_millis(480));
+                ui.ctx()
+                    .request_repaint_after(remaining.min(Duration::from_secs(1)));
             }
         }
         Ok(())

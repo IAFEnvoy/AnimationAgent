@@ -1,3 +1,4 @@
+mod interface;
 #[cfg(test)]
 use super::commands::Command;
 use super::*;
@@ -5,6 +6,8 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     General,
+    Appearance,
+    Storage,
     Agent,
     Models,
     Runtime,
@@ -16,20 +19,24 @@ pub(super) struct Preferences {
     page: Option<Page>,
     query: String,
     filter: String,
-    collapsed: bool,
+    collapsed: [bool; 3],
+    options: Option<interface::Options>,
+    warning: String,
 }
 impl Preferences {
     pub(super) fn open(&mut self, page: Page) {
         self.page = Some(page);
         self.query.clear();
         self.filter.clear();
-        self.collapsed = false;
+        self.collapsed = [false; 3];
     }
 }
 impl Page {
     fn title(self) -> &'static str {
         match self {
             Self::General => "常规",
+            Self::Appearance => "外观",
+            Self::Storage => "性能与存储",
             Self::Agent => "AI 助手",
             Self::Keys => "键盘快捷键",
             Self::Models => "本地模型",
@@ -37,23 +44,47 @@ impl Page {
             Self::Api => "API 服务",
         }
     }
-    fn model_group(self) -> bool {
-        matches!(self, Self::Models | Self::Runtime | Self::Api)
+    fn group(self) -> (usize, &'static str) {
+        match self {
+            Self::General | Self::Appearance | Self::Storage => (0, "应用程序"),
+            Self::Keys | Self::Agent => (1, "操作与助手"),
+            _ => (2, "模型与服务"),
+        }
     }
     fn matches(self, filter: &str) -> bool {
         let hints = match self {
-            Self::General => "通知 错误 性能 缓存",
+            Self::General | Self::Appearance | Self::Storage => {
+                return (0..2).any(|i| self.section(filter, i));
+            }
             Self::Agent => "agent 对话 密钥",
-            Self::Keys => "快捷键 keymap",
+            Self::Keys => "快捷键 keymap 导入 导出 恢复默认 组合键",
             Self::Models => "下载 配音 转写 抠图",
             Self::Runtime => "runtime cpu",
             Self::Api => "云端 tts asr",
         };
-        let key = filter.trim().to_lowercase();
-        (self.model_group() && "模型与服务".contains(&key))
-            || format!("{} {hints}", self.title())
-                .to_lowercase()
-                .contains(&key)
+        self.matches_text(filter, hints)
+    }
+    fn section(self, filter: &str, index: usize) -> bool {
+        self.matches_text(
+            filter,
+            match (self, index) {
+                (Self::Storage, 0) => {
+                    "自动保存间隔 空闲延迟 保留数 版本 快照 恢复中心 备份 autosave"
+                }
+                (Self::Storage, 1) => "性能诊断 视频代理缓存 内存 帧耗时",
+                (Self::General, 0) => "通知记录 错误提示 报错 趣味图标",
+                (Self::General, 1) => "悬停提示 显示延迟 鼠标静止",
+                (Self::Appearance, 0) => "界面缩放 字体 文字 控件大小 比例 dpi",
+                (Self::Appearance, 1) => "界面过渡动画 动效 快速 标准 舒缓",
+                _ => unreachable!(),
+            },
+        )
+    }
+    fn matches_text(self, filter: &str, hints: &str) -> bool {
+        let text = format!("{} {} {hints}", self.group().1, self.title()).to_lowercase();
+        filter
+            .split_whitespace()
+            .all(|q| text.contains(&q.to_lowercase()))
     }
 }
 impl Preferences {
@@ -70,10 +101,12 @@ impl Preferences {
         e::ScrollArea::vertical()
             .id_salt("categories")
             .show(ui, |ui| {
-                let mut group = false;
+                let mut group = None;
                 let mut found = false;
                 for item in [
                     Page::General,
+                    Page::Appearance,
+                    Page::Storage,
                     Page::Keys,
                     Page::Agent,
                     Page::Models,
@@ -83,9 +116,13 @@ impl Preferences {
                     if !item.matches(&self.filter) {
                         continue;
                     }
+                    if !found && searching && (_search.changed() || !page.matches(&self.filter)) {
+                        *page = item;
+                    }
                     found = true;
-                    if item.model_group() && !group {
-                        group = true;
+                    let (index, title) = item.group();
+                    if group != Some(index) {
+                        group = Some(index);
                         let sense = if searching {
                             e::Sense::hover()
                         } else {
@@ -94,11 +131,11 @@ impl Preferences {
                         let (row, response) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 31.), sense);
                         if response.clicked() {
-                            self.collapsed = !self.collapsed;
+                            self.collapsed[index] = !self.collapsed[index];
                         }
-                        let expanded = searching || !self.collapsed;
+                        let expanded = searching || !self.collapsed[index];
                         response.widget_info(|| {
-                            e::WidgetInfo::labeled(e::Role::Button, !searching, "模型与服务")
+                            e::WidgetInfo::labeled(e::Role::Button, !searching, title)
                         });
                         let color = if !searching && (response.hovered() || response.has_focus()) {
                             appearance::ACCENT
@@ -118,12 +155,12 @@ impl Preferences {
                         ui.painter().text(
                             row.left_center() + vec2(19., 0.),
                             e::Align2::LEFT_CENTER,
-                            "模型与服务",
+                            title,
                             e::FontId::proportional(14.),
                             color,
                         );
                     }
-                    if item.model_group() && self.collapsed && !searching {
+                    if self.collapsed[index] && !searching {
                         continue;
                     }
                     let (rect, response) =
@@ -155,7 +192,7 @@ impl Preferences {
                             },
                         );
                     }
-                    let x = if item.model_group() { 35. } else { 19. };
+                    let x = 32.;
                     ui.painter().text(
                         rect.left_center() + vec2(x, 0.),
                         e::Align2::LEFT_CENTER,
@@ -188,6 +225,7 @@ impl Studio {
         self.preferences.page.is_some() || self.models.open || self.chat.settings_open()
     }
     pub(super) fn settings_dialog(&mut self, ui: &Ui) -> bool {
+        self.init_options(ui.ctx());
         // Contextual entry points in the voice panel and Agent use this same modal.
         if self.models.open {
             self.models.open = false;
@@ -244,10 +282,12 @@ impl Studio {
                     ui.vertical(|ui| {
                         let w = ui.available_width();
                         ui.set_width(w);
+                        if !page.matches(&self.preferences.filter) {
+                            ui.weak("试试其他关键词，或清空搜索查看全部设置。");
+                            return;
+                        }
                         ui.horizontal(|ui| {
-                            if page.model_group() {
-                                ui.weak("模型与服务  ›");
-                            }
+                            ui.weak(format!("{}  ›", page.group().1));
                             ui.heading(page.title());
                         });
                         ui.add_space(8.);
@@ -266,27 +306,8 @@ impl Studio {
                                 close |= !self.chat.settings_open();
                             }
                             Page::Keys => self.keymap.editor(ui, &mut self.preferences.query, h),
-                            Page::General => {
-                                ui.strong("通知与错误提示");
-                                ui.add_space(6.);
-                                let mut mascot = self.notices.mascot;
-                                if ui.checkbox(&mut mascot, "报错时显示趣味图标").changed()
-                                {
-                                    self.notices.toggle(ui.ctx());
-                                }
-                                if ui.button("查看通知记录…").clicked() {
-                                    self.notices.history = true;
-                                    close = true;
-                                }
-                                ui.add_space(15.);
-                                ui.separator();
-                                ui.add_space(8.);
-                                ui.strong("性能与存储");
-                                ui.weak("查看内存、帧耗时，管理视频代理缓存。");
-                                if ui.button("性能诊断与视频代理缓存…").clicked() {
-                                    self.performance.open();
-                                    close = true;
-                                }
+                            Page::General | Page::Appearance | Page::Storage => {
+                                self.interface_page(ui, page, h, &mut close)
                             }
                         });
                     });
@@ -314,6 +335,10 @@ mod tests {
         assert!(Page::Api.matches(" api "));
         assert!(Page::Runtime.matches("模型与服务"));
         assert!(Page::General.matches("通知"));
+        assert!(Page::Storage.matches("自动保存 保留数"));
+        assert!(Page::Appearance.matches("外观 DPI"));
+        assert!(!Page::Appearance.section("缩放", 1));
+        assert!(Page::Keys.matches("快捷键 导入"));
         assert!(!Page::Keys.matches("下载"));
     }
     #[test]

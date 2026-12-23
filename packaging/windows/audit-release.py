@@ -83,6 +83,9 @@ def audit(args):
         files.pop('Uninstall.exe')
     required = set('models.json mcp.example.json README.md examples/stage.aaproj examples/chimes.wav licenses/ORT-LICENSE-MIT.txt licenses/ORT-THIRD-PARTY-NOTICES.txt licenses/ffmpeg-build.txt skills/animationagent-effects/SKILL.md skills/animationagent-mcp/SKILL.md'.split())
     meta = META.copy()
+    help_files = {'docs/' + f.name: f for f in (ROOT/'packaging/windows/help').glob('*.md')}
+    require('docs/01-start.md' in help_files and {n for n in files if n.startswith('docs/')} == set(help_files), 'Unexpected help files')
+    meta.update(help_files)
     if args.edition == 'Full':
         for font in FONTS:
             meta[f'fonts/{font}-Regular.ttf'] = f'fonts/{font}-Regular.ttf'
@@ -108,7 +111,7 @@ def audit(args):
             {n for n in meta if n.startswith('fonts/') or 'OFL-' in n}, 'Font edition mismatch')
     require({n for n in files if n.startswith('examples/')} == {'examples/stage.aaproj','examples/chimes.wav'}, 'Unexpected examples')
     for name in files:
-        require(not name.startswith(('docs/', 'packaging/')) and Path(name).suffix.lower() not in
+        require(not name.startswith('packaging/') and Path(name).suffix.lower() not in
                 {'.pdb','.zip','.onnx','.key','.pem','.ps1','.bat','.cmd','.py','.log','.tmp','.bak','.lock'}, f'Unexpected file: {name}')
     require({n for n in files if Path(n).suffix.lower() in {'.dll','.exe'}} == BINS, 'Unexpected executable set')
     runtime = set()

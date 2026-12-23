@@ -1,3 +1,4 @@
+mod parts;
 use super::{
     document::{Document, object, push, remap},
     editor::uid,
@@ -56,6 +57,16 @@ pub(crate) fn bind(block: &mut V, actor: &str, instance: &str) {
 
 impl Document {
     pub(crate) fn cast_model(&mut self, actor_id: &str, model_id: &str) -> Result<()> {
+        self.cast_with_parts(actor_id, model_id, &HashMap::new())
+            .map(|_| ())
+    }
+
+    pub(crate) fn cast_with_parts(
+        &mut self,
+        actor_id: &str,
+        model_id: &str,
+        manual: &HashMap<String, String>,
+    ) -> Result<V> {
         let actor = arr(&self.p, "actors")
             .iter()
             .find(|a| a["id"] == actor_id)
@@ -150,6 +161,7 @@ impl Document {
             .iter_mut()
             .find(|o| o["id"] == cast_id)
             .context("场景缺少人物图层")?;
+        let previous = root["extraInfo"]["modelId"].clone();
         root["extraInfo"]["modelId"] = json!(model_id);
         root["visible"] = json!(true);
         root["spawned"] = json!(true);
@@ -159,6 +171,21 @@ impl Document {
             }
             objects.extend(model_layers);
         }
+        let old_id = objects
+            .iter()
+            .find(|o| {
+                o["parentId"] == cast_id
+                    && o["extraInfo"]["kind"] == "cast_model"
+                    && (o["id"] == legacy_child
+                        || (previous.is_string() && o["extraInfo"]["modelId"] == previous))
+            })
+            .map(|o| st(o, "id").to_owned());
+        let report = if let Some(old) = old_id.filter(|id| id != &model_root) {
+            parts::transfer(objects, &old, &model_root, manual)?
+        } else {
+            ensure!(manual.is_empty(), "仅阶段切换支持手工映射");
+            json!({"parts":[],"targets":[],"warnings":[],"copied":0})
+        };
         for layer in objects
             .iter_mut()
             .filter(|o| o["parentId"] == cast_id && o["extraInfo"]["kind"] == "cast_model")
@@ -175,7 +202,7 @@ impl Document {
             }
         }
         self.object = cast_id;
-        Ok(())
+        Ok(report)
     }
 
     // Move the existing visual subtree under the same stable object targeted by dialogue and actions.
@@ -262,6 +289,20 @@ mod tests {
             );
         }
         Ok(doc)
+    }
+
+    #[test]
+    fn switch_inherits_animation_without_replacing_returning_stage() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut doc = fixture(&dir.path().join("switch.aaproj"))?;
+        doc.cast_model("hero", "first")?;
+        let original = json!({"blink":{"name":"眨眼","tracks":[{"targetObjectId":"_self"}]}});
+        doc.scene_mut()["setup"]["objects"][1]["animations"] = original.clone();
+        let report = doc.cast_with_parts("hero", "second", &HashMap::new())?;
+        assert_eq!(report["copied"], 1);
+        doc.cast_model("hero", "first")?;
+        assert_eq!(doc.objs()[1]["animations"], original);
+        Ok(())
     }
 
     #[test]

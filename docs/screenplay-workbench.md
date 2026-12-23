@@ -1,6 +1,6 @@
 # 剧本设计工作台：独立进程与共享 Agent
 
-状态：SP01–SP06 已通过本地验收。SP06 的交付和复测步骤见 [Windows 安装说明](../packaging/windows/README.md)。任务与验收编号见 [TODO](TODO.md#剧本设计工作台)。本地研究稿 `research/agent-screenplay-workflow.md` 被 Git 忽略；可用时参考第 3–13 节的业务契约。本文替代原稿第 14–15 节的代码落点和进程安排，不改变按场串行、先采纳再应用的原则。
+状态：SP01–SP06 已通过本地验收。SP06 的交付和复测步骤见 [Windows 安装说明](../packaging/windows/README.md)。本地研究稿 `research/agent-screenplay-workflow.md` 被 Git 忽略；可用时参考第 3–13 节的业务契约。本文替代原稿第 14–15 节的代码落点和进程安排，不改变按场串行、先采纳再应用的原则。
 
 ## 1. 用户入口与进程边界
 

@@ -11,11 +11,13 @@
 
 两版都安装 animation-agent.exe、screenplay.exe、CPU 推理组件和[五个应用模块 DLL](../../docs/modules.md)。两版均优先使用程序旁的 tools/ffmpeg.exe，再通过 PATH 查找。共用安装位置和卸载入口，不用于并排安装。精简版不会主动删除原目录中已有的字体。要从完整版切换并释放字体空间，请先备份修改过的示例并卸载完整版。
 
+完整版和精简版均可在“选择组件 → 创建桌面快捷方式”中独立选择主程序（默认勾选）和剧本工作台（默认不勾选）。升级沿用上次选择，取消勾选或卸载时清理对应快捷方式。静默安装用 `/DESKTOP=1` 或 `/DESKTOP=0` 控制主程序，`/SCRIPTDESKTOP=1` 或 `/SCRIPTDESKTOP=0` 控制剧本工作台。
+
 开始菜单提供 AnimationAgent 和 AnimationAgent Script 两个入口。升级原安装目录时清理旧的 `aa_screenplay.exe`、`aa_infer.exe`；外部脚本请改用 `screenplay.exe`、`infer.exe`。两个编辑器共用同目录唯一一份 `aa_agent.dll`，退出动画编辑器不会终止剧本生成。
 
 ## 文件关联
 
-安装向导的“选择组件”页可分别勾选下列关联。选项仅对当前用户生效，升级时沿用上次勾选状态；再次运行安装包可调整。首次静默安装使用下表默认值。`/NOINTEGRATION` 跳过关联、开始菜单和卸载注册，供隔离安装测试使用。
+安装向导的“选择组件”页可分别勾选下列关联。选项仅对当前用户生效，升级时沿用上次勾选状态；再次运行安装包可调整。首次静默安装使用下表默认值。`/NOINTEGRATION` 跳过关联、桌面快捷方式、开始菜单和卸载注册，供隔离安装测试使用。
 
 | 格式 | 首次默认 | 打开命令 |
 | --- | --- | --- |
@@ -26,7 +28,7 @@
 
 安装器注册当前用户的 ProgID、文件图标和打开命令。不覆盖已有默认程序，不改 Explorer 的 UserChoice。若双击仍由其他应用打开，请在 Windows 的“打开方式”里手动选择对应程序。取消勾选或卸载只清理本程序的关联，不删除用户文档。不会接管 FLA、XFL 等外部素材格式。
 
-运行 `pwsh -File packaging/windows/test-associations.ps1` 可用临时 HKCU 子树验证安装、升级保留选择、命令引用和卸载；可传 `-MakeNSIS` 指定编译器。测试不会改真实扩展名注册或开始菜单。
+运行 `pwsh -File packaging/windows/test-associations.ps1` 可用临时 HKCU 子树验证安装、升级保留选择、命令引用和卸载；可传 `-MakeNSIS` 指定编译器。测试使用隔离桌面目录验证快捷方式及目标路径，不改真实桌面、扩展名注册或开始菜单。
 
 ## 定制 FFmpeg
 
@@ -75,7 +77,7 @@ $draft = Read-Host '测试稿路径'
 - 安装根目录的 README 来自 `user-guide.md`，不复制仓库开发者 README。`smoke.ps1` 校验说明链接、柔光目录、许可、标准推理握手和设备加载，并启动关于页。
 - 先运行 `cargo test --release --workspace --locked` 生成测试程序，再运行 `./packaging/windows/smoke.ps1 -Installer <setup.exe> -Serial -ScriptFixture <文件.aascript>`。`-Serial` 用安装目录中的 Agent DLL 副本、本机模拟服务和 Release 测试程序连续生成两集，按顺序回导后核对重开、重复导入。不是 UI 自动点击生成，也不会调用付费模型。
 - 用 Python 3.11+ 执行 `python packaging/windows/check-sources.py <media-sources.zip>` 校验原始 Actions 下载文件、依赖归档和 Git 提交。不能以此替代对应源码重建或永久分发。
-- 发行包不复制 `docs/`。只从仓库 `skills/` 白名单复制 `animationagent-mcp`、`animationagent-effects` 的 `SKILL.md`；插件的 `references/` 由构建脚本从渲染源码补齐。不会替用户修改外部 Agent 的配置。`smoke.ps1` 从安装版 Skill 提取示例 XML 和 WGSL，验证实际导出的灰度像素。
+- 发行包只把 `packaging/windows/help/*.md` 安装到 EXE 旁的 `docs/`，不复制仓库开发文档。帮助中心按文件名排序，首行 `# 标题` 用于目录，文章互链使用同目录文件名。只从仓库 `skills/` 白名单复制 `animationagent-mcp`、`animationagent-effects` 的 `SKILL.md`；插件的 `references/` 由构建脚本从渲染源码补齐。不会替用户修改外部 Agent 的配置。`smoke.ps1` 从安装版 Skill 提取示例 XML 和 WGSL，验证实际导出的灰度像素。
 
 ### 第五批发布检查
 
