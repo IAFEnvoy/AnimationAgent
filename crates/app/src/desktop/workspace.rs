@@ -889,7 +889,7 @@ impl Studio {
                         match p {
                             Project => self.project(ui)?,
                             Assets => {
-                                self.models.image_button(ui);
+                                self.models.image_button(ui, &self.doc);
                                 self.assets(ui)?;
                             }
                             Character => crate::library::model_panel(ui, &mut self.doc),
@@ -906,7 +906,7 @@ impl Studio {
                                 ui.heading("场景配音");
                                 self.models
                                     .controls(ui, &mut self.endpoint, &mut self.voice);
-                                self.models.audio_button(ui);
+                                self.models.audio_button(ui, &self.doc);
                                 if self.models.can_speak(&self.doc, None)
                                     && ui.button("本场配音加入队列").clicked()
                                 {

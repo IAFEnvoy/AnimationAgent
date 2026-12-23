@@ -90,7 +90,7 @@ fn digest(path: &Path) -> Result<String> {
 impl Model {
     fn required_files(&self) -> Option<&'static [&'static str]> {
         Some(match self.adapter.as_str() {
-            "modnet" => &["model.onnx"],
+            "modnet" | "pose" => &["model.onnx"],
             "vits-zh" => &["lexicon.txt", "tokens.txt", "vits-aishell3.int8.onnx"],
             "melo" => &["lexicon.txt", "tokens.txt", "model.int8.onnx"],
             "wav2vec" => &["vocab.json", "model_int8.onnx"],
@@ -125,6 +125,38 @@ impl Model {
                 .join(&self.revision),
         )
     }
+    fn download_lock(dir: &Path) -> Result<fs::File> {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join("download.lock"))?;
+        lock.try_lock().context("另一个窗口正在管理此模型")?;
+        Ok(lock)
+    }
+    fn paths(&self, dir: &Path) -> Vec<PathBuf> {
+        self.files
+            .iter()
+            .flat_map(|f| [dir.join(&f.name), dir.join(format!("{}.part", f.name))])
+            .collect()
+    }
+    pub fn disk_usage(&self, dir: &Path) -> u64 {
+        self.paths(dir)
+            .iter()
+            .filter_map(|p| p.metadata().ok())
+            .map(|a| a.len())
+            .sum()
+    }
+    pub fn remove_files(&self, dir: &Path) -> Result<()> {
+        ensure!(self.adapted() && self.dir()? == dir, "模型路径不匹配");
+        let _lock = Self::download_lock(dir)?;
+        for path in self.paths(dir) {
+            if path.is_file() {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
     pub fn url(&self) -> String {
         format!(
             "https://huggingface.co/{}/tree/{}",
@@ -138,16 +170,29 @@ impl Model {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub async fn install(
         &self,
         dir: &Path,
         source: Option<&Path>,
         progress: Arc<AtomicU64>,
     ) -> Result<()> {
+        self.install_controlled(dir, source, progress, &Default::default())
+            .await
+    }
+    pub async fn install_controlled(
+        &self,
+        dir: &Path,
+        source: Option<&Path>,
+        progress: Arc<AtomicU64>,
+        pause: &std::sync::atomic::AtomicBool,
+    ) -> Result<()> {
         ensure!(self.adapted(), "模型尚未适配");
         fs::create_dir_all(dir)?;
+        let _lock = Self::download_lock(dir)?;
         let mut missing = vec![];
         for f in &self.files {
+            ensure!(!pause.load(Ordering::Relaxed), "下载已暂停");
             let dest = dir.join(&f.name);
             if f.check(&dest).is_ok() {
                 progress.fetch_add(f.size, Ordering::Relaxed);
@@ -168,7 +213,7 @@ impl Model {
                     "https://huggingface.co/{}/resolve/{}/{}",
                     self.repo,
                     self.revision,
-                    if self.adapter == "modnet" {
+                    if matches!(self.adapter.as_str(), "modnet" | "pose") {
                         "onnx/model.onnx"
                     } else if self.adapter == "wav2vec" && f.name == "model_int8.onnx" {
                         "onnx/model_int8.onnx"
@@ -176,25 +221,69 @@ impl Model {
                         &f.name
                     }
                 );
-                let mut resp = reqwest::Client::builder()
-                    .connect_timeout(std::time::Duration::from_secs(20))
-                    .read_timeout(std::time::Duration::from_secs(60))
-                    .build()?
-                    .get(url)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                let mut count = 0;
-                while let Some(chunk) = resp.chunk().await? {
-                    count += chunk.len() as u64;
-                    ensure!(count <= f.size, "下载大小异常：{}", f.name);
-                    tmp.write_all(&chunk)?;
-                    progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                let partial = dir.join(format!("{}.part", f.name));
+                let mut file = fs::OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .create(true)
+                    .open(&partial)?;
+                let mut offset = file.metadata()?.len();
+                if offset > f.size {
+                    file.set_len(0)?;
+                    offset = 0;
                 }
+                if offset < f.size {
+                    let client = reqwest::Client::builder()
+                        .connect_timeout(std::time::Duration::from_secs(20))
+                        .read_timeout(std::time::Duration::from_secs(60))
+                        .build()?;
+                    let mut req = client.get(url);
+                    if offset > 0 {
+                        req = req.header("Range", format!("bytes={offset}-"));
+                    }
+                    let mut resp = req.send().await?.error_for_status()?;
+                    if resp.status().as_u16() == 206 {
+                        ensure!(
+                            resp.headers()
+                                .get("content-range")
+                                .and_then(|v| v.to_str().ok())
+                                == Some(
+                                    format!("bytes {offset}-{}/{}", f.size - 1, f.size).as_str()
+                                ),
+                            "续传区间不匹配"
+                        );
+                    } else {
+                        ensure!(resp.status().as_u16() == 200, "下载响应异常");
+                        file.set_len(0)?;
+                        offset = 0;
+                    }
+                    progress.fetch_add(offset, Ordering::Relaxed);
+                    while let Some(chunk) = resp.chunk().await? {
+                        ensure!(
+                            !pause.load(Ordering::Relaxed),
+                            "下载已暂停，点击下载 / 修复继续"
+                        );
+                        offset += chunk.len() as u64;
+                        ensure!(offset <= f.size, "下载大小异常");
+                        file.write_all(&chunk)?;
+                        progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                    ensure!(offset == f.size, "下载不完整，可继续下载");
+                } else {
+                    progress.fetch_add(offset, Ordering::Relaxed);
+                }
+                file.flush()?;
+                if let Err(err) = f.check(&partial) {
+                    file.set_len(0)?;
+                    return Err(err);
+                }
+                std::io::copy(&mut fs::File::open(&partial)?, &mut tmp)?;
+                drop(file);
             }
             tmp.flush()?;
             f.check(tmp.path())?;
             tmp.persist(dest)?;
+            let _ = fs::remove_file(dir.join(format!("{}.part", f.name)));
         }
         ensure!(
             missing.is_empty(),
@@ -281,6 +370,35 @@ fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn complete_part_and_pause() -> Result<()> {
+        let mut m = catalog()?
+            .into_iter()
+            .find(|m| m.adapter == "pose")
+            .unwrap();
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let data = b"valid";
+        m.files[0].size = data.len() as u64;
+        m.files[0].sha256 = format!("{:x}", Sha256::digest(data));
+        let part = dir.join("model.onnx.part");
+        fs::write(&part, data)?;
+        let done = Arc::new(AtomicU64::new(0));
+        let pause = std::sync::atomic::AtomicBool::new(true);
+        assert!(
+            m.install_controlled(dir, None, done.clone(), &pause)
+                .await
+                .is_err()
+        );
+        assert_eq!(m.disk_usage(dir), 5);
+        let lock = Model::download_lock(dir)?;
+        assert!(Model::download_lock(dir).is_err());
+        drop(lock);
+        m.install(dir, None, done).await?;
+        assert!(!part.exists());
+        m.verify(dir)?;
+        Ok(())
+    }
     #[tokio::test]
     async fn offline_partial_and_bad_hash() -> Result<()> {
         let mut m = catalog()?

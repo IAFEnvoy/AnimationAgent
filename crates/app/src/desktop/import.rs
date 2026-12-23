@@ -67,6 +67,7 @@ pub(super) struct Dialog {
     batch: Batch,
     source: usize,
     scenes: bool,
+    all_episodes: bool,
     settings: bool,
     place: bool,
     insert: bool,
@@ -78,6 +79,7 @@ impl Dialog {
     pub(super) fn new(batch: Batch, source: usize) -> Self {
         let layers = batch.layered();
         Self {
+            all_episodes: false,
             scenes: !batch.stages.is_empty(),
             settings: false,
             insert: false,
@@ -260,6 +262,7 @@ impl Studio {
             return Ok(());
         };
         let mut apply = false;
+        let mut refresh = false;
         let mut cancel = false;
         let resp = e::Modal::new(e::Id::unique("media import"))
             .frame(egui::Frame::window(&ui.ctx().global_style()))
@@ -275,6 +278,22 @@ impl Studio {
                 }
                 if d.scenes {
                     ui.heading("追加至当前分集");
+                    if d.batch.stages.iter().any(|s| {
+                        s.selected
+                            && arr(&s.scene["setup"], "objects")
+                                .iter()
+                                .any(|o| o["aaSymbol"].is_string())
+                    }) {
+                        ui.horizontal(|ui| {
+                            refresh = ui
+                                .button("预览共享元件更新…")
+                                .on_hover_text(
+                                    "按元件名及图层路径匹配。仅适用于新版导入的分件，不追加场景。",
+                                )
+                                .clicked();
+                            ui.checkbox(&mut d.all_episodes, "跨全部分集（默认本集）");
+                        });
+                    }
                     let compatible = d
                         .batch
                         .stages
@@ -469,6 +488,12 @@ impl Studio {
                     cancel = ui.button("取消").clicked();
                 });
             });
+        if refresh {
+            self.status = d.batch.refresh_art(&mut self.doc, d.all_episodes)?;
+            self.invalidate_stage();
+            self.importing = None;
+            return Ok(());
+        }
         if apply && d.scenes {
             self.doc.save()?;
             let count = d.batch.commit_stages(&mut self.doc, d.settings)?;

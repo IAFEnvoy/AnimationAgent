@@ -121,6 +121,22 @@
     ]
   },
   {
+    "repo": "Xenova/movenet-singlepose-lightning",
+    "revision": "ed0f314bb7356fd1dbf1e4f52c2d40791bf6534f",
+    "license": "apache-2.0",
+    "name": "MoveNet Lightning · 单人",
+    "category": "动作姿态识别",
+    "stars": 4,
+    "adapter": "pose",
+    "files": [
+      {
+        "name": "model.onnx",
+        "size": 9413268,
+        "sha256": "1ad4f8d6c2f776a9967db3993c9ca740bc350104f9d37c151dc183fc29a464ad"
+      }
+    ]
+  },
+  {
     "repo": "gradium/phonon-voices",
     "revision": "48cc4f312168a83651a71485b58640f09ad4bc36",
     "license": "apache-2.0",

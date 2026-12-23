@@ -13,7 +13,7 @@ struct Snapshot {
     interrupted: Option<(String, Saved)>,
 }
 #[derive(Serialize, Deserialize, Clone)]
-enum Saved {
+pub(super) enum Saved {
     Local(local::Job),
     Speech(
         PathBuf,
@@ -30,7 +30,7 @@ enum Saved {
     Asr(Profile, String, Option<PathBuf>),
 }
 #[derive(Serialize, Deserialize, Clone)]
-struct Group {
+pub(super) struct Group {
     service: Service,
     lines: Vec<(usize, u32, Value)>,
 }
@@ -83,7 +83,7 @@ impl Group {
     }
 }
 impl Saved {
-    fn capture(w: &Work) -> Self {
+    pub(super) fn capture(w: &Work) -> Self {
         match w {
             Work::Speech(s) => Self::Speech(
                 s.path.clone(),
@@ -105,7 +105,7 @@ impl Saved {
             Work::Asr(p, url, f) => Self::Asr(scrub(p), url.clone(), f.clone()),
         }
     }
-    fn restore(self, c: &Center) -> Result<Work> {
+    pub(super) fn restore(self, c: &Center) -> Result<Work> {
         Ok(match self {
             Self::Speech(path, ep, sc, scene, index, blocks, groups, endpoint) => {
                 Work::Speech(Speech {
@@ -228,6 +228,9 @@ impl Center {
                 match work.restore(self) {
                     Ok(work) => self.queue.pending.push_back(Entry { name, work }),
                     Err(e) => self.queue.history.push_back(Report {
+                        job: None,
+                        files: vec![],
+                        review: Default::default(),
                         name,
                         ok: false,
                         message: format!("未恢复：{e:#}"),

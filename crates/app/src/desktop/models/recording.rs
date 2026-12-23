@@ -13,7 +13,7 @@ use std::path::PathBuf;
 #[derive(Default)]
 pub(super) struct Source {
     pub text: String,
-    marks: V,
+    pub(super) marks: V,
     pcm: Vec<f32>,
     rate: u32,
     ms: u64,

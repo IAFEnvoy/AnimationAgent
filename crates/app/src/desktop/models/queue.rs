@@ -1,4 +1,6 @@
 mod local;
+mod pose;
+mod review;
 mod store;
 use super::*;
 use crate::ai::resident;
@@ -33,6 +35,9 @@ struct Entry {
     work: Work,
 }
 struct Report {
+    files: Vec<PathBuf>,
+    review: review::State,
+    job: Option<store::Saved>,
     name: String,
     ok: bool,
     message: String,
@@ -47,11 +52,15 @@ pub(super) struct Queue {
     started: Option<std::time::Instant>,
     pending: VecDeque<Entry>,
     active: Option<String>,
+    job: Option<store::Saved>,
     history: VecDeque<Report>,
     remaining: usize,
     preview: Option<JoinHandle<Result<()>>>,
 }
 impl Queue {
+    pub(super) fn idle(&self) -> bool {
+        self.active.is_none() && self.pending.is_empty()
+    }
     fn push(&mut self, name: String, work: Work) {
         self.pending.push_back(Entry { name, work });
         self.persist();
@@ -61,6 +70,7 @@ impl Queue {
             return None;
         }
         let entry = self.pending.pop_front()?;
+        self.job = Some(store::Saved::capture(&entry.work));
         self.checkpoint(Some(&entry));
         self.started = Some(std::time::Instant::now());
         resident::take_stats();
@@ -78,6 +88,19 @@ impl Queue {
         }
         self.persist();
     }
+    pub(super) fn files(&mut self, files: Vec<PathBuf>) {
+        self.finish(
+            true,
+            files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+        if let Some(item) = self.history.front_mut() {
+            item.files = files;
+        }
+    }
     pub(super) fn finish(&mut self, ok: bool, message: String) {
         if let Some(name) = self.active.take() {
             self.checkpoint(None);
@@ -90,6 +113,12 @@ impl Queue {
                 message += &stat;
             }
             self.history.push_front(Report {
+                files: vec![],
+                review: Default::default(),
+                job: self
+                    .job
+                    .take()
+                    .filter(|j| !ok || matches!(j, store::Saved::Local(_))),
                 name,
                 ok,
                 message,
@@ -176,7 +205,8 @@ impl Center {
                 _ => true,
             }
     }
-    pub(in crate::desktop) fn image_button(&mut self, ui: &mut Ui) {
+    pub(in crate::desktop) fn image_button(&mut self, ui: &mut Ui, doc: &Document) {
+        self.project_buttons(ui, doc, true);
         self.local_buttons(ui, true);
         if let Some(m) = self.entries.iter().flatten().find(|m| {
             m.adapter == "modnet" && m.repo == self.cutout && self.installed_repos.contains(&m.repo)
@@ -194,7 +224,8 @@ impl Center {
             self.queue.open = true;
         }
     }
-    pub(in crate::desktop) fn audio_button(&mut self, ui: &mut Ui) {
+    pub(in crate::desktop) fn audio_button(&mut self, ui: &mut Ui, doc: &Document) {
+        self.project_buttons(ui, doc, false);
         self.local_buttons(ui, false);
         let bound = self.local_model("wav2vec").is_some()
             || self
@@ -274,6 +305,7 @@ impl Center {
         if !self.queue.open {
             return false;
         }
+        let mut retry = None;
         let q = &mut self.queue;
         let r = egui::Modal::new(egui::Id::unique("ai-queue")).show(ctx, |ui| {
             ui.set_width(w);
@@ -344,7 +376,7 @@ impl Center {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label(name);
-                    if self.matte.is_some() {
+                    if self.matte.is_some() || self.output_task.is_some() {
                         ui.label(self.stage.lock().unwrap().clone());
                         if ui.button("取消处理").clicked() {
                             self.cancel.store(true, Ordering::Relaxed);
@@ -357,10 +389,20 @@ impl Center {
                 if q.pending.is_empty() && q.active.is_none() {
                     ui.weak("暂无待处理任务。绑定模型后，可在素材、剧本或配音面板添加任务。");
                 }
+                let mut swap = None;
                 let mut remove = None;
                 for (i, item) in q.pending.iter().enumerate() {
                     ui.push_id(i, |ui| {
                         ui.horizontal(|ui| {
+                            if i > 0 && i != q.remaining && ui.small_button("↑").clicked() {
+                                swap = Some(i);
+                            }
+                            if i + 1 < q.pending.len()
+                                && i + 1 != q.remaining
+                                && ui.small_button("↓").clicked()
+                            {
+                                swap = Some(i + 1);
+                            }
                             if ui.small_button("移除").clicked() {
                                 remove = Some(i);
                             }
@@ -369,6 +411,10 @@ impl Center {
                                 .on_hover_text(&item.name);
                         });
                     });
+                }
+                if let Some(i) = swap {
+                    q.pending.swap(i - 1, i);
+                    q.persist();
                 }
                 if let Some(i) = remove {
                     q.remove(i);
@@ -390,6 +436,15 @@ impl Center {
                             item.name
                         ));
                         ui.weak(&item.message);
+                        if item.ok {
+                            review::show(ui, item, doc);
+                        }
+                        if !item.ok
+                            && let Some(job) = &item.job
+                            && ui.small_button("重新入队").clicked()
+                        {
+                            retry = Some((item.name.clone(), job.clone()));
+                        }
                         let edit = item.source.is_some()
                             && ui
                                 .add_enabled(!doc.p.is_null(), egui::Button::new("编辑转写结果…"))
@@ -415,10 +470,25 @@ impl Center {
         if r.should_close() {
             q.open = false;
         }
+        if !q.open || self.audio_open {
+            for r in &mut q.history {
+                r.review.stop();
+            }
+        }
+        if let Some((name, saved)) = retry {
+            match saved.restore(self) {
+                Ok(work) => self.queue.push(name, work),
+                Err(e) => self.queue.warning = e.to_string(),
+            }
+        }
         true
     }
     pub(in crate::desktop) fn finish_speech(&mut self, result: Result<()>) {
-        if self.matte.is_none() && self.transcribing.is_none() && self.queue.preview.is_none() {
+        if self.matte.is_none()
+            && self.output_task.is_none()
+            && self.transcribing.is_none()
+            && self.queue.preview.is_none()
+        {
             self.queue.finish(
                 result.is_ok(),
                 result.map_or_else(|e| format!("{e:#}"), |_| "已写入工程，可撤销".into()),

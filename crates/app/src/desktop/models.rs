@@ -13,6 +13,7 @@ use std::{
     thread::JoinHandle,
 };
 struct Task {
+    pause: Option<Arc<std::sync::atomic::AtomicBool>>,
     done: Arc<AtomicU64>,
     total: u64,
     handle: JoinHandle<anyhow::Result<()>>,
@@ -41,6 +42,7 @@ pub(crate) struct Center {
     transcript: String,
     transcribing: Option<JoinHandle<anyhow::Result<recording::Source>>>,
     recording: recording::Editor,
+    output_task: Option<JoinHandle<anyhow::Result<Vec<std::path::PathBuf>>>>,
     matte: Option<JoinHandle<anyhow::Result<String>>>,
     load_error: bool,
     task: Option<Task>,
@@ -127,6 +129,24 @@ impl Center {
                 Err(_) => "安装线程异常".into(),
             };
         }
+        if self.output_task.as_ref().is_some_and(|t| t.is_finished()) {
+            match self.output_task.take().unwrap().join() {
+                Ok(Ok(files)) => {
+                    self.queue.files(files);
+                    tray.send("本地素材处理完成。", false);
+                }
+                result => {
+                    self.queue.finish(
+                        false,
+                        match result {
+                            Ok(Err(e)) => format!("{e:#}"),
+                            _ => "处理线程中断".into(),
+                        },
+                    );
+                    tray.send("本地素材处理失败。", true);
+                }
+            }
+        }
         if let Some(task) = &self.matte {
             if task.is_finished() {
                 let result = self.matte.take().unwrap().join();
@@ -209,6 +229,11 @@ impl Center {
                         .desired_width(f32::INFINITY),
                 );
                 if let Some(t) = &self.task {
+                    if let Some(flag) = &t.pause
+                        && ui.button("暂停下载").clicked()
+                    {
+                        flag.store(true, Ordering::Relaxed);
+                    }
                     ui.add(
                         egui::ProgressBar::new(
                             t.done.load(Ordering::Relaxed) as f32 / t.total as f32,
@@ -295,6 +320,14 @@ impl Center {
                                                 None
                                             };
                                             let verify = ui.button("校验目录").clicked();
+                                            if let Some(message) =
+                                                model_storage(ui, m, &dir, self.queue.idle())
+                                            {
+                                                self.message = message;
+                                                if !Self::installed(m) {
+                                                    self.installed_repos.remove(&m.repo);
+                                                }
+                                            }
                                             if m.is_tts()
                                                 && ui
                                                     .add_enabled(
@@ -313,7 +346,11 @@ impl Center {
                                                 let m = m.clone();
                                                 let dir = dir.clone();
                                                 self.message = String::new();
+                                                let pause = Arc::new(
+                                                    std::sync::atomic::AtomicBool::new(false),
+                                                );
                                                 self.task = Some(Task {
+                                                    pause: download.then(|| pause.clone()),
                                                     done,
                                                     total,
                                                     handle: std::thread::spawn(move || {
@@ -324,10 +361,11 @@ impl Center {
                                                         )
                                                         .enable_all()
                                                         .build()?
-                                                        .block_on(m.install(
+                                                        .block_on(m.install_controlled(
                                                             &dir,
                                                             folder.as_deref(),
                                                             count,
+                                                            &pause,
                                                         ))
                                                     }),
                                                 });
@@ -667,6 +705,7 @@ impl Center {
             });
         ui.add_space(10.);
         for (key, label) in [
+            ("pose", "动作姿态识别"),
             ("gtcrn", "音频降噪"),
             ("kim", "人声分离"),
             ("anime4x", "图片超分辨率"),
@@ -707,7 +746,6 @@ impl Center {
         ui.separator();
         ui.strong("更多 AI 能力");
         for (name, description) in [
-            ("动作姿态识别", "真人视频转人物动作参考"),
             ("AI 补帧", "提高低帧率动画流畅度"),
             ("AI 视频生成", "生成背景、镜头及特殊素材"),
         ] {
@@ -1041,5 +1079,28 @@ mod voice_tests {
                 .is_err()
         );
         Ok(())
+    }
+}
+
+fn model_storage(ui: &mut Ui, m: &Model, dir: &std::path::Path, idle: bool) -> Option<String> {
+    let used = m.disk_usage(dir);
+    if used == 0 {
+        return None;
+    }
+    ui.weak(format!("占用 {:.1} MB", used as f64 / 1e6));
+    if ui
+        .add_enabled(idle, egui::Button::new("删除模型"))
+        .clicked()
+        && crate::dialog::confirm(
+            "删除模型",
+            format!("删除 {} 的本地文件及未完成下载？相关绑定将不可用。", m.name),
+        )
+    {
+        Some(match m.remove_files(dir) {
+            Ok(()) => "已删除本地模型".into(),
+            Err(e) => format!("删除失败：{e:#}"),
+        })
+    } else {
+        None
     }
 }

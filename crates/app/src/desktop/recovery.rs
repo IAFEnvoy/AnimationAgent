@@ -335,6 +335,20 @@ impl Center {
                             row.kind.label(),
                             timeline::timestamp(row.stamp)
                         ));
+                        if ui.button("校验快照").clicked() {
+                            self.message = match read_snapshot(&row.file) {
+                                Ok((source, v)) => format!(
+                                    "摘要校验通过 · {} 集 · {}",
+                                    arr(&v, "episodes").len(),
+                                    if source.exists() {
+                                        "原工程存在"
+                                    } else {
+                                        "原工程缺失，请核对素材"
+                                    }
+                                ),
+                                Err(e) => format!("无法恢复：{e:#}"),
+                            };
+                        }
                         if ui.button("生成恢复副本").clicked() {
                             self.message = match restore(&row.file) {
                                 Ok(p) => format!("请用文件菜单打开：{}", p.display()),

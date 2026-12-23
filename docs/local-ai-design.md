@@ -55,7 +55,7 @@ Python ORT 1.28 CPU，4 线程，加载 1.396 s，首条 2.764 s，后 5 次中�
 统一任务入口按 provider 分为 LocalCpu、已有远程配音服务和预留的 ThirdPartyApi。第三方适配器未来按服务商声明能力、计价单位、鉴权引用与超时；密钥不进入模型目录、项目、日志或子进程。发起付费请求前展示服务商、外发内容和费用估计并确认；离线失败绝不自动转云。模型目录推荐星级为产品适用度，不是速度实测，候选模型不得伪装成可运行。
 
 ## 首期使用与验收
-文件 → 设置 → 模型与服务 → VITS 中文 AISHELL-3。下载或从文件夹导入 lexicon.txt、tokens.txt、vits-aishell3.int8.onnx。可分次导入；已通过校验的文件跳过，失败的单文件下次从头下载。也可以展开路径手工复制到 `%LOCALAPPDATA%/AnimationAgent/AI/models/{repo}/{revision}` 并校验。选择使用本地配音后，可选音色 0–173；保存默认设置后跨会话生效。首版 8 kHz，单条最多 300 字，不支持的字符请改写为中文。批量共用一个进程与会话。第三方 API 另见 [API 文档](ai-api.md)。
+文件 → 设置 → 模型与服务 → VITS 中文 AISHELL-3。下载或从文件夹导入 lexicon.txt、tokens.txt、vits-aishell3.int8.onnx。可分次导入；已通过校验的文件跳过，未完成的 .part 文件支持 HTTP Range 续传；服务器返回 200 时从头下载，206 校验 Content-Range，完整文件必须通过 SHA-256 后才发布。也可以展开路径手工复制到 `%LOCALAPPDATA%/AnimationAgent/AI/models/{repo}/{revision}` 并校验。选择使用本地配音后，可选音色 0–173；保存默认设置后跨会话生效。首版 8 kHz，单条最多 300 字，不支持的字符请改写为中文。批量共用一个进程与会话。第三方 API 另见 [API 文档](ai-api.md)。
 
 可编辑程序旁的 models.json，重启读取；开发版缺省取 crates/app/data/models.json。repo、revision、name、category、license、stars、adapter、files 为必填。preview 仅展示；vits-zh 要求与当前图签名、固定三个文件名、词典格式、说话人范围和采样率一致。新架构必须实现适配器。推荐度不代表已完成适配。
 
@@ -70,3 +70,7 @@ Python ORT 1.28 CPU，4 线程，加载 1.396 s，首条 2.764 s，后 5 次中�
 - `anime4x`：128 像素分块，边缘保留 12 像素上下文，RGB 与透明度分开处理。`melo`：词典最长匹配、音素与声调并行输入，单音色、44.1 kHz。
 
 构建 `aa_infer` 后，将 `AA_LOCAL_FIXTURES` 指向包含 `speech.wav`（内容“你好，中国。”）、`in.png` 和按适配器命名的权重子目录的文件夹，执行 `cargo test --release --locked -p animation-agent --lib real_local_jobs -- --ignored --nocapture`。这是接口、时间戳和尺寸验证，不代替听评与人工标注误差测试。
+
+## 姿态采样
+
+`pose` 使用 MoveNet 单人模型，主程序将视频按 100 ms 采样、等比缩放并补黑至 192×192，临时 RGB 文件交给 CPU infer。模型输入为 int32 NHWC，输出转为 17 组归一化 x/y/置信度。主程序将连续有效点按 0.65 新值权重平滑，低于 0.32 标记不可用；不足 4 个可用点标为疑似丢帧。旋转轨道按首个有效骨段方向归零、跨 ±π 展开。整套模式按分件名称/别名唯一匹配 11 个部位，沿实际 parentId 链减去最近已映射祖先的角位移，按祖先镜像方向修正符号。低置信或过短骨段保持前值。只做二维旋转；非等比缩放和斜切为近似，不含根位移、多人跟踪和深度估计。真人效果待有视频后验收。用 `AA_POSE_DIR` 指向包含 model.onnx 的目录，将媒体版 FFmpeg 放入 PATH，执行 `cargo test --release --locked -p animation-agent --lib real_pose_video -- --ignored` 验证解码与真实推理协议。

@@ -5,6 +5,7 @@ mod compact;
 #[cfg(test)]
 mod compat_tests;
 mod morph;
+mod refresh;
 mod shape;
 mod text;
 mod tween;
@@ -210,6 +211,7 @@ impl Batch {
                         d.p["assets"]["props"][base + key.as_u64().unwrap() as usize]["id"].clone();
                 }
             }
+            refresh::stamp(&mut scene);
             if let Some((root, wrapper, world)) = &placement {
                 let objects = scene["setup"]["objects"].as_array_mut().unwrap();
                 let mut symbol = objects[*root].take();

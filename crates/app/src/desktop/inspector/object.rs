@@ -57,7 +57,9 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
     ui.separator();
 
     if tab == 0 {
-        section(ui, "属性粘贴与批量调整", false, |ui| batch::panel(ui, d, i));
+        section(ui, "属性粘贴与批量调整", false, |ui| {
+            batch::panel(ui, d, i)
+        });
         section(ui, "变换", true, |ui| {
             layer_transform(ui, &mut d.scene_mut()["setup"]["objects"][i]);
         });
@@ -130,6 +132,36 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
                 .collect::<std::collections::HashSet<_>>()
         } else {
             Default::default()
+        };
+        let diagnostics: Vec<_> = if kind == "mask" {
+            arr(&d.objs()[i], "targetIds")
+                .iter()
+                .filter_map(|id| {
+                    let key = id.as_str()?;
+                    if mask_targets.contains(key) {
+                        return None;
+                    }
+                    let o = d.objs().iter().find(|o| o["id"] == key);
+                    let reason = match o {
+                        None => "对象已不存在",
+                        Some(o)
+                            if matches!(st(o, "type"), "audio" | "light" | "camera" | "mask") =>
+                        {
+                            "该类型不能被遮罩"
+                        }
+                        Some(o)
+                            if within(d.objs(), o, &d.object)
+                                || within(d.objs(), &d.objs()[i], key) =>
+                        {
+                            "父子关系冲突"
+                        }
+                        _ => "不在同一隔离组，移回后可恢复",
+                    };
+                    Some(format!("{}：{}", o.map_or(key, |o| st(o, "name")), reason))
+                })
+                .collect()
+        } else {
+            vec![]
         };
         let catalog = d.p["assets"].clone();
         let expressions = d.p["expressions"].clone();
@@ -233,6 +265,9 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
                         );
                     }
                     ui.label("裁切图层");
+                    for row in &diagnostics {
+                        ui.colored_label(ui.visuals().warn_fg_color, row);
+                    }
                     let invalid = arr(o, "targetIds")
                         .iter()
                         .filter(|v| !mask_targets.contains(v.as_str().unwrap_or("")))
@@ -333,10 +368,19 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
                         crate::desktop::motion::expression::inspector(ui, o, &expressions, changed);
                     }
                     if o["refId"] != old {
-                        for field in ["videoClip", "aaVideoFreeze", "aaPreservePitch", "aaVideoFadeIn", "aaVideoFadeOut"] {
+                        for field in [
+                            "videoClip",
+                            "aaVideoFreeze",
+                            "aaPreservePitch",
+                            "aaVideoFadeIn",
+                            "aaVideoFadeOut",
+                        ] {
                             o.as_object_mut().unwrap().remove(field);
                         }
-                        if let Some(new) = entries.iter().find(|a| a["id"] == o["refId"] && a["type"] == "video") {
+                        if let Some(new) = entries
+                            .iter()
+                            .find(|a| a["id"] == o["refId"] && a["type"] == "video")
+                        {
                             VideoClip::read(o, new).write(o);
                         }
                     }
@@ -344,7 +388,10 @@ pub fn object_panel(ui: &mut Ui, d: &mut Document, time: f32) -> Result<()> {
             }
         });
         video::panel(ui, d, i);
-        if matches!(kind.as_str(), "prop" | "background" | "symbol" | "expression" | "image" | "video") {
+        if matches!(
+            kind.as_str(),
+            "prop" | "background" | "symbol" | "expression" | "image" | "video"
+        ) {
             grading::panel(ui, &mut d.scene_mut()["setup"]["objects"][i]);
         }
         still::panel(ui, d, i, time)?;

@@ -109,17 +109,57 @@ fn collect<'a>(node: &'a V, paths: &mut Vec<&'a str>) -> Result<()> {
     Ok(())
 }
 
+fn upgrade(v: &mut V) -> Result<()> {
+    ensure!(v.is_object(), "旧版节点不是对象");
+    if v["layers"].is_array() && !v["children"].is_array() {
+        v["children"] = v["layers"].take();
+    }
+    if let Some(children) = v["children"].as_array_mut() {
+        for child in children {
+            upgrade(child)?
+        }
+        v["type"] = json!("composite");
+        return Ok(());
+    }
+    ensure!(
+        v["frames"].is_array() || v["path"].is_string(),
+        "不支持的旧版节点，请检查图层与帧路径"
+    );
+    v["type"] = json!("symbol");
+    if !v["frames"].is_array() {
+        v["frames"] = json!([v["path"]]);
+    }
+    for (i, f) in v["frames"].as_array_mut().unwrap().iter_mut().enumerate() {
+        if f.is_string() {
+            *f = json!({"path":f});
+        }
+        ensure!(f.is_object(), "无效旧版帧");
+        if f["keyframe"].is_null() {
+            f["keyframe"] = json!(i)
+        }
+    }
+    if v["instanceTransform"].is_null() {
+        let n = |key: &str, default: f64| v[key].as_f64().unwrap_or(default);
+        let (w, h) = (n("width", 0.), n("height", 0.));
+        ensure!(w > 0. && h > 0., "旧版分件缺少宽高");
+        v["instanceTransform"] = json!({"width":w,"height":h,"scaleX":n("scaleX",1.),"scaleY":n("scaleY",1.),"rotation":n("rotation",0.),"registrationPoint":{"parentX":n("x",0.),"parentY":n("y",0.),"localX":w/2.,"localY":h/2.}});
+    }
+    Ok(())
+}
 impl Import {
     pub(super) fn read(config: &Path, base: &Path) -> Result<Self> {
-        let nodes: V =
+        let mut nodes: V =
             serde_json::from_str(fs::read_to_string(config)?.trim_start_matches('\u{feff}'))?;
         let version: Option<Vec<u32>> = st(&nodes, "version")
             .strip_prefix("ver")
             .and_then(|v| v.split('.').map(|s| s.parse().ok()).collect());
-        ensure!(
-            version.is_some_and(|v| v.len() == 3 && v[0] >= 2),
-            "需要 ver2.0.0 或更新的树形 config.json"
-        );
+        let version = version
+            .filter(|v| v.len() == 3 && v[0] > 0)
+            .context("无法识别人物配置版本")?;
+        if version[0] == 1 {
+            upgrade(&mut nodes)?;
+            nodes["version"] = json!("ver2.0.0");
+        }
         ensure!(nodes["type"] == "composite", "配置根必须是 composite");
         let mut required = vec![];
         collect(&nodes, &mut required)?;
@@ -298,6 +338,12 @@ fn config_nested_frames_and_missing_resources() -> Result<()> {
     assert_eq!(t["objects"][2]["materials"][0]["frames"][0]["url"], "A.png");
     config["version"] = json!("ver1.9.9");
     fs::write(&path, config.to_string())?;
-    assert!(Import::read(&path, dir.path()).is_err());
+    assert!(Import::read(&path, dir.path())?.missing.is_empty());
+    fs::write(
+        &path,
+        json!({"version":"ver1.0.0","layers":[{"width":20,"height":30,"path":"b.png"}]})
+            .to_string(),
+    )?;
+    assert!(Import::read(&path, dir.path())?.missing.is_empty());
     Ok(())
 }

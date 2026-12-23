@@ -4,6 +4,7 @@ use serde_json::json;
 mod spectral;
 pub fn file(a: &str) -> Result<&'static str> {
     Ok(match a {
+        "pose" => "model.onnx",
         "gtcrn" => "gtcrn_simple.onnx",
         "kim" => "Kim_Vocal_2.onnx",
         "anime4x" => "realesrgan_anime6b.onnx",
@@ -22,7 +23,36 @@ pub(super) fn run(root: &Path, r: &Value) -> Result<Value> {
     let input = Path::new(r["input"].as_str().context("input")?);
     let output = r["output"].as_str().context("output")?;
     crate::progress(r, "infer");
-    if a == "anime4x" {
+    if a == "pose" {
+        use std::io::Read;
+        let mut file = fs::File::open(input)?;
+        let size = 192 * 192 * 3;
+        let bytes = file.metadata()?.len() as usize;
+        ensure!(
+            bytes % size == 0 && (1..=1200).contains(&(bytes / size)),
+            "姿态帧数无效"
+        );
+        let mut frames = vec![];
+        let mut buf = vec![0; size];
+        for _ in 0..bytes / size {
+            file.read_exact(&mut buf)?;
+            let out = s.run(ort::inputs![Tensor::from_array((
+                [1, 192, 192, 3],
+                buf.iter().map(|v| *v as i32).collect::<Vec<_>>()
+            ))?])?;
+            let (_, data) = out[0].try_extract_tensor::<f32>()?;
+            ensure!(
+                data.len() == 51 && data.iter().all(|x| x.is_finite()),
+                "姿态输出无效"
+            );
+            frames.push(
+                data.chunks_exact(3)
+                    .map(|v| [v[1], v[0], v[2]])
+                    .collect::<Vec<_>>(),
+            );
+        }
+        fs::write(output, serde_json::to_vec(&frames)?)?;
+    } else if a == "anime4x" {
         upscale(s, input, output)?
     } else {
         let max = if a == "kim" { 88200 } else { 16000 };

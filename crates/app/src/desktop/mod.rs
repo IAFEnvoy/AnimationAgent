@@ -526,7 +526,7 @@ impl Studio {
                 self.preview_panel(ui);
                 return Ok(());
             }
-            self.models.audio_button(ui);
+            self.models.audio_button(ui, &self.doc);
             let can_speak = self.models.can_speak(&self.doc, None);
             let (selection, batch) = inspector::sidebar::script_list(
                 ui,

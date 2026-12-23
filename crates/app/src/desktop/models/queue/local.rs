@@ -4,11 +4,11 @@ use std::{fs, path::Path, sync::atomic::AtomicBool};
 use tempfile::NamedTempFile;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Job {
-    adapter: String,
+    pub(super) adapter: String,
     repo: String,
     revision: String,
-    input: PathBuf,
-    reference: String,
+    pub(super) input: PathBuf,
+    pub(super) reference: String,
 }
 impl Center {
     pub(super) fn local_model(&self, key: &str) -> Option<&Model> {
@@ -22,9 +22,75 @@ impl Center {
             .flatten()
             .find(|m| m.adapter == key && m.repo == repo && self.installed_repos.contains(repo))
     }
+    pub(super) fn project_buttons(&mut self, ui: &mut Ui, doc: &Document, image: bool) {
+        let block = &doc.scene()["script"][doc.block];
+        let obj = doc
+            .selected()
+            .map(|i| &doc.objs()[i])
+            .unwrap_or(&Value::Null);
+        let asset = crate::timeline::asset(&doc.p, obj);
+        ui.horizontal_wrapped(|ui| {
+            for (key, label, url, reference) in [
+                ("anime4x", "选中图片 ×4", st(asset, "url"), ""),
+                (
+                    "gtcrn",
+                    "本句降噪",
+                    st(&block["ttsConfig"], "audioPath"),
+                    "",
+                ),
+                (
+                    "wav2vec",
+                    "本句对齐",
+                    st(&block["ttsConfig"], "audioPath"),
+                    st(block, "text"),
+                ),
+                ("wav2vec", "转写选中音视频", st(asset, "url"), ""),
+                ("kim", "分离选中音视频", st(asset, "url"), ""),
+            ] {
+                if image != (key == "anime4x")
+                    || url.is_empty()
+                    || label == "本句对齐" && reference.is_empty()
+                {
+                    continue;
+                }
+                if !label.starts_with("本句") {
+                    let video = asset["type"] == "video";
+                    let kind = st(obj, "type");
+                    if image && (video || !matches!(kind, "prop" | "background"))
+                        || !image && !video && kind != "audio"
+                    {
+                        continue;
+                    }
+                }
+                if let Some(m) = self.local_model(key)
+                    && ui
+                        .button(label)
+                        .on_hover_text("按完整源文件加入队列，结果需手动应用")
+                        .clicked()
+                {
+                    match crate::render::resolve(doc.root(), url) {
+                        Ok(input) => {
+                            let job = Job {
+                                adapter: key.into(),
+                                repo: m.repo.clone(),
+                                revision: m.revision.clone(),
+                                input,
+                                reference: reference.to_owned(),
+                            };
+                            self.queue
+                                .push(format!("{label} · {url}"), Work::Local(job));
+                        }
+                        Err(e) => self.queue.warning = e.to_string(),
+                    }
+                    self.queue.open = true;
+                }
+            }
+        });
+    }
     pub(super) fn local_buttons(&mut self, ui: &mut Ui, image: bool) {
         ui.horizontal_wrapped(|ui| {
             for (key, name, hint) in [
+                ("pose", "动作姿态识别", "单人视频 · 10 次/秒 · 最长 120 秒"),
                 ("gtcrn", "录音降噪", "输出 16 kHz WAV"),
                 (
                     "kim",
@@ -33,7 +99,7 @@ impl Center {
                 ),
                 ("anime4x", "图片超分 ×4", "最多 210 万像素，保存为透明 PNG"),
             ] {
-                if image == (key == "anime4x")
+                if (image == (key == "anime4x"))
                     && self.local_model(key).is_some()
                     && ui
                         .button(format!("{name}…"))
@@ -75,7 +141,9 @@ impl Center {
             return false;
         };
         let picker = rfd::FileDialog::new();
-        let input = if key == "anime4x" {
+        let input = if key == "pose" {
+            picker.add_filter("单人视频", &["mp4", "mkv", "webm", "mov"])
+        } else if key == "anime4x" {
             picker.add_filter("图片", &["png", "jpg", "jpeg", "webp"])
         } else {
             picker.set_title("选择音视频 · 最长 120 秒").add_filter(
@@ -123,7 +191,7 @@ impl Center {
                 _ => anyhow::bail!("未返回逐字结果"),
             }))
         } else {
-            self.matte = Some(std::thread::spawn(move || match run()? {
+            self.output_task = Some(std::thread::spawn(move || match run()? {
                 Output::Files(msg) => Ok(msg),
                 _ => anyhow::bail!("未生成文件"),
             }))
@@ -132,9 +200,9 @@ impl Center {
 }
 enum Output {
     Transcript(recording::Source),
-    Files(String),
+    Files(Vec<PathBuf>),
 }
-fn decode(path: &Path, cancel: &AtomicBool) -> Result<(Vec<f32>, u32)> {
+pub(super) fn decode(path: &Path, cancel: &AtomicBool) -> Result<(Vec<f32>, u32)> {
     let mut pcm = vec![];
     let mut rate = 0;
     let mut consume = |data: &[f32], hz: u32| {
@@ -187,7 +255,7 @@ fn resample(pcm: &[f32], hz: u32, stereo: bool) -> Vec<f32> {
     }
     data
 }
-fn publish(src: &Path, suffix: &str, data: &[u8]) -> Result<PathBuf> {
+pub(super) fn publish(src: &Path, suffix: &str, data: &[u8]) -> Result<PathBuf> {
     use std::io::Write;
     let mut tmp = NamedTempFile::new_in(src.parent().context("缺少输出目录")?)?;
     tmp.write_all(data)?;
@@ -218,6 +286,11 @@ fn execute_in(
     progress: &dyn Fn(&str),
 ) -> Result<Output> {
     m.verify(dir)?;
+    if m.adapter == "pose" {
+        return Ok(Output::Files(vec![pose::extract(
+            m, dir, &j.input, cancel, progress,
+        )?]));
+    }
     let raw = NamedTempFile::new()?;
     let out = NamedTempFile::new()?;
     let image = m.adapter == "anime4x";
@@ -280,18 +353,14 @@ fn execute_in(
                 let voice = publish(&j.input, "人声.wav", &recording::wave(&y, 44100))?;
                 let other = publish(&j.input, "伴奏.wav", &recording::wave(&backing, 44100))
                     .with_context(|| format!("人声已保存至 {}，伴奏保存失败", voice.display()))?;
-                return Ok(Output::Files(format!(
-                    "{}\n{}",
-                    voice.display(),
-                    other.display()
-                )));
+                return Ok(Output::Files(vec![voice, other]));
             }
             let pair: Vec<_> = y.iter().flat_map(|v| [*v, *v]).collect();
             publish(&j.input, "降噪.wav", &recording::wave(&pair, 16000))?
         }
         _ => anyhow::bail!("未知任务"),
     };
-    Ok(Output::Files(path.display().to_string()))
+    Ok(Output::Files(vec![path]))
 }
 #[test]
 fn preserves_sources() -> Result<()> {
@@ -341,7 +410,7 @@ fn real_local_jobs() -> Result<()> {
                 println!("{}", src.text)
             }
             Output::Files(files) => {
-                for path in files.lines() {
+                for path in &files {
                     if a == "anime4x" {
                         let expected = image::image_dimensions(&img)?;
                         assert_eq!(

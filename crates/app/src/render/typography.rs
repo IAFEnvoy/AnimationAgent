@@ -32,7 +32,8 @@ fn vertical_columns(content: &str, rows: usize, limit: usize) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut columns = vec![String::new()];
     let mut row = 0;
-    for g in content.graphemes(true) {
+    let mut glyphs = content.graphemes(true).peekable();
+    while let Some(g) = glyphs.next() {
         let newline = matches!(g, "\r" | "\n" | "\r\n");
         if newline || row == rows {
             if columns.len() >= limit {
@@ -47,6 +48,17 @@ fn vertical_columns(content: &str, rows: usize, limit: usize) -> Vec<String> {
         let col = columns.last_mut().unwrap();
         if row > 0 {
             col.push('\n');
+        }
+        if g.len() == 1
+            && glyphs
+                .peek()
+                .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+            && g.as_bytes()[0].is_ascii_digit()
+        {
+            col.push_str(g);
+            col.push_str(glyphs.next().unwrap());
+            row += 1;
+            continue;
         }
         col.push_str(match g {
             "（" => "︵",
@@ -222,7 +234,14 @@ impl Typography {
         if o["wordWrap"] == false {
             buf.set_wrap(&mut self.system, cosmic_text::Wrap::None);
         }
+        let mut features = cosmic_text::FontFeatures::new();
+        if o["_column"] == true {
+            for tag in [b"vert", b"vrt2"] {
+                features.enable(cosmic_text::FeatureTag::new(tag));
+            }
+        }
         let attrs = Attrs::new()
+            .font_features(features)
             .letter_spacing(n(o, "letterSpacing", 0.) / size)
             .family(family)
             .weight(if o["fontWeight"] == "bold" {
@@ -483,6 +502,7 @@ fn audit_multilingual_text_shadow_and_wrap() {
 
 #[test]
 fn vertical_wrap_and_text_picking() {
+    assert_eq!(vertical_columns("第12集A", 3, 2), ["第\n12\n集", "A"]);
     assert_eq!(
         vertical_columns("（👩‍🚀e\u{301}）\r\nX", 2, 3),
         ["︵\n👩‍🚀", "e\u{301}\n︶", "X"]
