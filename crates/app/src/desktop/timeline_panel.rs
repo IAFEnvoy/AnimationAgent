@@ -170,6 +170,7 @@ impl Studio {
                 if let Some(nearest) = std::iter::once(0.)
                     .chain(boundaries)
                     .chain(edits::markers(self.doc.scene(), total))
+                    .chain(beats::markers(self.doc.scene(), total))
                     .chain(videos.iter().flat_map(|&i| {
                         let object = &self.doc.objs()[i];
                         let clip = VideoClip::read(object, asset(&self.doc.p, object));
@@ -415,6 +416,15 @@ impl Studio {
                     color,
                 );
             }
+        }
+        for ms in beats::markers(self.doc.scene(), total) {
+            let px = x(ms);
+            painter.vline(
+                px,
+                ruler_y + 16.0..=rect.bottom(),
+                Stroke::new(1., MINT.gamma_multiply(0.4)),
+            );
+            painter.circle_filled(pos2(px, ruler_y + 16.0), 2.5, MINT);
         }
         for ms in edits::markers(self.doc.scene(), total) {
             let px = x(ms);

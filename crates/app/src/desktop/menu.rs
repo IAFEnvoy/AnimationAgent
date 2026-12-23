@@ -172,6 +172,9 @@ impl Studio {
     fn file_menu(&mut self, ui: &mut Ui, opened: bool, has_scene: bool, dirty: bool) -> Result<()> {
         Command::New.menu(self, ui)?;
         Command::Open.menu(self, ui)?;
+        if action(ui, opened, "工程素材管理…", "") {
+            self.production = Some(production::Tool::Assets);
+        }
         if action(ui, true, "版本时间线与崩溃恢复中心", "") {
             self.recovery.present();
         }
@@ -474,6 +477,17 @@ impl Studio {
             ui.separator();
             Command::Agent.menu(self, ui)?;
             submenu(ui, "制作工具", opened, |ui| {
+                for tool in [
+                    production::Tool::Record,
+                    production::Tool::Beats,
+                    production::Tool::Camera,
+                    production::Tool::Frames,
+                ] {
+                    if action(ui, !self.doc.scene().is_null(), tool.title(), "") {
+                        self.production = Some(tool);
+                    }
+                }
+                ui.separator();
                 for (label, p) in [
                     ("编辑剧本", PanelId::Script),
                     ("设定人物模型", PanelId::Actors),
@@ -488,7 +502,9 @@ impl Studio {
                 }
                 Ok(())
             })?;
-            submenu(ui, "特效插件", true, |ui| self.plugin_menu(ui))
+            submenu(ui, "特效插件", !self.safeguards.safe, |ui| {
+                self.plugin_menu(ui)
+            })
         })?;
         dropdown(ui, smoke, "控制", |ui| self.control_menu(ui))?;
         dropdown(ui, smoke, "窗口", |ui| {
@@ -500,9 +516,14 @@ impl Studio {
             self.palette_button(ui, true);
             ui.separator();
             if aligned_action(ui, "打开 Markdown 文档…")
-                && let Some(path) = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown"]).pick_file()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Markdown", &["md", "markdown"])
+                    .pick_file()
             {
-                self.markdown = Some(aa_markdown_ui::Reader::open(&path).context("无法打开 Markdown 文档，请使用 UTF-8 文本")?);
+                self.markdown = Some(
+                    aa_markdown_ui::Reader::open(&path)
+                        .context("无法打开 Markdown 文档，请使用 UTF-8 文本")?,
+                );
             }
             if aligned_action(ui, "复制系统诊断信息") {
                 ui.ctx().copy_text(self.tools.diagnostics.clone());
@@ -518,11 +539,17 @@ impl Studio {
     }
     pub(super) fn markdown_dialog(&mut self, ui: &Ui) -> bool {
         if let Some(help) = &mut self.help {
-            if help.dialog(ui.ctx()) { self.help = None; }
+            if help.dialog(ui.ctx()) {
+                self.help = None;
+            }
             return true;
         }
-        let Some(reader) = &mut self.markdown else { return false; };
-        if reader.dialog(ui.ctx()) { self.markdown = None; }
+        let Some(reader) = &mut self.markdown else {
+            return false;
+        };
+        if reader.dialog(ui.ctx()) {
+            self.markdown = None;
+        }
         true
     }
     pub(super) fn about_dialog(&mut self, ui: &Ui) -> bool {

@@ -1,7 +1,10 @@
 mod appearance;
 pub(crate) mod assets;
+mod assets_manager;
 mod assist;
+mod beats;
 mod canvas;
+mod capture_motion;
 mod chat;
 mod commands;
 mod edit_tools;
@@ -9,6 +12,7 @@ mod import;
 mod import_report;
 mod import_screenplay;
 pub(crate) mod inspector;
+mod interpolate;
 pub(crate) mod library;
 mod mcp_status;
 mod menu;
@@ -21,12 +25,15 @@ mod panels;
 mod performance;
 mod playback;
 mod plugins;
+mod production;
 mod recovery;
+mod safeguards;
 mod settings;
 mod sharing;
 #[cfg(all(test, windows))]
 pub(crate) use sharing::choose_conflict;
 mod source_editor;
+mod speaker_camera;
 mod stage_smoke;
 mod startup;
 mod startup_view;
@@ -181,6 +188,10 @@ impl Drop for View {
 }
 #[derive(Default)]
 struct Studio {
+    safeguards: safeguards::Guard,
+    production: Option<production::Tool>,
+    manager: assets_manager::Manager,
+    motion_capture: capture_motion::Recorder,
     personal: assets::personal::Panel,
     edit: edit_tools::EditTools,
     tools: assist::Tools,
@@ -736,6 +747,11 @@ impl Studio {
                 if self.doc.dirty() { " *" } else { "" }
             )
         };
+        let title = if self.safeguards.safe {
+            format!("[安全启动 · 已停用用户特效] {title}")
+        } else {
+            title
+        };
         if self.window_title != title {
             ui.ctx()
                 .send_viewport_cmd(e::ViewportCommand::Title(title.clone()));
@@ -845,6 +861,7 @@ impl Studio {
             assets::batch::preview(ui, scope, &mut self.doc, &mut self.status);
             inspector::poll_still(ui, &mut self.doc, &mut self.status)?;
         }
+        self.production_window(ui);
         let overlay_active = reporting
             || self.import_screenplay.is_some()
             || self.settings_dialog(ui)
@@ -861,6 +878,7 @@ impl Studio {
         if !overlay_active
             && !self.tools.jump_open
             && self.can_run_commands()
+            && !self.safeguards.ime_block
             && !ui.ctx().egui_wants_keyboard_input()
         {
             self.range_keys(ui);
@@ -874,6 +892,7 @@ impl Studio {
         if !overlay_active
             && !self.tools.jump_open
             && self.can_run_commands()
+            && !self.safeguards.ime_block
             && !ui.ctx().egui_wants_keyboard_input()
         {
             use commands::{Action, Command};
@@ -956,6 +975,7 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &e::Context, input: &mut e::RawInput) {
+        self.safeguards.input(input);
         if self.smoke && stage_smoke::enabled() {
             stage_smoke::inject(ctx, input);
         }
@@ -968,6 +988,9 @@ impl eframe::App for Studio {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ui_started = Instant::now();
         self.timings.first_ui();
+        if !self.smoke {
+            self.safeguards.check_window(ui, frame);
+        }
         if !self.smoke {
             self.tray.attach(frame);
         }
@@ -1035,6 +1058,7 @@ impl eframe::App for Studio {
             self.notices.error(&self.status);
         } else {
             self.timings.interactive();
+            self.safeguards.ready();
         }
         self.tools.windows(ui.ctx(), &self.doc.path);
         self.performance.record(ui_started.elapsed());
@@ -1204,14 +1228,19 @@ fn launch(
 ) -> Result<()> {
     #[cfg(not(test))]
     crate::bridge::check_desktop()?;
+    let safeguards = safeguards::Guard::start();
+    let safe = safeguards.safe;
     let mut app = Studio {
+        safeguards,
         models: models::Center::new(),
         keymap: commands::Keymap::load(),
         about_open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("about"),
         pending_http,
         pending_screenplay_import,
         timings: startup::Timings::new(),
-        workspace: workspace::Workspace::load(std::env::var_os("ANIMATION_AGENT_SMOKE").is_some()),
+        workspace: workspace::Workspace::load(
+            safe || std::env::var_os("ANIMATION_AGENT_SMOKE").is_some(),
+        ),
         zoom: 1.,
         voice: 101026,
         endpoint: "http://127.0.0.1:7860/synthesize".into(),
@@ -1251,6 +1280,11 @@ fn launch(
         app.doc.object = st(layer, "id").to_owned();
     }
     match std::env::var("ANIMATION_AGENT_SMOKE").as_deref() {
+        Ok("tool-assets") => app.production = Some(production::Tool::Assets),
+        Ok("tool-beats") => app.production = Some(production::Tool::Beats),
+        Ok("tool-frames") => app.production = Some(production::Tool::Frames),
+        Ok("tool-record") => app.production = Some(production::Tool::Record),
+        Ok("tool-camera") => app.production = Some(production::Tool::Camera),
         Ok("audit-assets") => {
             app.workspace.request(PanelId::Assets);
         }
@@ -1326,6 +1360,7 @@ fn launch(
     let present_mode = wgpu_options.surface.present_mode;
     let opts = eframe::NativeOptions {
         wgpu_options,
+        persist_window: !safe,
         viewport: e::ViewportBuilder::default()
             .with_icon(appearance::icon())
             .with_inner_size(size)

@@ -63,7 +63,50 @@ pub(super) fn advanced(path: &Path) -> bool {
         _ => path.is_dir() && path.join("DOMDocument.xml").is_file(),
     }
 }
+struct ArtPreview {
+    rows: Vec<(String, Option<bool>)>,
+    choices: Vec<bool>,
+    apply: Box<dyn FnOnce(&mut Document, &[bool]) -> Result<String> + Send>,
+}
+impl ArtPreview {
+    fn show(&mut self, ui: &mut Ui) -> (bool, bool) {
+        ui.set_width(550.);
+        ui.heading("共享元件外观差异");
+        ui.label("勾选即使用源版外观。冲突默认保留本地；不增删分件，不改名称、位置、层级及动作。");
+        if self.rows.is_empty() {
+            ui.label("没有外观差异。");
+        }
+        ui.horizontal(|ui| {
+            if ui.button("仅选安全更新").clicked() {
+                for (choice, (_, default)) in self.choices.iter_mut().zip(&self.rows) {
+                    *choice = default.unwrap_or(false);
+                }
+            }
+            if ui.button("清空选择").clicked() {
+                self.choices.fill(false);
+            }
+        });
+        e::ScrollArea::vertical().max_height(350.).show(ui, |ui| {
+            for ((label, default), choice) in self.rows.iter().zip(&mut self.choices) {
+                if default.is_some() {
+                    ui.checkbox(choice, label.as_str());
+                } else {
+                    ui.label(label.as_str());
+                }
+            }
+        });
+        let count = self.choices.iter().filter(|&&v| v).count();
+        ui.horizontal(|ui| {
+            let apply = ui
+                .add_enabled(count > 0, e::Button::new(format!("应用所选 {count} 项")))
+                .clicked();
+            (apply, ui.button("返回").clicked())
+        })
+        .inner
+    }
+}
 pub(super) struct Dialog {
+    preview: Option<ArtPreview>,
     batch: Batch,
     source: usize,
     scenes: bool,
@@ -79,6 +122,7 @@ impl Dialog {
     pub(super) fn new(batch: Batch, source: usize) -> Self {
         let layers = batch.layered();
         Self {
+            preview: None,
             all_episodes: false,
             scenes: !batch.stages.is_empty(),
             settings: false,
@@ -254,7 +298,13 @@ impl Studio {
     pub(super) fn begin_import(&mut self, paths: Vec<PathBuf>, sequence: bool) {
         self.stop();
         self.status = "正在解析素材…".into();
-        self.job(move || Ok(Finished::Import(Batch::load(paths, sequence)?)));
+        self.job(move || {
+            let mut batch = Batch::load(paths.clone(), sequence)?;
+            if let [path] = paths.as_slice() {
+                batch.bind_xfl_source(path);
+            }
+            Ok(Finished::Import(batch))
+        });
     }
     pub(super) fn import_dialog(&mut self, ui: &mut Ui) -> Result<()> {
         self.media_dialog(ui);
@@ -262,6 +312,21 @@ impl Studio {
             return Ok(());
         };
         let mut apply = false;
+        if let Some(preview) = &mut d.preview {
+            let mut back = false;
+            let resp = e::Modal::new(e::Id::unique("art preview")).show(ui.ctx(), |ui| {
+                (apply, back) = preview.show(ui);
+            });
+            if apply {
+                let preview = d.preview.take().unwrap();
+                self.status = (preview.apply)(&mut self.doc, &preview.choices)?;
+                self.invalidate_stage();
+                self.importing = None;
+            } else if back || resp.should_close() {
+                d.preview = None;
+            }
+            return Ok(());
+        }
         let mut refresh = false;
         let mut cancel = false;
         let resp = e::Modal::new(e::Id::unique("media import"))
@@ -288,7 +353,7 @@ impl Studio {
                             refresh = ui
                                 .button("预览共享元件更新…")
                                 .on_hover_text(
-                                    "按元件名及图层路径匹配。仅适用于新版导入的分件，不追加场景。",
+                                    "按来源、元件标识及图层路径匹配。建议从原路径单文件重导入，不追加场景。",
                                 )
                                 .clicked();
                             ui.checkbox(&mut d.all_episodes, "跨全部分集（默认本集）");
@@ -489,9 +554,16 @@ impl Studio {
                 });
             });
         if refresh {
-            self.status = d.batch.refresh_art(&mut self.doc, d.all_episodes)?;
-            self.invalidate_stage();
-            self.importing = None;
+            let (rows, apply) = d.batch.preview_art(&self.doc, d.all_episodes)?;
+            let choices = rows
+                .iter()
+                .map(|(_, default)| default.unwrap_or(false))
+                .collect();
+            d.preview = Some(ArtPreview {
+                rows,
+                choices,
+                apply: Box::new(apply),
+            });
             return Ok(());
         }
         if apply && d.scenes {

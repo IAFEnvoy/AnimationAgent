@@ -537,7 +537,8 @@ impl Studio {
             self.palette = Palette::default();
             return Ok(false);
         }
-        if (self.palette.open || !ui.ctx().egui_wants_keyboard_input())
+        if !self.safeguards.ime_block
+            && (self.palette.open || !ui.ctx().egui_wants_keyboard_input())
             && self.keymap.hit(ui, Action::Palette)
         {
             self.palette = Palette {
@@ -570,7 +571,7 @@ impl Studio {
                         _ => {}
                     }
                 }
-                let (up, down, enter) = if state.composing {
+                let (up, down, enter) = if state.composing || self.safeguards.ime_block {
                     (false, false, false)
                 } else {
                     ui.input_mut(|i| {

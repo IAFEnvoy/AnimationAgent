@@ -24,7 +24,7 @@ fn dispatch(r: &Value) -> Result<Value> {
         json!(["modnet"])
     } else {
         json!([
-            "modnet", "vits-zh", "melo", "wav2vec", "gtcrn", "kim", "anime4x", "pose"
+            "modnet", "vits-zh", "melo", "wav2vec", "gtcrn", "kim", "anime4x", "pose", "rife"
         ])
     };
     match op {

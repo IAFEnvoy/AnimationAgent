@@ -34,14 +34,24 @@ struct Entry {
     name: String,
     work: Work,
 }
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Report {
+    elapsed_ms: Option<u64>,
     files: Vec<PathBuf>,
+    #[serde(skip)]
     review: review::State,
+    #[serde(default, skip_serializing_if = "session_only")]
     job: Option<store::Saved>,
     name: String,
     ok: bool,
+    // Raw errors may contain service URLs or credentials.
+    #[serde(skip)]
     message: String,
+    #[serde(skip)]
     source: Option<recording::Source>,
+}
+fn session_only(job: &Option<store::Saved>) -> bool {
+    !matches!(job, Some(store::Saved::Local(_)))
 }
 #[derive(Default)]
 pub(super) struct Queue {
@@ -54,6 +64,7 @@ pub(super) struct Queue {
     active: Option<String>,
     job: Option<store::Saved>,
     history: VecDeque<Report>,
+    output_dir: Option<PathBuf>,
     remaining: usize,
     preview: Option<JoinHandle<Result<()>>>,
 }
@@ -78,6 +89,13 @@ impl Queue {
         self.active = Some(entry.name);
         Some(entry.work)
     }
+    fn prune_missing(&mut self) {
+        // Keep partial results and inaccessible paths; absence must be confirmed.
+        self.history.retain(|r| {
+            r.files.is_empty() || !r.files.iter().all(|p| matches!(p.try_exists(), Ok(false)))
+        });
+        self.persist();
+    }
     fn remove(&mut self, i: usize) {
         if i < self.remaining {
             self.remaining -= 1;
@@ -89,31 +107,24 @@ impl Queue {
         self.persist();
     }
     pub(super) fn files(&mut self, files: Vec<PathBuf>) {
-        self.finish(
-            true,
-            files
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-        if let Some(item) = self.history.front_mut() {
-            item.files = files;
-        }
+        self.complete(true, String::new(), files);
     }
     pub(super) fn finish(&mut self, ok: bool, message: String) {
+        self.complete(ok, message, vec![]);
+    }
+    fn complete(&mut self, ok: bool, mut message: String, mut files: Vec<PathBuf>) {
         if let Some(name) = self.active.take() {
-            self.checkpoint(None);
-            let mut message = message;
-            if let Some(start) = self.started.take() {
-                message += &format!(" · 总耗时 {:.2} s", start.elapsed().as_secs_f32());
+            if ok && let Some(store::Saved::Matte(_, _, _, out)) = &self.job {
+                files.push(out.clone());
             }
+            let elapsed_ms = self.started.take().map(|t| t.elapsed().as_millis() as u64);
             for stat in resident::take_stats() {
                 message.push('\n');
                 message += &stat;
             }
             self.history.push_front(Report {
-                files: vec![],
+                elapsed_ms,
+                files,
                 review: Default::default(),
                 job: self
                     .job
@@ -125,6 +136,7 @@ impl Queue {
                 source: None,
             });
             self.history.truncate(50);
+            self.checkpoint(None);
         }
     }
 }
@@ -305,6 +317,9 @@ impl Center {
         if !self.queue.open {
             return false;
         }
+        let voice = self.local_model("wav2vec").cloned();
+        let denoise = self.local_model("gtcrn").cloned();
+        let mut chain = None;
         let mut retry = None;
         let q = &mut self.queue;
         let r = egui::Modal::new(egui::Id::unique("ai-queue")).show(ctx, |ui| {
@@ -348,6 +363,20 @@ impl Center {
             }
             ui.weak("按顺序处理本批，新增任务留到下一批。关闭窗口不停止任务。");
             ui.horizontal_wrapped(|ui| {
+                ui.label("本地结果目录");
+                if ui.button("选择…").clicked() && let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    q.output_dir = Some(dir);
+                    q.persist();
+                }
+                if q.output_dir.is_some() && ui.button("恢复默认").clicked() {
+                    q.output_dir = None;
+                    q.persist();
+                }
+                let path = q.output_dir.as_ref().map_or_else(|| "原文件所在目录".to_owned(), |p| p.display().to_string());
+                ui.add(egui::Label::new(&path).truncate()).on_hover_text(path);
+            });
+            ui.weak("从下一项开始生效，适用于自动生成的文件。抠图仍单独选择保存位置。");
+            ui.horizontal_wrapped(|ui| {
                 let mut idle = resident::timeout();
                 ui.label("空闲释放");
                 let control = ui
@@ -376,6 +405,9 @@ impl Center {
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label(name);
+                    if let Some(t) = q.started {
+                        ui.weak(format!("已用 {:.1} s", t.elapsed().as_secs_f32()));
+                    }
                     if self.matte.is_some() || self.output_task.is_some() {
                         ui.label(self.stage.lock().unwrap().clone());
                         if ui.button("取消处理").clicked() {
@@ -423,10 +455,17 @@ impl Center {
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.strong("处理记录");
-                        if ui.small_button("清除记录").clicked() {
+                        if ui.small_button("清理失效记录").on_hover_text("仅移除全部输出文件均已不存在的记录，不删除文件").clicked() {
+                            q.prune_missing();
+                        }
+                        if ui.small_button("清除记录").clicked() && crate::dialog::confirm("清除全部处理记录", "包括仍有效的记录和未编辑的转写结果。不会删除任何输出文件。继续吗？") {
                             q.history.clear();
+                            q.persist();
                         }
                     });
+                }
+                if !q.history.is_empty() {
+                    ui.weak("保留最近 50 项。转写编辑、服务详情和非本地任务重试仅本次会话可用。");
                 }
                 for (i, item) in q.history.iter_mut().enumerate() {
                     ui.push_id(("history", i), |ui| {
@@ -435,11 +474,26 @@ impl Center {
                             if item.ok { "完成" } else { "未完成" },
                             item.name
                         ));
-                        ui.weak(&item.message);
+                        if let Some(ms) = item.elapsed_ms {
+                            ui.weak(format!("总耗时 {:.2} s", ms as f64 / 1000.));
+                        }
+                        if !item.message.is_empty() { ui.weak(&item.message); }
+                        for path in &item.files { ui.label(path.display().to_string()); }
+                        if item.ok && let Some(store::Saved::Local(j)) = &item.job
+                            && matches!(j.adapter.as_str(), "kim" | "gtcrn")
+                            && let Some(path) = item.files.first() {
+                            ui.horizontal_wrapped(|ui| {
+                                for (model, label) in [(voice.as_ref(), "接续转写"), (denoise.as_ref(), "接续降噪")] {
+                                    if let Some(m) = model && m.adapter != j.adapter && ui.small_button(label).on_hover_text("使用人声或降噪文件加入下一批").clicked() {
+                                        chain = Some(local::Job::new(m, path.clone(), String::new()));
+                                    }
+                                }
+                            });
+                        }
                         if item.ok {
                             review::show(ui, item, doc);
                         }
-                        if !item.ok
+                        if (!item.ok || (item.source.is_none() && matches!(&item.job, Some(store::Saved::Local(j)) if j.adapter == "wav2vec")))
                             && let Some(job) = &item.job
                             && ui.small_button("重新入队").clicked()
                         {
@@ -474,6 +528,12 @@ impl Center {
             for r in &mut q.history {
                 r.review.stop();
             }
+        }
+        if let Some(job) = chain {
+            self.queue.push(
+                format!("{} · {}", job.adapter, job.input.display()),
+                Work::Local(job),
+            );
         }
         if let Some((name, saved)) = retry {
             match saved.restore(self) {
@@ -700,6 +760,23 @@ impl Studio {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn prune_only_fully_missing_outputs() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let missing = dir.path().join("missing.wav");
+        let kept = dir.path().join("kept.wav");
+        std::fs::write(&kept, b"original")?;
+        let mut q = Queue::default();
+        for files in [vec![], vec![kept.clone(), missing.clone()], vec![missing]] {
+            q.active = Some("test".into());
+            q.files(files);
+        }
+        q.prune_missing();
+        assert_eq!(q.history.len(), 2);
+        assert_eq!(q.history[0].files.len(), 2);
+        assert_eq!(std::fs::read(kept)?, b"original");
+        Ok(())
+    }
     fn editor() -> Studio {
         let mut app = Studio::default();
         app.doc.p = json!({"episodes":[{"scenes":[{"id":"scene-a","script":[{"id":"a","type":"narration","text":"第一句"},{"id":"b","type":"narration","text":"第二句"}]}]}]});

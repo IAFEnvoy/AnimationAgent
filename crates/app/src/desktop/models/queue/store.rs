@@ -1,4 +1,4 @@
-//! Pending work only. Never replay requests automatically or serialize a service key.
+//! Pending work and bounded history. Never replay requests automatically or serialize a service key.
 use super::*;
 use crate::automation::agent::config::protect;
 use anyhow::Context;
@@ -6,8 +6,12 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 const MAX: u64 = 16 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
-struct Snapshot {
+struct Snapshot<H = VecDeque<Report>> {
     version: u8,
+    #[serde(default)]
+    history: H,
+    #[serde(default)]
+    output_dir: Option<PathBuf>,
     idle: u64,
     entries: Vec<(String, Saved)>,
     interrupted: Option<(String, Saved)>,
@@ -168,9 +172,16 @@ impl Store {
         ensure!(snapshot.version == 1, "不支持的队列版本");
         Ok(Some(snapshot))
     }
-    fn write(&self, entries: &VecDeque<Entry>) -> Result<()> {
-        let snapshot = Snapshot {
+    fn write(
+        &self,
+        entries: &VecDeque<Entry>,
+        history: &VecDeque<Report>,
+        output_dir: Option<PathBuf>,
+    ) -> Result<()> {
+        let mut snapshot = Snapshot {
             version: 1,
+            history: Vec::new(),
+            output_dir,
             idle: resident::timeout(),
             interrupted: self.active.clone(),
             entries: entries
@@ -178,6 +189,16 @@ impl Store {
                 .map(|e| (e.name.clone(), Saved::capture(&e.work)))
                 .collect(),
         };
+        // Pending work takes precedence over older reports at the size limit.
+        let mut budget = (MAX as usize).saturating_sub(serde_json::to_vec(&snapshot)?.len());
+        for item in history.iter().take(50) {
+            let size = serde_json::to_vec(item)?.len() + 1;
+            if size > budget {
+                break;
+            }
+            budget -= size;
+            snapshot.history.push(item);
+        }
         let mut bytes = serde_json::to_vec(&snapshot)?;
         ensure!(bytes.len() as u64 <= MAX, "队列快照超过 16 MiB");
         let tmp = tempfile::NamedTempFile::new_in(self.path.parent().unwrap())?;
@@ -190,7 +211,8 @@ impl Store {
 impl Queue {
     pub(super) fn persist(&mut self) {
         if let Some(store) = &self.store {
-            self.warning = match store.write(&self.pending) {
+            self.warning = match store.write(&self.pending, &self.history, self.output_dir.clone())
+            {
                 Ok(()) => String::new(),
                 Err(e) => format!("保存队列失败：{e:#}"),
             };
@@ -220,14 +242,22 @@ impl Center {
         if let Some(snapshot) = store.read()? {
             #[cfg(not(test))]
             resident::configure(snapshot.idle);
-            let interrupted = snapshot
-                .interrupted
-                .into_iter()
-                .map(|(n, w)| (format!("[中断，先核对是否已扣费] {n}"), w));
+            self.queue.output_dir = snapshot.output_dir;
+            self.queue.history = snapshot.history;
+            let interrupted = snapshot.interrupted.into_iter().map(|(n, w)| {
+                (
+                    format!(
+                        "[中断，先核对是否已扣费] {}",
+                        n.trim_start_matches("[中断，先核对是否已扣费] ")
+                    ),
+                    w,
+                )
+            });
             for (name, work) in interrupted.chain(snapshot.entries) {
                 match work.restore(self) {
                     Ok(work) => self.queue.pending.push_back(Entry { name, work }),
-                    Err(e) => self.queue.history.push_back(Report {
+                    Err(e) => self.queue.history.push_front(Report {
+                        elapsed_ms: None,
                         job: None,
                         files: vec![],
                         review: Default::default(),
@@ -238,6 +268,7 @@ impl Center {
                     }),
                 }
             }
+            self.queue.history.truncate(50);
             self.queue.restored = !self.queue.pending.is_empty();
         }
         self.queue.store = Some(store);
@@ -254,6 +285,16 @@ fn checkpoint_recovers_paused_without_api_keys() -> Result<()> {
     profile.key = "test-secret-only".into();
     c.profiles.push(profile.clone());
     c.restore_from(dir.path().into())?;
+    c.queue.output_dir = Some(dir.path().join("结果"));
+    c.enqueue_asr(profile.clone(), None);
+    c.queue.remaining = 1;
+    assert!(c.queue.next().is_some());
+    c.queue.finish(false, "test-secret-only".into());
+    let completed = c.queue.store.as_ref().unwrap().read()?.unwrap();
+    assert!(completed.interrupted.is_none());
+    assert!(completed.history[0].elapsed_ms.is_some());
+    assert!(completed.history[0].message.is_empty());
+    assert!(completed.history[0].job.is_none());
     c.enqueue_asr(profile.clone(), None);
     c.queue.remaining = 1;
     assert!(c.queue.next().is_some());
@@ -265,7 +306,9 @@ fn checkpoint_recovers_paused_without_api_keys() -> Result<()> {
     let mut restored = Center::default();
     restored.profiles.push(profile);
     restored.restore_from(dir.path().into())?;
+    assert_eq!(restored.queue.output_dir, Some(dir.path().join("结果")));
     assert_eq!(restored.queue.pending.len(), 2);
+    assert_eq!(restored.queue.history.len(), 1);
     assert!(restored.queue.next().is_none());
     assert!(restored.queue.restored);
     Ok(())

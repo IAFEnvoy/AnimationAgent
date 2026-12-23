@@ -90,7 +90,7 @@ fn digest(path: &Path) -> Result<String> {
 impl Model {
     fn required_files(&self) -> Option<&'static [&'static str]> {
         Some(match self.adapter.as_str() {
-            "modnet" | "pose" => &["model.onnx"],
+            "modnet" | "pose" | "rife" => &["model.onnx"],
             "vits-zh" => &["lexicon.txt", "tokens.txt", "vits-aishell3.int8.onnx"],
             "melo" => &["lexicon.txt", "tokens.txt", "model.int8.onnx"],
             "wav2vec" => &["vocab.json", "model_int8.onnx"],
@@ -200,7 +200,10 @@ impl Model {
             }
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             if let Some(folder) = source {
-                let src = folder.join(&f.name);
+                let mut src = folder.join(&f.name);
+                if self.adapter == "rife" && !src.exists() {
+                    src = folder.join("rife49.onnx");
+                }
                 if !src.is_file() {
                     missing.push(f.name.clone());
                     continue;
@@ -215,6 +218,8 @@ impl Model {
                     self.revision,
                     if matches!(self.adapter.as_str(), "modnet" | "pose") {
                         "onnx/model.onnx"
+                    } else if self.adapter == "rife" {
+                        "rife49.onnx"
                     } else if self.adapter == "wav2vec" && f.name == "model_int8.onnx" {
                         "onnx/model_int8.onnx"
                     } else {

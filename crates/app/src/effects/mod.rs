@@ -136,6 +136,9 @@ impl Registry {
         result
     }
     fn load() -> Self {
+        if safe_mode() {
+            return Self::scan(None);
+        }
         Self::scan(user_dir().ok().as_deref())
     }
     pub fn check(&self, value: &V) -> Result<()> {
@@ -170,6 +173,14 @@ pub fn visit(v: &V, f: &mut impl FnMut(&V) -> Result<()>) -> Result<()> {
     }
     Ok(())
 }
+static BUNDLED_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn safe_mode() -> bool {
+    BUNDLED_ONLY.load(std::sync::atomic::Ordering::Acquire)
+}
+pub(crate) fn bundled_only() {
+    BUNDLED_ONLY.store(true, std::sync::atomic::Ordering::Release);
+    reload();
+}
 static ACTIVE: LazyLock<RwLock<Arc<Registry>>> =
     LazyLock::new(|| RwLock::new(Arc::new(Registry::load())));
 pub fn snapshot() -> Arc<Registry> {
@@ -180,6 +191,7 @@ pub fn reload() {
     *ACTIVE.write().unwrap() = Arc::new(next);
 }
 pub fn install(pixel: &Plugin) -> Result<()> {
+    ensure!(!safe_mode(), "安全启动期间不能安装特效");
     let root = user_dir()?;
     install_into(pixel, &root)?;
     reload();

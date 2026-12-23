@@ -141,7 +141,7 @@
 | SC01 | 图层选中、显隐和层级值 | 已实现 | 画布和图层列表双向选择并更新绘制顺序 | `components/SceneObjectList.vue` | [panels](../crates/app/src/desktop/panels.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | SC02 | 复制组合与删除引用 | 已实现 | 复制嵌套组后编辑副本不改变原组 | `components/SceneObjectList.vue` | [document](../crates/app/src/project/document.rs) · [tests/transforms](../crates/app/src/tests/transforms.rs) |
 | SC03 | 画布缩放、适配与平移 | 已实现 | 滚轮和按钮缩放，中键平移并复位 | `components/ZoomControls.vue` | [canvas](../crates/app/src/desktop/canvas.rs) |
-| SC04 | 对象拾取 | 部分实现 | 位图、矢量、文字透明像素、直接和组合遮罩参与拾取。未按任意 GPU 滤镜的最终像素拾取。 | `composables/useScenePicking.ts` | [canvas](../crates/app/src/desktop/canvas.rs) |
+| SC04 | 对象拾取 | 部分实现 | 位图、矢量、文字透明像素、直接和组合遮罩参与拾取；支持右键列表与 Alt 单击循环。未按任意 GPU 滤镜的最终像素拾取。 | `composables/useScenePicking.ts` | [canvas](../crates/app/src/desktop/canvas.rs) |
 | SC05 | 穿透管理 | 已实现 | 编辑态穿透列表支持选中、恢复及沿用原隐藏操作，不改变成片。 | `components/PassThroughPanel.vue` | [canvas](../crates/app/src/desktop/canvas.rs) |
 | SC06 | 组合锁定与深入选择 | 已实现 | 锁定组合后点击成员选择整组，Shift 点击深入；仅本次编辑有效。 | `types/sceneObject.ts` | [canvas](../crates/app/src/desktop/canvas.rs) · [panels](../crates/app/src/desktop/panels.rs) |
 | SC07 | 拖动、角点缩放、旋转及微调 | 已实现 | 核对父级旋转缩放后的方向键位移和角度吸附 | `core/SimpleGizmo.ts` | [canvas](../crates/app/src/desktop/canvas.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
@@ -312,9 +312,9 @@
 | EX06 | 导出进度与耗时 | 已实现 | 阶段、场次、帧数和耗时；ETA 仅估算帧处理。 | `components/export/ExportProgressDialog.vue` | [media](../crates/app/src/engine/media.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
 | EX07 | 取消导出 | 已实现 | 取消当前项并停止队列，回收编码器、清理临时文件，不覆盖目标。 | `components/export/ExportProgressDialog.vue` | [队列](../crates/app/src/desktop/export_tools.rs) · [编码](../crates/app/src/engine/media.rs) |
 | EX08 | 导出结果与重试 | 已实现 | 大小、帧数、耗时、效率与未完成项重试。 | `components/export/ExportResultDialog.vue` | [playback](../crates/app/src/desktop/playback.rs) |
-| EX09 | 快捷键与焦点保护 | 部分实现 | 输入焦点、跳帧框、组合键保护已增强；完整键盘和 IME 人工矩阵待测。 | `composables/useInteraction.ts` | [desktop](../crates/app/src/desktop/mod.rs) · [canvas](../crates/app/src/desktop/canvas.rs) |
+| EX09 | 快捷键与焦点保护 | 部分实现 | 输入焦点、跳帧框、组合键、IME 预编辑与提交帧保护已增强；完整键盘和 IME 人工矩阵待测。 | `composables/useInteraction.ts` | [desktop](../crates/app/src/desktop/mod.rs) · [canvas](../crates/app/src/desktop/canvas.rs) |
 | EX10 | 面板缩放、折叠与全屏 | 部分实现 | 视图菜单可临时独占舞台并恢复原布局；仍需实机重启与多 DPI 验证。 | `components/SetupEditor.vue` | [布局与测试](../crates/app/src/desktop/workspace.rs) · [播放器](../crates/app/src/desktop/transport.rs) |
-| EX11 | 错误提示与恢复 | 部分实现 | 面板 Result 错误可重开；主编辑流程 panic 后停止写回，恢复中心提供单份快照完整性检查、原路径提示与另存副本。进程强杀、驱动崩溃只能依靠已落盘快照，不承诺原地恢复 GPU。 | `components/common/ErrorBoundary.vue` | [通知](../crates/app/src/desktop/notices.rs) · [错误页](../crates/app/src/desktop/startup_view.rs) |
+| EX11 | 错误提示与恢复 | 部分实现 | 面板 Result 错误可重开；主编辑流程 panic 后停止写回，恢复中心提供多版本快照、完整性检查、原路径提示与另存副本。连续启动未完成可选只加载内置特效。进程强杀、驱动崩溃只能依靠已落盘快照，不承诺原地恢复 GPU。 | `components/common/ErrorBoundary.vue` | [通知](../crates/app/src/desktop/notices.rs) · [错误页](../crates/app/src/desktop/startup_view.rs) |
 | EX12 | 关于页面 | 已实现 | 帮助 → 关于可查看版本、直接引用与参考项目、许可及链接；安装版待复测（QA08）。 | `views/AboutPage.vue` | [关于窗口](../crates/app/src/desktop/menu.rs) |
 
 ## AnimationAgent 自有扩展

@@ -771,6 +771,14 @@ impl<'a> Builder<'a> {
                 };
                 o = object("composite", name, 0., 0.);
                 o["aaSymbol"] = json!(id);
+                if let Some(item) = timeline
+                    .document()
+                    .root_element()
+                    .attribute("itemID")
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    o["aaXflItem"] = json!(item);
+                }
                 o["aaSymbolFrames"] = json!(extent(timeline));
                 let labels: Vec<_> = child(timeline, "layers")
                     .into_iter()

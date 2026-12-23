@@ -1,10 +1,12 @@
 use super::*;
 use serde_json::json;
+#[path = "rife.rs"]
+mod rife;
 #[path = "spectral.rs"]
 mod spectral;
 pub fn file(a: &str) -> Result<&'static str> {
     Ok(match a {
-        "pose" => "model.onnx",
+        "pose" | "rife" => "model.onnx",
         "gtcrn" => "gtcrn_simple.onnx",
         "kim" => "Kim_Vocal_2.onnx",
         "anime4x" => "realesrgan_anime6b.onnx",
@@ -23,7 +25,9 @@ pub(super) fn run(root: &Path, r: &Value) -> Result<Value> {
     let input = Path::new(r["input"].as_str().context("input")?);
     let output = r["output"].as_str().context("output")?;
     crate::progress(r, "infer");
-    if a == "pose" {
+    if a == "rife" {
+        rife::run(s, input, output)?;
+    } else if a == "pose" {
         use std::io::Read;
         let mut file = fs::File::open(input)?;
         let size = 192 * 192 * 3;

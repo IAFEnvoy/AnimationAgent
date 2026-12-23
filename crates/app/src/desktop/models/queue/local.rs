@@ -10,7 +10,37 @@ pub(super) struct Job {
     pub(super) input: PathBuf,
     pub(super) reference: String,
 }
+impl Job {
+    pub(super) fn new(m: &Model, input: PathBuf, reference: String) -> Self {
+        Self {
+            adapter: m.adapter.clone(),
+            repo: m.repo.clone(),
+            revision: m.revision.clone(),
+            input,
+            reference,
+        }
+    }
+}
 impl Center {
+    pub(in crate::desktop) fn rife_available(&self) -> bool {
+        self.local_model("rife").is_some()
+    }
+    pub(in crate::desktop) fn enqueue_rife(
+        &mut self,
+        input: PathBuf,
+        options: String,
+    ) -> Result<()> {
+        let m = self.local_model("rife").context("未绑定 RIFE 模型")?;
+        let label = format!(
+            "AI 补帧 · {}",
+            input.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let job = Job::new(m, input, options);
+        self.queue.push(label, Work::Local(job));
+        self.queue.open = true;
+        Ok(())
+    }
+
     pub(super) fn local_model(&self, key: &str) -> Option<&Model> {
         let repo = if key == "wav2vec" {
             self.recognition.strip_prefix("local:")?
@@ -103,7 +133,9 @@ impl Center {
                     && self.local_model(key).is_some()
                     && ui
                         .button(format!("{name}…"))
-                        .on_hover_text(format!("{hint}。添加到队列，在原文件旁生成副本。"))
+                        .on_hover_text(format!(
+                            "{hint}。添加到队列，按队列的本地结果目录设置生成副本。"
+                        ))
                         .clicked()
                 {
                     self.choose_local(key, name, String::new());
@@ -151,21 +183,27 @@ impl Center {
                 &["wav", "mp3", "flac", "ogg", "mp4", "mkv", "mov", "webm"],
             )
         };
-        let Some(input) = input.pick_file() else {
+        let files = if key == "pose" || !reference.is_empty() {
+            input.pick_file().map(|p| vec![p])
+        } else {
+            input
+                .set_title("可多选 · 按选择结果顺序加入队列")
+                .pick_files()
+        };
+        let Some(files) = files.filter(|v| !v.is_empty()) else {
             return false;
         };
-        let title = format!(
-            "{name} · {}",
-            input.file_name().unwrap_or_default().to_string_lossy()
-        );
-        let job = Job {
-            adapter: key.into(),
-            repo: m.repo.clone(),
-            revision: m.revision.clone(),
-            input,
-            reference,
-        };
-        self.queue.push(title, Work::Local(job));
+        let m = m.clone();
+        self.queue
+            .pending
+            .extend(files.into_iter().map(|input| Entry {
+                name: format!(
+                    "{name} · {}",
+                    input.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                work: Work::Local(Job::new(&m, input, reference.clone())),
+            }));
+        self.queue.persist();
         self.queue.open = true;
         true
     }
@@ -184,7 +222,20 @@ impl Center {
         let cancel = self.cancel.clone();
         let stage = self.stage.clone();
         let asr = j.adapter == "wav2vec";
-        let run = move || execute(&m, j, &cancel, &|v| *stage.lock().unwrap() = v.to_owned());
+        let output_dir = self.queue.output_dir.clone();
+        let run = move || {
+            if !asr && let Some(dir) = output_dir {
+                ensure!(
+                    dir.is_absolute() && dir.is_dir(),
+                    "本地结果目录不可用，请重新选择：{}",
+                    dir.display()
+                );
+                OUTPUT_DIR
+                    .with(|slot| slot.set(dir))
+                    .map_err(|_| anyhow::anyhow!("任务已设置输出目录"))?;
+            }
+            execute(&m, j, &cancel, &|v| *stage.lock().unwrap() = v.to_owned())
+        };
         if asr {
             self.transcribing = Some(std::thread::spawn(move || match run()? {
                 Output::Transcript(src) => Ok(src),
@@ -255,14 +306,32 @@ fn resample(pcm: &[f32], hz: u32, stereo: bool) -> Vec<f32> {
     }
     data
 }
+// Each job owns a fresh worker thread. Nested publishers (including pose)
+// share its destination without changing the source path or process cwd.
+thread_local! {
+    static OUTPUT_DIR: std::cell::OnceCell<PathBuf> = const { std::cell::OnceCell::new() };
+}
 pub(super) fn publish(src: &Path, suffix: &str, data: &[u8]) -> Result<PathBuf> {
+    let destination = OUTPUT_DIR.with(|slot| slot.get().cloned());
+    publish_in(src, suffix, data, destination.as_deref())
+}
+fn publish_in(
+    src: &Path,
+    suffix: &str,
+    data: &[u8],
+    destination: Option<&Path>,
+) -> Result<PathBuf> {
     use std::io::Write;
-    let mut tmp = NamedTempFile::new_in(src.parent().context("缺少输出目录")?)?;
+    let dir = destination
+        .or_else(|| src.parent())
+        .context("缺少输出目录")?;
+    let mut tmp = NamedTempFile::new_in(dir)
+        .with_context(|| format!("无法写入结果目录：{}", dir.display()))?;
     tmp.write_all(data)?;
     tmp.flush()?;
     let stem = src.file_stem().context("文件名无效")?.to_string_lossy();
     for i in 0..1000 {
-        let path = src.with_file_name(if i == 0 {
+        let path = dir.join(if i == 0 {
             format!("{stem}-{suffix}")
         } else {
             format!("{stem}-{i}-{suffix}")
@@ -286,6 +355,18 @@ fn execute_in(
     progress: &dyn Fn(&str),
 ) -> Result<Output> {
     m.verify(dir)?;
+    if m.adapter == "rife" {
+        let dest = OUTPUT_DIR.with(|d| d.get().cloned());
+        return Ok(Output::Files(vec![crate::desktop::interpolate::rife::run(
+            m,
+            dir,
+            &j.input,
+            dest.as_deref(),
+            &j.reference,
+            cancel,
+            progress,
+        )?]));
+    }
     if m.adapter == "pose" {
         return Ok(Output::Files(vec![pose::extract(
             m, dir, &j.input, cancel, progress,
@@ -371,6 +452,12 @@ fn preserves_sources() -> Result<()> {
     let b = publish(&p, "降噪.wav", b"two")?;
     assert_ne!(a, b);
     assert_eq!(fs::read(a)?, b"one");
+    let output = tempfile::tempdir()?;
+    let c = publish_in(&p, "降噪.wav", b"three", Some(output.path()))?;
+    let d = publish_in(&p, "降噪.wav", b"four", Some(output.path()))?;
+    assert_eq!(c.parent(), Some(output.path()));
+    assert_ne!(c, d);
+    assert_eq!(fs::read(c)?, b"three");
     Ok(())
 }
 #[test]

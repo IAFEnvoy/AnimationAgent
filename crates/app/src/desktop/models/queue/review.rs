@@ -192,6 +192,9 @@ fn review(ui: &mut Ui, item: &mut Report, doc: &mut Document) -> Result<()> {
             .arg(first.parent().context("无目录")?)
             .spawn()?;
     }
+    if j.adapter == "rife" {
+        return crate::desktop::interpolate::review_ai(ui, doc, &j.input, first);
+    }
     if j.adapter == "pose" {
         return state.pose.show(ui, first, doc);
     }

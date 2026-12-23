@@ -393,5 +393,21 @@
         "sha256": "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"
       }
     ]
+  },
+  {
+    "repo": "edgetools/rife",
+    "revision": "321b593c5f36c26f5b08fa2838dcf5eece382fa0",
+    "name": "RIFE 4.9 · AI 视频补帧",
+    "category": "相邻帧插值 · CPU",
+    "stars": 4,
+    "license": "MIT",
+    "adapter": "rife",
+    "files": [
+      {
+        "name": "model.onnx",
+        "size": 21458882,
+        "sha256": "76e4cef9ab42fa7dd4e8f6e4aba47462051e3faa969e4bca6479784fbab0ac6f"
+      }
+    ]
   }
 ]

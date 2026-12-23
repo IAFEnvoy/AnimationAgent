@@ -74,3 +74,8 @@ Python ORT 1.28 CPU，4 线程，加载 1.396 s，首条 2.764 s，后 5 次中�
 ## 姿态采样
 
 `pose` 使用 MoveNet 单人模型，主程序将视频按 100 ms 采样、等比缩放并补黑至 192×192，临时 RGB 文件交给 CPU infer。模型输入为 int32 NHWC，输出转为 17 组归一化 x/y/置信度。主程序将连续有效点按 0.65 新值权重平滑，低于 0.32 标记不可用；不足 4 个可用点标为疑似丢帧。旋转轨道按首个有效骨段方向归零、跨 ±π 展开。整套模式按分件名称/别名唯一匹配 11 个部位，沿实际 parentId 链减去最近已映射祖先的角位移，按祖先镜像方向修正符号。低置信或过短骨段保持前值。只做二维旋转；非等比缩放和斜切为近似，不含根位移、多人跟踪和深度估计。真人效果待有视频后验收。用 `AA_POSE_DIR` 指向包含 model.onnx 的目录，将媒体版 FFmpeg 放入 PATH，执行 `cargo test --release --locked -p animation-agent --lib real_pose_video -- --ignored` 验证解码与真实推理协议。
+
+
+## AI10 视频补帧
+
+`edgetools/rife` 的 `rife49.onnx` 按目录固定版本和 SHA-256，安装为 `model.onnx`。主程序通过 FFmpeg 读取 RGB24，按有理帧率累积相位。切镜以平均像素差判定，切镜、尾帧、原始采样点不请求模型。CPU infer 按 RPC `rife` 读取宽高 u32、相位 f32（小端）和相邻两帧，复制右下边缘补齐到 32 的倍数，按 CHW 推理后裁回 RGB24。输出 MP4 不含模型数据。`AA_RIFE_DIR` 指向含 `model.onnx` 的目录，配置 FFmpeg 后可执行 `cargo test --release -p animation-agent --lib desktop::interpolate -- --ignored --test-threads=1`。不支持透明输出；切镜保护为启发式，非语义识别。

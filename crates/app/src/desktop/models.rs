@@ -13,6 +13,7 @@ use std::{
     thread::JoinHandle,
 };
 struct Task {
+    label: &'static str,
     pause: Option<Arc<std::sync::atomic::AtomicBool>>,
     done: Arc<AtomicU64>,
     total: u64,
@@ -112,21 +113,26 @@ impl Center {
                 .request_repaint_after(std::time::Duration::from_millis(250));
         }
         if self.task.as_ref().is_some_and(|t| t.handle.is_finished()) {
-            let result = self.task.take().unwrap().handle.join();
+            let task = self.task.take().unwrap();
+            let label = task.label;
+            let result = task.handle.join();
             self.refresh_installed();
             let ok = matches!(result, Ok(Ok(())));
             tray.send(
-                if ok {
-                    "模型安装完成，校验通过。"
-                } else {
-                    "模型安装未完成，请查看文件 → 设置 → 模型与服务。"
-                },
+                &format!(
+                    "{label}{}",
+                    if ok {
+                        "完成"
+                    } else {
+                        "失败，请查看模型与服务"
+                    }
+                ),
                 !ok,
             );
             self.message = match result {
-                Ok(Ok(())) => "SHA256 校验通过，模型可用".into(),
+                Ok(Ok(())) => format!("{label}完成，SHA256 校验通过"),
                 Ok(Err(e)) => format!("{e:#}"),
-                Err(_) => "安装线程异常".into(),
+                Err(_) => "模型任务线程异常".into(),
             };
         }
         if self.output_task.as_ref().is_some_and(|t| t.is_finished()) {
@@ -228,6 +234,50 @@ impl Center {
                         .hint_text("搜索名称、功能或 Hugging Face ID")
                         .desired_width(f32::INFINITY),
                 );
+                if ui
+                    .add_enabled(
+                        self.task.is_none() && self.queue.idle(),
+                        egui::Button::new("本地模型批量自检"),
+                    )
+                    .on_hover_text("校验已有模型目录的文件和 SHA256，不下载、不执行推理")
+                    .clicked()
+                {
+                    let models: Vec<_> = self
+                        .entries
+                        .iter()
+                        .flatten()
+                        .filter(|m| m.adapted() && m.dir().is_ok_and(|dir| dir.exists()))
+                        .cloned()
+                        .collect();
+                    if models.is_empty() {
+                        self.message = "未找到已适配的本地模型目录".into();
+                    } else {
+                        let done = Arc::new(AtomicU64::new(0));
+                        let count = done.clone();
+                        self.message.clear();
+                        self.task = Some(Task {
+                            label: "本地模型自检",
+                            pause: None,
+                            done,
+                            total: models.len() as u64,
+                            handle: std::thread::spawn(move || {
+                                let mut errors = Vec::new();
+                                for m in models {
+                                    if let Err(e) = m.dir().and_then(|dir| m.verify(&dir)) {
+                                        errors.push(format!("{}：{e:#}", m.name));
+                                    }
+                                    count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                anyhow::ensure!(
+                                    errors.is_empty(),
+                                    "自检失败：{}",
+                                    errors.join("；")
+                                );
+                                Ok(())
+                            }),
+                        });
+                    }
+                }
                 if let Some(t) = &self.task {
                     if let Some(flag) = &t.pause
                         && ui.button("暂停下载").clicked()
@@ -350,6 +400,11 @@ impl Center {
                                                     std::sync::atomic::AtomicBool::new(false),
                                                 );
                                                 self.task = Some(Task {
+                                                    label: if verify {
+                                                        "模型校验"
+                                                    } else {
+                                                        "模型安装"
+                                                    },
                                                     pause: download.then(|| pause.clone()),
                                                     done,
                                                     total,
@@ -706,6 +761,7 @@ impl Center {
         ui.add_space(10.);
         for (key, label) in [
             ("pose", "动作姿态识别"),
+            ("rife", "AI 视频补帧"),
             ("gtcrn", "音频降噪"),
             ("kim", "人声分离"),
             ("anime4x", "图片超分辨率"),
@@ -745,10 +801,7 @@ impl Center {
         ui.weak("绑定后在剧本、配音或素材面板添加任务，从底栏 AI 队列统一开始处理。");
         ui.separator();
         ui.strong("更多 AI 能力");
-        for (name, description) in [
-            ("AI 补帧", "提高低帧率动画流畅度"),
-            ("AI 视频生成", "生成背景、镜头及特殊素材"),
-        ] {
+        for (name, description) in [("AI 视频生成", "生成背景、镜头及特殊素材")] {
             ui.label(name).on_hover_text(description);
             ui.add_enabled(
                 false,

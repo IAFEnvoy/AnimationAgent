@@ -335,6 +335,33 @@ impl Studio {
                 C::LIGHT_RED,
             );
         }
+        if self.motion_capture.armed {
+            self.drag = None;
+            if playing
+                || self.workspace.hand
+                || self.edit.record.is_some()
+                || self.path_editor.is_some()
+                || block_draft.is_some()
+                || draft.is_some()
+                || vector_target.is_some()
+                || ui.input(|i| i.key_pressed(e::Key::Escape) || !i.focused)
+            {
+                self.motion_capture.cancel();
+                return Ok(());
+            }
+            // A pending feedback frame must not swallow the release event.
+            if self.motion_capture.active() {
+                self.motion_capture.update(ui, &paint, &mut self.doc);
+                return Ok(());
+            }
+            paint.text(
+                area.left_top() + vec2(10., 32.),
+                e::Align2::LEFT_TOP,
+                "● 拖动对象录制位移 · Esc 取消",
+                e::FontId::proportional(14.),
+                MINT,
+            );
+        }
         if response.dnd_hover_payload::<import::SymbolDrag>().is_some()
             && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
             && rect.contains(pos)
@@ -509,6 +536,90 @@ impl Studio {
                 }
             }
         }
+        let objects = self.doc.objs();
+        let pass = &self.edit.passthrough;
+        let stack = |d: e::Vec2| {
+            view.stage.hits().iter().rev().filter(move |hit| {
+                let local = hit.transform.inv().xy(d.x, d.y);
+                let Some(o) = objects.iter().find(|o| o["id"] == hit.id) else {
+                    return false;
+                };
+                if pass.iter().any(|key| within(objects, o, key)) || !hit.covers(d.x, d.y) {
+                    return false;
+                }
+                if o["shape"] == "ellipse" {
+                    local[0] * local[0] + local[1] * local[1] <= 0.25
+                } else {
+                    local.iter().all(|v| v.abs() <= 0.5)
+                }
+            })
+        };
+        let cycle = response.clicked() && ui.input(|i| i.modifiers.alt);
+        let mut picked = None;
+        let key = response.id.with("pick-stack");
+        if (response.secondary_clicked() || cycle)
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let mut ids = Vec::new();
+            for h in stack(normalized(pos)) {
+                let Some(o) = objects.iter().find(|o| o["id"] == h.id) else {
+                    continue;
+                };
+                let id = self
+                    .edit
+                    .locked
+                    .iter()
+                    .find(|key| within(objects, o, key))
+                    .unwrap_or(&h.id);
+                if !ids.contains(id) {
+                    ids.push(id.clone())
+                }
+            }
+            if cycle {
+                picked = next_hit(&ids, &self.doc.object).cloned();
+            } else {
+                ui.data_mut(|d| d.insert_temp(key, ids));
+            }
+        }
+        response.context_menu(|ui| {
+            let ids = ui
+                .data(|d| d.get_temp::<Vec<String>>(key))
+                .unwrap_or_default();
+            ui.weak(if ids.is_empty() {
+                "此处没有可选对象"
+            } else {
+                "选择重叠对象 · Alt + 单击循环"
+            });
+            e::ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                for id in ids {
+                    let Some(o) = objects.iter().find(|o| o["id"] == id) else {
+                        continue;
+                    };
+                    let name = st(o, "name");
+                    let label = if name.is_empty() { &id } else { name };
+                    let lock = if self.edit.locked.contains(&id) {
+                        "（锁定组）"
+                    } else {
+                        ""
+                    };
+                    if ui
+                        .selectable_label(self.doc.object == id, format!("{label}{lock}"))
+                        .on_hover_text(&id)
+                        .clicked()
+                    {
+                        picked = Some(id);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(id) = picked {
+            self.doc.object = id;
+            self.group.clear();
+            self.drag = None;
+            self.workspace.request(PanelId::Properties);
+            return Ok(());
+        }
         if (response.clicked() || response.drag_started_by(e::PointerButton::Primary))
             && let Some(pos) = origin
         {
@@ -521,26 +632,7 @@ impl Studio {
             } else if handle.is_some() {
                 view.stage.hits().iter().find(|h| h.id == self.doc.object)
             } else {
-                view.stage.hits().iter().rev().find(|hit| {
-                    let local = hit.transform.inv().xy(d.x, d.y);
-                    let Some(o) = self.doc.objs().iter().find(|o| o["id"] == hit.id) else {
-                        return false;
-                    };
-                    if self
-                        .edit
-                        .passthrough
-                        .iter()
-                        .any(|key| within(self.doc.objs(), o, key))
-                        || !hit.covers(d.x, d.y)
-                    {
-                        return false;
-                    }
-                    if o["shape"] == "ellipse" {
-                        local[0] * local[0] + local[1] * local[1] <= 0.25
-                    } else {
-                        local.iter().all(|v| v.abs() <= 0.5)
-                    }
-                })
+                stack(d).next()
             };
             let locked = hit
                 .and_then(|h| self.doc.objs().iter().find(|o| o["id"] == h.id))
@@ -550,6 +642,24 @@ impl Studio {
                         .iter()
                         .find(|key| within(self.doc.objs(), o, key))
                 });
+            if self.motion_capture.armed && response.drag_started_by(e::PointerButton::Primary) {
+                if handle.is_none()
+                    && locked.is_none()
+                    && self.group.len() <= 1
+                    && let Some(hit) = hit
+                {
+                    self.doc.object = hit.id.clone();
+                    self.motion_capture.begin(
+                        &self.doc,
+                        ui.input(|i| i.time),
+                        pos,
+                        size,
+                        hit.parent,
+                    );
+                    self.motion_capture.update(ui, &paint, &mut self.doc);
+                }
+                return Ok(());
+            }
             if !ui.input(|i| i.modifiers.shift)
                 && let Some(key) = locked
             {
@@ -830,4 +940,17 @@ fn drag_only_the_visible_caption() -> anyhow::Result<()> {
     assert_eq!(doc.block, 1);
     assert!(doc.scene()["script"][0]["aaSubtitles"].is_null());
     Ok(())
+}
+
+fn next_hit<'a>(ids: &'a [String], current: &str) -> Option<&'a String> {
+    let index = ids.iter().position(|id| id == current).map_or(0, |i| i + 1);
+    ids.get(index).or_else(|| ids.first())
+}
+#[test]
+fn cycle_hit_stack() {
+    let ids = ["top".to_string(), "bottom".to_string()];
+    assert!(next_hit(&[], "x").is_none());
+    assert_eq!(next_hit(&ids, "x"), Some(&ids[0]));
+    assert_eq!(next_hit(&ids, "top"), Some(&ids[1]));
+    assert_eq!(next_hit(&ids, "bottom"), Some(&ids[0]));
 }

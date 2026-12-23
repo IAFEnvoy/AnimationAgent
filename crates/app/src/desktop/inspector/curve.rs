@@ -27,6 +27,9 @@ pub(crate) fn editor(ui: &mut Ui, key: &mut V) {
                     ("缓入", [0.42, 0., 1., 1.]),
                     ("缓出", [0., 0., 0.58, 1.]),
                     ("缓入缓出", [0.42, 0., 0.58, 1.]),
+                    ("蓄力", [0.5, -0.45, 0.85, 0.4]),
+                    ("回弹", [0.15, 0.6, 0.5, 1.45]),
+                    ("蓄力回弹", [0.68, -0.45, 0.32, 1.45]),
                 ] {
                     if ui.small_button(name).clicked() {
                         set(key, points);
@@ -45,6 +48,14 @@ pub(crate) fn editor(ui: &mut Ui, key: &mut V) {
             }
             let mut points = controls(key).unwrap_or([0.33, 0.33, 0.67, 0.67]);
             let old = points;
+            if ui
+                .small_button("时间反转")
+                .on_hover_text("对调前后缓动，保持起点和终点不变")
+                .clicked()
+            {
+                let [x, y, u, v] = points;
+                points = [1. - u, 1. - v, 1. - x, 1. - y];
+            }
             let (outer, _) =
                 ui.allocate_exact_size(vec2(ui.available_width().max(40.), 148.), Sense::hover());
             let rect = outer.shrink(10.);
