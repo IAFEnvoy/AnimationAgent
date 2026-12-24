@@ -165,13 +165,14 @@ impl Stream {
 }
 pub(super) async fn read(
     mut response: reqwest::Response,
+    received: &mut bool,
     mut emit: impl FnMut(&str, &str),
 ) -> Result<(V, Option<Reported>)> {
     if !response.status().is_success() {
         let status = response.status();
         let err = response.json::<V>().await.unwrap_or_default();
         bail!(
-            "DeepSeek {status} · {}",
+            "HTTP {status} · {}",
             err["error"]["message"]
                 .as_str()
                 .unwrap_or("请求失败")
@@ -181,14 +182,24 @@ pub(super) async fn read(
         );
     }
     let mut stream = Stream::default();
-    while let Some(chunk) = response.chunk().await? {
-        stream.feed(&chunk, &mut emit)?;
-        if stream.done {
-            break;
+    let result = async {
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
+            *received |= !chunk.is_empty();
+            stream.feed(&chunk, &mut emit)?;
+            if stream.done {
+                break;
+            }
         }
+        stream.feed(b"\n", &mut emit)?;
+        ensure!(stream.done, "模型响应中断，未提交修改");
+        Ok::<_, anyhow::Error>(())
     }
-    stream.feed(b"\n", emit)?;
+    .await;
     let usage = stream.usage;
+    if result.is_err() && *received {
+        emit("usage", &serde_json::to_string(&usage)?);
+    }
+    result?;
     Ok((stream.message()?, usage))
 }
 

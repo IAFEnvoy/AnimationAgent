@@ -14,6 +14,7 @@ mod import_screenplay;
 pub(crate) mod inspector;
 mod interpolate;
 pub(crate) mod library;
+mod local_state;
 mod mcp_status;
 mod menu;
 mod menu_edit;
@@ -298,12 +299,16 @@ impl Studio {
         self.install_document(doc);
         Ok(())
     }
-    fn install_document(&mut self, doc: Document) {
-        if !doc.path.as_os_str().is_empty() {
-            self.recent.retain(|p| p != &doc.path);
-            self.recent.insert(0, doc.path.clone());
+    fn remember_project(&mut self, path: &Path) {
+        if !path.as_os_str().is_empty() {
+            self.recent.retain(|p| p != path);
+            self.recent.insert(0, path.to_owned());
             self.recent.truncate(8);
+            self.save_recent();
         }
+    }
+    fn install_document(&mut self, doc: Document) {
+        self.remember_project(&doc.path);
         self.clipboard = None;
         self.chat.attach(&doc.path);
         self.import_screenplay = None;
@@ -475,7 +480,14 @@ impl Studio {
                 |ui| {
                     if chatting {
                         ui.add(e::Spinner::new().size(TASK_ICON_SIZE));
-                        ui.label("Agent 回复中");
+                        if ui
+                            .link("Agent 回复中")
+                            .on_hover_text("显示 Agent 面板，查看进度或停止任务")
+                            .clicked()
+                        {
+                            self.inspector_hidden = false;
+                            self.workspace.request(PanelId::Agent);
+                        }
                     } else {
                         match display {
                             TaskDisplay::Hidden => {}
@@ -683,7 +695,7 @@ impl Studio {
                                 Ok(())
                             })
                             .inner?;
-                            appearance::welcome_art(ui);
+                            self.recent_ui(ui)?;
                             Ok(())
                         })
                         .inner
@@ -761,8 +773,7 @@ impl Studio {
             .exact_size(workspace_layout::TOP_BAR_HEIGHT)
             .frame(appearance::frame(appearance::CHROME, 12, 4))
             .show(ui, |ui| {
-                if self.chat.busy()
-                    || self.import_report.open
+                if self.import_report.open
                     || self.worker.is_some()
                     || self.importing.is_some()
                     || self.import_screenplay.is_some()
@@ -1231,6 +1242,7 @@ fn launch(
     let safeguards = safeguards::Guard::start();
     let safe = safeguards.safe;
     let mut app = Studio {
+        recent: local_state::recent(),
         safeguards,
         models: models::Center::new(),
         keymap: commands::Keymap::load(),

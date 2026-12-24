@@ -506,11 +506,16 @@ impl Studio {
                 .frame(appearance::frame(appearance::CHROME, 12, 6))
                 .show(ui, |ui| {
                     bounded_panel_content(ui, |ui| {
-                        if self.chat.busy() {
-                            ui.disable();
-                        }
                         if motion_visible
-                            && crate::motion::timeline(ui, &mut self.doc, &mut self.path_editor)
+                            && ui
+                                .add_enabled_ui(!self.chat.busy(), |ui| {
+                                    crate::motion::timeline(
+                                        ui,
+                                        &mut self.doc,
+                                        &mut self.path_editor,
+                                    )
+                                })
+                                .inner
                         {
                             return Ok(());
                         }
@@ -769,8 +774,7 @@ impl Studio {
                             ui.spacing_mut().button_padding = vec2(5., 4.);
                             for &p in &g.panels {
                                 let r = ui
-                                    .add_enabled(
-                                        !self.chat.busy(),
+                                    .add(
                                         e::Button::selectable(
                                             active == p,
                                             self.workspace.profile().title(p),
@@ -837,7 +841,7 @@ impl Studio {
             }
             if s == Left
                 && ui
-                    .add_enabled(!self.chat.busy(), e::Button::new("×").frame(false))
+                    .add(e::Button::new("×").frame(false))
                     .on_hover_text("收起左栏 · 从窗口菜单恢复")
                     .clicked()
             {

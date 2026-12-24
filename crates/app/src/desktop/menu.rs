@@ -161,7 +161,20 @@ impl Studio {
                     ui.add_space(5.);
                     ui.separator();
                 }
-                self.menu_groups(ui, smoke)?;
+                if self.chat.busy() {
+                    // Keep layout operations available without opening editor popups.
+                    for title in ["文件", "编辑", "视图", "插入", "修改", "命令", "控制"]
+                    {
+                        ui.add_enabled(false, e::Button::new(title).frame(false));
+                    }
+                    dropdown(ui, smoke, "窗口", |ui| {
+                        self.window_menu(ui);
+                        Ok(())
+                    })?;
+                    ui.add_enabled(false, e::Button::new("帮助").frame(false));
+                } else {
+                    self.menu_groups(ui, smoke)?;
+                }
                 if !self.doc.p.is_null() {
                     self.workspace_selector(ui);
                 }
@@ -180,7 +193,7 @@ impl Studio {
         }
         submenu(
             ui,
-            "本次最近打开",
+            "最近打开",
             !self.recent.is_empty() && self.can_run_commands(),
             |ui| {
                 for path in self.recent.clone() {
@@ -198,6 +211,7 @@ impl Studio {
                 ui.separator();
                 if action(ui, true, "清空记录", "") {
                     self.recent.clear();
+                    self.save_recent();
                 }
                 Ok(())
             },
@@ -260,6 +274,7 @@ impl Studio {
                 .save_file()
         {
             self.doc.save_copy(&path)?;
+            self.remember_project(&path);
             self.status = "已切换到副本".into();
         }
         ui.separator();

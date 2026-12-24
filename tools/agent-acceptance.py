@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import subprocess
 import socket
-import secrets
 import time
 import tempfile
 import threading
@@ -55,6 +54,22 @@ def mock():
 
         def respond(self):
             req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            system = req['messages'][0]
+            if system['content'].startswith('AnimationAgent 工作摘要'):
+                assert req['model'] == 'summary-mock' and 'tools' not in req
+                assert len(req['messages']) == 2 and 'private-reasoning' not in str(req)
+                state['summaries'] = state.get('summaries', 0) + 1
+                text = json.dumps(dict(goal='保留手臂', facts='actor', progress='仅预览', errors='', next='复核'))
+                if state.get('bad_summary'):
+                    text = 'not json'
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                event = {'choices':[{'delta':{'content':text}}], 'usage':{'prompt_tokens':111,'completion_tokens':22,'total_tokens':133}}
+                self.wfile.write(b'data: ' + encode(event) + b'\n\ndata: [DONE]\n\n')
+                return
+            assert system['role'] == 'system' and '"type":"tween_transform"' in system['content']
+            assert '"op":"set_script"' in system['content'] and 'slotIndex' in system['content']
             last = req['messages'][-1]
             user = next(m for m in reversed(req['messages']) if m['role'] == 'user')
             content = user['content']
@@ -71,7 +86,46 @@ def mock():
                 return {'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
                                          'function': {'name': name, 'arguments': json.dumps(args)}}]}
 
-            if task.startswith('interactive'):
+            if task == 'semantic-cache':
+                assert 'apply_cached_commands' in tool_names and 'read_scene_detail' in tool_names
+                assert snapshot['projected'] and 'geometry-marker' not in str(req)
+                if not state.get('previewed'):
+                    state['previewed'] = True
+                    delta = call('preview_commands', dict(scene=snapshot['scene']['id'],revision=snapshot['revision'],commands=[dict(op='title',text='cached title')]))
+                    delta['content'] = '动作安排' * 4800
+                    delta['reasoning_content'] = 'private-reasoning'
+                else:
+                    assert any('历史工作摘要' in str(m) for m in req['messages'])
+                    key = '本任务当前可提交的预览 ID：'
+                    preview = system['content'].split(key)[1].split('。')[0]
+                    delta = call('apply_cached_commands', dict(preview_id=preview))
+                finish = 'tool_calls'
+            elif task.startswith('network-'):
+                count = state[task] = state.get(task, 0) + 1
+                if task == 'network-partial' and count == 1:
+                    delta, finish = call('list_scenes', {}), 'tool_calls'
+                elif task == 'network-partial':
+                    assert last['role'] == 'tool' and len([m for m in req['messages'] if m['role']=='user']) == 1
+                    if count == 2:
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.end_headers()
+                        self.wfile.write(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+                        return
+                elif task == 'network-401':
+                    return self.send_error(401)
+                elif task == 'network-backoff' and count <= 4:
+                    return self.send_error([429, 502, 503, 504][count-1])
+                elif task == 'network-recover' and count == 1:
+                    return self.send_error(500)
+                elif task == 'network-cancel':
+                    return self.send_error(503)
+            elif task in ('round-limit', 'round-success'):
+                state['rounds'] += 1
+                if task == 'round-limit' or state['rounds'] < 50:
+                    delta, finish = call('list_scenes', {}), 'tool_calls'
+                    delta['tool_calls'][0]['id'] = f"round_{state['rounds']}"
+            elif task.startswith('interactive'):
                 assert 'ask_user' in tool_names
                 if last['role'] == 'tool':
                     assert last['tool_call_id'] == 'call_1'
@@ -139,11 +193,10 @@ class Http:
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0))
             self.port = sock.getsockname()[1]
-        token = secrets.token_hex(24)
-        self.headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json',
+        self.headers = {'Content-Type': 'application/json',
                         'Accept': 'application/json, text/event-stream'}
         self.proc = subprocess.Popen([EXE, 'mcp-http', project, mode, str(self.port)],
-                                     env=dict(env, AA_MCP_TOKEN=token), stderr=subprocess.DEVNULL)
+                                     env=env, stderr=subprocess.DEVNULL)
         try:
             for _ in range(100):
                 assert self.proc.poll() is None
@@ -203,6 +256,74 @@ def interactive(scene, cfg, state):
         callback = cb_type(lambda _, tag, ptr, n: recv(tag, c.string_at(ptr, n)))
         return entry(op, inp, len(inp), callback, None)
 
+    def attempt(items, cancel=False):
+        events, results = [], []
+        def collect(tag, raw):
+            if tag == 1:
+                event = json.loads(raw)
+                events.append(event)
+                if cancel and event['kind'] == 'retry':
+                    return 1
+            if tag == 0:
+                results.extend(json.loads(raw))
+            return 0
+        code = invoke(4, [items, cfg], collect)
+        return code, events, results
+
+    def job_for(task):
+        return dict(before=scene, history=[], task=task)
+
+    saved = cfg.copy()
+    cfg.update(limit=16000, summary_model='summary-mock', ai_compact=True)
+    projected = dict(scene, setup=dict(scene['setup'],objects=[dict(id='actor',type='prop',aaVector='geometry-marker'*10000)]))
+    code, events, replies = attempt([dict(before=projected,history=[],task='semantic-cache')])
+    assert not code and replies and replies[0]['change'][1]['title']=='cached title', (state, events[-3:])
+    assert replies[0]['change'][1]['setup']==projected['setup']
+    assert any(e['kind']=='usage' and json.loads(e['text'] or 'null') and json.loads(e['text'])['total']==133 for e in events)
+    assert state['summaries'] >= 2 and not any('仅预览' in e['text'] for e in events if e['kind']=='answer')
+    manual = dict(before=scene,history=[dict(role='user',content='甲'*1800),dict(role='assistant',content='乙'*1600)],task='/compact')
+    code, events, replies = attempt([manual])
+    assert not code and '历史工作摘要' in replies[0]['history'][0]['content'] and not replies[0]['change']
+    state['bad_summary'] = True
+    code, events, replies = attempt([manual])
+    assert not code and '本地摘录' in replies[0]['history'][0]['content'] and not replies[0]['change']
+    cfg.update(rule_fallback=False)
+    code, events, replies = attempt([manual])
+    assert code and not replies
+    state['bad_summary'] = False
+    cfg.clear(); cfg.update(saved)
+    print('Context: real DLL, paged semantic summary, usage, manual, fallback, projection and cached apply passed')
+    code, events, _ = attempt([job_for('network-401')])
+    assert code and state['network-401']==1 and not any(e['kind'] in ('retry','checkpoint') for e in events)
+    code, events, _ = attempt([job_for('network-cancel')], True)
+    assert code and state['network-cancel']==1
+    code, events, replies = attempt([job_for('network-recover')])
+    assert not code and replies and state['network-recover']==2
+    for task, requests, round_no in [('network-partial', 2, 2), ('network-backoff', 4, 1)]:
+        sibling = dict(before=dict(scene,id='cached'),history=[],task='network-sibling')
+        code, events, _ = attempt([job_for(task),sibling])
+        assert code and state[task]==requests, (events, state[task])
+        assert any(e['kind']=='completed_scene' and e['index']==1 for e in events)
+        checkpoint, = [json.loads(e['text']) for e in events if e['kind']=='checkpoint']
+        assert checkpoint['resume']['round']==round_no
+        delays = [e['text'] for e in events if e['kind']=='retry' and '秒后' in e['text']]
+        assert len(delays)==(3 if round_no==1 else 0)
+        assert all(f'{n} 秒后' in text for n,text in zip((2,4,8),delays))
+        code, _, replies = attempt([checkpoint])
+        assert not code and state[task]==requests+1 and replies[0]['history'][-1]['content']=='done'
+    assert state['network-sibling']==2
+    print('Agent: 401, cancellation, recovery, 2/4/8 retries, partial stream, checkpoint and completed sibling passed')
+    for task in ('round-limit', 'round-success'):
+        state['rounds'] = 0
+        output = []
+        result = invoke(4, [[{'before': scene, 'history': [], 'task': task}], cfg],
+                        lambda tag, raw: output.append(raw) or 0)
+        assert state['rounds'] == 50, state['rounds']
+        if task == 'round-limit':
+            assert result != 0 and '50 轮' in output[-1].decode(), output[-1]
+        else:
+            assert result == 0 and json.loads(output[-1])[0]['history'][-1]['content'] == 'done'
+    print('Agent: final answer accepted on round 50; no round 51')
     questions = []
     cancelled = False
 

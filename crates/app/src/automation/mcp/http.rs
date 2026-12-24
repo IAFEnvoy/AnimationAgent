@@ -56,34 +56,21 @@ struct Job {
 }
 pub(crate) struct Server {
     pub url: String,
-    token: String,
+    pub port: u16,
     sessions: Sessions,
     jobs: mpsc::Receiver<Job>,
     stop: oneshot::Sender<()>,
 }
 impl Server {
     pub fn live(source: bool, ctx: egui::Context) -> Result<Self> {
-        Self::start(
-            0,
-            if source { "source" } else { "editor" },
-            random()?,
-            Some(ctx),
-        )
+        Self::start(0, if source { "source" } else { "editor" }, Some(ctx))
     }
     pub fn configured(source: bool, port: u16, ctx: egui::Context) -> Result<Self> {
         ensure!(port != 0, "请指定固定端口");
-        Self::start(
-            port,
-            if source { "source" } else { "editor" },
-            env_token()?,
-            Some(ctx),
-        )
-    }
-    pub fn token(&self) -> &str {
-        &self.token
+        Self::start(port, if source { "source" } else { "editor" }, Some(ctx))
     }
     pub fn config(&self) -> V {
-        json!({"mcpServers":{"animation-live":{"type":"http","url":self.url,"headers":{"Authorization":format!("Bearer {}",self.token)}}}})
+        json!({"mcpServers":{"animation-live":{"type":"http","url":self.url}}})
     }
     pub fn count(&self) -> usize {
         self.sessions
@@ -123,9 +110,10 @@ impl Server {
             }
         }
     }
-    fn start(port: u16, kind: &str, token: String, ctx: Option<egui::Context>) -> Result<Self> {
+    fn start(port: u16, kind: &str, ctx: Option<egui::Context>) -> Result<Self> {
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))?;
         listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
         let host = listener.local_addr()?.to_string();
         let url = format!("http://{host}/mcp");
         let (tx, jobs) = mpsc::sync_channel(16);
@@ -137,6 +125,9 @@ impl Server {
             "agent" => tools(true),
             _ => bail!("需要 editor、source 或 agent"),
         };
+        if kind == "editor" && ctx.is_some() {
+            catalog.push(tool("request_agent_task","Request a new visible Agent work session. Returns pending_confirmation by default, or started if the desktop user enabled takeover for this listener. Neither means completion or approval of edits. Read the scene again after acceptance.",json!({"scene":{"type":"string"},"revision":{"type":"string"},"task":{"type":"string","minLength":1,"maxLength":4000}}),&["scene","revision","task"]));
+        }
         if kind == "source" {
             catalog[0]["description"] = json!(if ctx.is_some() {
                 "Read the open desktop source tab including unsaved changes. Navigation and edits affect the shared desktop view."
@@ -146,7 +137,6 @@ impl Server {
         }
         let state = Arc::new(State {
             host,
-            bearer: format!("Bearer {token}"),
             sessions: sessions.clone(),
             tx,
             ctx,
@@ -191,7 +181,7 @@ impl Server {
             })?;
         Ok(Self {
             url,
-            token,
+            port,
             sessions,
             jobs,
             stop,
@@ -200,7 +190,6 @@ impl Server {
 }
 struct State {
     host: String,
-    bearer: String,
     sessions: Sessions,
     tx: mpsc::SyncSender<Job>,
     ctx: Option<egui::Context>,
@@ -213,9 +202,6 @@ fn response(status: u16, data: V) -> Reply {
         .header("cache-control", "no-store");
     if status == 405 {
         r = r.header("allow", "POST, DELETE");
-    }
-    if status == 401 {
-        r = r.header("www-authenticate", "Bearer");
     }
     if data.is_null() {
         r.body(Full::default()).unwrap()
@@ -243,9 +229,6 @@ impl State {
                 && header("origin") != format!("http://{}", self.host)
         {
             return response(403, V::Null);
-        }
-        if header("authorization") != self.bearer {
-            return response(401, V::Null);
         }
         let sid = header("mcp-session-id");
         if !matches!(
@@ -385,14 +368,13 @@ impl State {
 }
 pub(crate) fn background(path: &Path, kind: &str, port: u16) -> Result<()> {
     ensure!(port != 0, "请指定固定端口");
-    let token = env_token()?;
     let mut source = if kind == "source" {
         Some(source::Session::open(path)?)
     } else {
         load(path)?;
         None
     };
-    let server = Server::start(port, kind, token, None)?;
+    let server = Server::start(port, kind, None)?;
     eprintln!("{}", server.url);
     while let Ok(job) = server.jobs.recv() {
         if job.reply.is_closed() {
@@ -405,13 +387,4 @@ pub(crate) fn background(path: &Path, kind: &str, port: u16) -> Result<()> {
         let _ = job.reply.send(result);
     }
     Ok(())
-}
-
-fn env_token() -> Result<String> {
-    let token = std::env::var("AA_MCP_TOKEN").context("需要 AA_MCP_TOKEN")?;
-    ensure!(
-        token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
-        "AA_MCP_TOKEN 至少 32 个可见 ASCII 字符"
-    );
-    Ok(token)
 }

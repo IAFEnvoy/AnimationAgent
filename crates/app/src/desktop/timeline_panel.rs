@@ -6,6 +6,9 @@ use viewport::ViewState;
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) -> Result<()> {
         self.timeline_tools(ui)?;
+        if self.chat.busy() {
+            ui.disable();
+        }
         if self.timeline_script {
             if e::ScrollArea::vertical()
                 .id_salt("script-workspace")
@@ -489,6 +492,9 @@ impl Studio {
                 });
             });
             ui.separator();
+            if self.chat.busy() {
+                ui.disable();
+            }
             if self.timeline_script {
                 return Ok(());
             }

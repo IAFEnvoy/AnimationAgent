@@ -38,7 +38,7 @@ pub fn tools(delegate: bool) -> Vec<V> {
         ),
         tool(
             "apply_commands",
-            r#"Atomic edits. Use the exact scene ID and revision. Commands: {"op":"title","text":"..."}, {"op":"narrate","id":"unique","text":"..."}, {"op":"dialogue","id":"unique","actor":"existing object id","text":"..."}, {"op":"text","id":"existing block","text":"..."}, {"op":"remove","id":"block"}, {"op":"action","block":"id","action":{...}}, {"op":"set_setup","setup":{...}}, {"op":"set_script","blocks":[...]}. Use full .anime 2.x structures for replacements."#,
+            r#"Atomic edits. Use the exact scene ID and revision. Commands: {"op":"title","text":"..."}, {"op":"narrate","id":"unique","text":"..."}, {"op":"dialogue","id":"unique","actor":"existing object id","text":"..."}, {"op":"text","id":"existing block","text":"..."}, {"op":"remove","id":"block"}, {"op":"action","block":"id","action":{...}}, {"op":"set_setup","setup":{...}}, {"op":"set_script","blocks":[...]}. set_script replaces ALL blocks. Block: id, type (action + duration in ms, narration/dialogue + text), actions array. Each action needs id, type, target strings and integer slotIndex (0 for action blocks), params object."#,
             json!({"scene":string,"revision":string,"commands":{"type":"array","minItems":1,"items":{"type":"object","properties":{"op":{"type":"string","enum":["title","narrate","dialogue","text","remove","action","set_setup","set_script"]}},"required":["op"]}}}),
             &["scene", "revision", "commands"],
         ),
@@ -67,7 +67,8 @@ pub fn tools(delegate: bool) -> Vec<V> {
         let mut spec = catalog.iter().find(|t| t["name"] == write).unwrap().clone();
         spec["name"] = json!(preview);
         spec["description"] = json!(format!(
-            "Dry run {write} with identical arguments. Returns a bounded diff and sampled quality warnings. Does not commit."
+            "Dry run {write} with identical arguments. Returns a bounded diff and sampled quality warnings. Does not commit. {}",
+            spec["description"].as_str().unwrap_or_default()
         ));
         catalog.push(spec);
     }

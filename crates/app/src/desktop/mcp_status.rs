@@ -118,6 +118,10 @@ pub(super) struct Status {
     path: PathBuf,
     pub(super) server: Option<crate::mcp::http::Server>,
     http_note: String,
+    pub(super) activity: Option<String>,
+    pending: Option<(String, String, String)>,
+    pub(super) takeover: bool,
+    saved: bool,
     open: bool,
     last: Option<Instant>,
     active: [usize; 3],
@@ -129,6 +133,10 @@ pub(super) struct Status {
 }
 impl Status {
     pub(super) fn button(&mut self, ui: &mut Ui, path: &Path, source: bool) {
+        if !source && self.path != path {
+            ui.ctx().request_repaint();
+            return;
+        }
         if self.path != path {
             *self = Self {
                 path: path.to_owned(),
@@ -169,7 +177,9 @@ impl Status {
         }
         let total =
             self.active.iter().sum::<usize>() + self.server.as_ref().map_or(0, |s| s.count());
-        let (color, label) = if self.problem {
+        let (color, label) = if self.takeover {
+            (C::YELLOW, "MCP 接管".into())
+        } else if self.problem {
             (C::YELLOW, "MCP ?".into())
         } else if total > 0 {
             (C::from_rgb(104, 216, 162), format!("MCP {total}"))
@@ -209,6 +219,10 @@ impl Status {
         }
         ui.separator();
         ui.strong("Streamable HTTP · 直连当前文档");
+        ui.colored_label(
+            C::YELLOW,
+            "仅监听 127.0.0.1，无需认证。本机其他程序也能读写此文档。",
+        );
         ui.label(if source {
             "共享当前素材会话，可直接编辑和另存副本。"
         } else {
@@ -217,28 +231,73 @@ impl Status {
         if let Some(s) = &self.server {
             if s.running() {
                 ui.label(format!("{} · {} 个会话", s.url, s.count()));
+                if !source {
+                    ui.checkbox(&mut self.takeover, "完全接管 · 自动启动内置 Agent");
+                    ui.add(e::Label::new(R::new("仅本次监听。本机程序可直接发起付费模型请求并发送场景数据。写入方案仍需确认。").small().color(if self.takeover {C::YELLOW}else{appearance::MUTED})).wrap());
+                }
                 ui.horizontal(|ui| {
                     if ui.button("复制 HTTP 配置").clicked() {
                         ui.ctx().copy_text(format!("{:#}", s.config()));
-                        self.http_note = "已复制含令牌的配置，请勿分享".into();
+                        self.http_note = "已复制本机 HTTP 配置".into();
                     }
-                    if ui.button("复制令牌").clicked() {
-                        ui.ctx().copy_text(s.token().to_owned());
-                        self.http_note = "令牌已复制，请勿分享".into();
+                    if ui.button("复制地址").clicked() {
+                        ui.ctx().copy_text(s.url.clone());
+                        self.http_note = "已复制本机 MCP 地址".into();
                     }
                 });
             } else {
+                self.takeover = false;
                 ui.colored_label(C::YELLOW, "监听已停止");
             }
+            if self.saved {
+                ui.weak("已记住此工程 · 下次打开自动监听");
+            }
             if ui.button("关闭 HTTP 服务").clicked() {
+                self.pending = None;
+                self.takeover = false;
+                if self.saved
+                    && let Err(err) = local_state::forget(path)
+                {
+                    self.server = None;
+                    self.http_note = format!("已停止，但未清除自动启动：{err}");
+                    return;
+                }
+                self.saved = false;
                 self.server = None;
                 self.http_note.clear();
             }
-        } else if ui.button("启动本机 HTTP 服务").clicked() {
+        } else if self.saved {
+            if ui.button("忘记此工程的 HTTP 配置").clicked() {
+                match local_state::forget(path) {
+                    Ok(()) => {
+                        self.saved = false;
+                        self.http_note.clear()
+                    }
+                    Err(e) => self.http_note = e.to_string(),
+                }
+            }
+        } else if ui
+            .button(if source {
+                "启动本机 HTTP 服务"
+            } else {
+                "启动 HTTP 并记住此工程"
+            })
+            .clicked()
+        {
             match crate::mcp::http::Server::live(source, ui.ctx().clone()) {
                 Ok(server) => {
+                    self.http_note = if source {
+                        "仅本次监听有效".into()
+                    } else {
+                        match local_state::remember(path, &server) {
+                            Ok(()) => {
+                                self.saved = true;
+                                String::new()
+                            }
+                            Err(e) => format!("仅本次监听有效，无法保存：{e}"),
+                        }
+                    };
                     self.server = Some(server);
-                    self.http_note = "仅本次监听有效，重新启动后需更新配置".into();
                 }
                 Err(err) => self.http_note = err.to_string(),
             }
@@ -312,7 +371,73 @@ fn release_stdio_probes() -> Result<()> {
 }
 
 impl Studio {
+    pub(super) fn request_mcp_agent(&mut self, args: &V) -> Result<V> {
+        ensure!(
+            self.mcp_status.pending.is_none() && !self.chat.busy() && !self.doc.import_only,
+            "已有待确认任务、Agent 忙碌或工程只读"
+        );
+        let key = args["scene"].as_str().context("需要场景 ID")?;
+        let rev = version(scene(&self.doc.p, key)?);
+        ensure!(args["revision"] == rev, "场景已改变");
+        let task = args["task"].as_str().context("需要任务")?.trim();
+        ensure!(
+            !task.is_empty() && task.chars().count() <= 4000,
+            "任务需 1–4000 字"
+        );
+        let status = if self.mcp_status.takeover {
+            self.start_mcp_agent(key.into(), &rev, task.into())?;
+            "started"
+        } else {
+            self.mcp_status.pending = Some((key.into(), rev, task.into()));
+            "pending_confirmation"
+        };
+        Ok(json!({"status":status,"scene":key}))
+    }
+    fn start_mcp_agent(&mut self, key: String, rev: &str, task: String) -> Result<()> {
+        ensure!(
+            !self.doc.import_only
+                && self.can_run_commands()
+                && !self.source_editor.active()
+                && !self.import_report.open,
+            "工程只读、忙碌或当前不在主工程，请稍后重试"
+        );
+        ensure!(
+            version(scene(&self.doc.p, &key)?) == rev,
+            "场景已改变，请重新读取"
+        );
+        self.chat.external(&self.doc, key, task)?;
+        self.inspector_hidden = false;
+        self.workspace.request(PanelId::Agent);
+        self.status = "MCP · Agent 已启动".into();
+        Ok(())
+    }
     pub(super) fn poll_http(&mut self, ui: &Ui) {
+        if self.mcp_status.path != self.doc.path {
+            self.mcp_status = Status {
+                path: self.doc.path.clone(),
+                open: std::env::var("ANIMATION_AGENT_SMOKE").as_deref() == Ok("mcp-panel"),
+                ..Default::default()
+            };
+            if !self.doc.path.as_os_str().is_empty()
+                && !self.doc.p.is_null()
+                && !self.smoke
+                && !self.safeguards.safe
+                && self.pending_http.is_none()
+            {
+                match local_state::restore(&self.doc.path, ui.ctx().clone()) {
+                    Ok(server) => {
+                        self.mcp_status.saved = server.is_some();
+                        self.mcp_status.server = server
+                    }
+                    Err(err) => {
+                        self.mcp_status.saved = true;
+                        self.mcp_status.open = true;
+                        self.mcp_status.http_note =
+                            format!("无法恢复 HTTP，请检查端口或清除配置：{err}")
+                    }
+                }
+            }
+        }
         if !self.source_editor.busy()
             && let Some((target, port)) = self.pending_http.take()
         {
@@ -328,15 +453,50 @@ impl Studio {
                 status.path = target;
                 status.open = true;
                 match crate::mcp::http::Server::configured(source, port, ui.ctx().clone()) {
-                    Ok(s) => status.server = Some(s),
+                    Ok(s) => {
+                        status.takeover = false;
+                        status.pending = None;
+                        status.server = Some(s)
+                    }
                     Err(e) => status.http_note = format!("启动失败：{e:#}"),
                 }
             }
         }
         self.source_editor.poll_http();
-        if self.mcp_status.path != self.doc.path {
-            self.mcp_status.server = None;
-            return;
+
+        if let Some((key, rev, task)) = self.mcp_status.pending.take() {
+            let mut decision = None;
+            e::Window::new("MCP 请求 · 交给内置 Agent")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(390.)
+                .show(ui.ctx(), |ui| {
+                    ui.strong(format!("目标场景：{key}"));
+                    e::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
+                        ui.add(e::Label::new(&task).wrap());
+                    });
+                    ui.separator();
+                    ui.label(
+                        "将向已配置的模型发送该场景和任务，可能产生费用。工作模式允许修改场景。",
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("拒绝").clicked() {
+                            decision = Some(false)
+                        }
+                        if ui.button("启动并查看对话").clicked() {
+                            decision = Some(true)
+                        }
+                    });
+                });
+            match decision {
+                None => self.mcp_status.pending = Some((key, rev, task)),
+                Some(false) => self.status = "已拒绝 MCP 任务".into(),
+                Some(true) => {
+                    if let Err(err) = self.start_mcp_agent(key, &rev, task) {
+                        self.status = format!("MCP 任务未启动：{err}");
+                    }
+                }
+            }
         }
         let Some(server) = self.mcp_status.server.take() else {
             return;
@@ -344,6 +504,11 @@ impl Studio {
         use crate::mcp::http::{DesktopReply, RenderPermit};
         server.drain_editor(|name, args| {
             ensure!(!self.doc.p.is_null(), "工程已关闭");
+            if name == "request_agent_task" {
+                let result = self.request_mcp_agent(args)?;
+                ui.ctx().request_repaint();
+                return Ok(DesktopReply::Immediate(result));
+            }
             if name == "list_scenes" {
                 return Ok(DesktopReply::Immediate(summary(&self.doc.p)));
             }
@@ -370,6 +535,7 @@ impl Studio {
                     view.stage.clear();
                 }
                 self.status = "MCP 已更新工程，可撤销".into();
+                self.mcp_status.activity = Some(format!("MCP · {name} · 已更新工程，可撤销"));
                 ui.ctx().request_repaint();
                 return Ok(DesktopReply::Immediate(value));
             }
@@ -404,6 +570,10 @@ impl Studio {
                         view.stage.clear();
                     }
                     self.status = "MCP 已更新场景，可撤销".into();
+                    self.mcp_status.activity = Some(format!(
+                        "MCP · {name} · 已更新 {}，可撤销",
+                        after["title"].as_str().unwrap_or("场景")
+                    ));
                     ui.ctx().request_repaint();
                     Ok(DesktopReply::Immediate(crate::mcp::snapshot(&after)))
                 }

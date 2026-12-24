@@ -11,6 +11,11 @@ pub struct Config {
     pub limit: usize,
     pub threshold: usize,
     pub compact: bool,
+    pub ai_compact: bool,
+    pub compact_target: usize,
+    pub keep_rounds: usize,
+    pub summary_model: String,
+    pub rule_fallback: bool,
     pub thinking: bool,
 }
 impl Default for Config {
@@ -21,7 +26,12 @@ impl Default for Config {
             key: String::new(),
             system: String::new(),
             limit: 262144,
-            threshold: 70,
+            threshold: 60,
+            ai_compact: true,
+            compact_target: 30,
+            keep_rounds: 2,
+            summary_model: String::new(),
+            rule_fallback: true,
             compact: true,
             thinking: true,
         }
@@ -111,7 +121,10 @@ impl Config {
     pub fn endpoint(&self) -> Result<reqwest::Url> {
         ensure!(!self.model.trim().is_empty(), "请填写模型名");
         ensure!(
-            (2000..=10_000_000).contains(&self.limit) && (30..=95).contains(&self.threshold),
+            (2000..=10_000_000).contains(&self.limit)
+                && (30..=95).contains(&self.threshold)
+                && (1..=8).contains(&self.keep_rounds)
+                && (10..=90).contains(&self.compact_target),
             "上下文或压缩阈值无效"
         );
         let mut url = reqwest::Url::parse(self.base.trim())?;

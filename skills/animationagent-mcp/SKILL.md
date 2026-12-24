@@ -7,9 +7,10 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
 
 ## 选择连接方式
 
-- 工程已经打开：让用户点右下角「MCP → 启动本机 HTTP 服务 → 复制 HTTP 配置」，在客户端本地添加配置。使用复制出的地址和 Bearer 令牌，重启后重新获取。不要把令牌写进工程、聊天或日志。
+- 工程已经打开：点右下角「MCP → 启动 HTTP 并记住此工程 → 复制 HTTP 配置」。客户端只需复制出的 URL，不配置认证头或环境变量。仅绑定 `127.0.0.1`，本机其他程序也可读写，只在可信设备使用，不要转发端口。
+- 委托桌面内置 Agent：先 `read_scene`，再用最新 `scene`、`revision`、`task` 调用 `request_agent_task`。`pending_confirmation` 表示等用户启动，`started` 表示当前监听已开启接管且任务已启动。均不是完成信号，不重复派发；等用户采纳后重读场景。
 - 离线工程：让客户端用 stdio 启动安装目录的 `animation-agent.exe`，参数为 `mcp-editor` 和工程绝对路径。不要同时用后台和桌面写同一工程。
-- 后台 HTTP：先在进程环境中设置 `AA_MCP_TOKEN`（随机、至少 32 个可见 ASCII 字符），再从安装目录运行：
+- 后台 HTTP：从安装目录运行（后台 Agent 可能外发数据并产生费用）：
 
 ```powershell
 .\animation-agent.exe mcp-http "D:\Projects\demo.aaproj" editor 17863
@@ -83,7 +84,7 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
 ## 常见连接与提交错误
 
 - stdio 初始化即断开：确认可执行文件和工程是两个独立的绝对路径，模式是第一个参数，工程是第二个参数。检查 stderr，不向 stdout 写调试文本。
-- HTTP 连接被拒先核对服务是否运行、端口及 `/mcp`；401 时重新复制当前服务配置，检查客户端是否发送 Bearer 头，不要关闭认证。
+- HTTP 连接被拒先核对服务、端口及 `/mcp`；403 时检查 Host 是否与复制的 `127.0.0.1:端口` 完全一致，以及 Origin 是否同源。
 - 找不到工具：重新初始化并查看 `tools/list`，检查是否误连素材或委派模式。参数被拒先对照当前 `inputSchema`，不要把示例占位符直接传入。
 - 调用返回 `isError` 即使传输成功也不代表已提交。版本过期先重读目标，比较预期变化；已生效就停止，未生效则基于新快照重新预览，差异变化时再次确认。
 
@@ -92,3 +93,19 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
 1. 仅在用户要求检索个人库时使用 `search_library`，参数 `query` 可匹配名称、标签或类型；`offset` 每页递增 50。结果中的 `id` 属于个人库，不是工程素材 ID。
 2. 把选中的 `id` 和整数 `version` 交给 `inspect_library_item`。核对依赖、文件数和工程 `revision`；若依赖超过 100 项则只列出前 100 项。工程模板只能从欢迎页新建。
 3. 用户确认后，调用 `import_library_item`，同时传入上述 `id`、`version` 和工程 `revision`。一次导入创建一个独立副本及其依赖，不自动放上舞台。使用返回的 `asset_id`，不要重复提交。版本过期时重新预览。工具不允许删除个人库、枚举磁盘或改动旧工程实例。
+
+## 场景编辑速查
+
+- 已有当前快照时，直接取 scene.id 和顶层 revision；否则先 read_scene。示例 ID、坐标和版本必须换成实际值。只用当前工具列表，不需要反复列场景或探测参数。
+- 改一句用 op=text；追加旁白用 op=narrate（生成 narration 块）；给已有段落追加动作用 op=action，block 填段落 ID。先 preview_commands，核对差异后用完全相同参数单独调用一次 apply_commands。预览不写入。失败按错误路径修正，不重复提交相同错误；信息不足时询问用户。
+
+```json
+{"scene":"scene-a","revision":"REV","commands":[{"op":"action","block":"action","action":{"id":"lift","type":"tween_transform","target":"actor","category":"duration","slotIndex":0,"slotSpan":1,"easing":"easeInOut","params":{"rotation":0.25}}}]}
+```
+
+- set_script.blocks 是完整替换，只有空剧本或明确需要重排时使用，保留所有无关块、动作、ID 和扩展字段。不要为动一个关节重写 setup。块必须有唯一 id、type、actions（无动作填 []）。type 仅 action（duration 毫秒）、narration（text）、dialogue（text、instanceId）。对白/旁白时长取配音或估算，不靠 duration；连续块时长相加，同时动作放同块。
+- 内层 actions[] 必填 id、type、target 字符串和整数 slotIndex。action 块只有一个槽（0，跨度 1），回位另开块。对象 target 用 setup.objects[].id，不是名称。关节保留 parentId、枢轴和原轨道，rotation 是局部目标弧度，回位用初始值，不一定为 0。运镜用 camera_move，避免同槽镜头冲突。
+
+```json
+{"scene":"scene-a","revision":"REV","commands":[{"op":"set_script","blocks":[{"id":"shot","type":"action","duration":1000,"actions":[{"id":"pan","type":"camera_move","target":"camera","category":"duration","slotIndex":0,"slotSpan":1,"params":{"x":120}}]},{"id":"voice","type":"narration","text":"他愣住了。","actions":[]}]}]}
+```

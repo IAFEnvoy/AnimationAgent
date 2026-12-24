@@ -215,8 +215,16 @@ pub(crate) fn validate(s: &V) -> Result<()> {
         ensure!(seen.insert(id(o)?), "重复对象");
     }
     let mut blocks = HashSet::new();
-    for b in s["script"].as_array().context("缺少剧本")? {
-        ensure!(blocks.insert(id(b)?), "重复剧本块");
+    for (i, b) in s["script"]
+        .as_array()
+        .context("缺少剧本")?
+        .iter()
+        .enumerate()
+    {
+        ensure!(
+            blocks.insert(id(b).with_context(|| format!("script[{i}].id 必须是非空字符串"))?),
+            "重复剧本块"
+        );
         match b["type"].as_str() {
             Some("dialogue") => ensure!(
                 b["text"].is_string()
@@ -224,14 +232,33 @@ pub(crate) fn validate(s: &V) -> Result<()> {
                 "角色不存在或对白无效"
             ),
             Some("narration") => ensure!(b["text"].is_string(), "旁白无效"),
-            Some("action") => ensure!(b["duration"].as_f64().is_some_and(|v| v >= 0.), "时长无效"),
-            _ => bail!("未知剧本块"),
+            Some("action") => ensure!(
+                b["duration"].as_f64().is_some_and(|v| v >= 0.),
+                "script[{i}].duration 必须是非负毫秒数"
+            ),
+            _ => bail!(
+                "未知剧本块：script[{i}].type 只允许 dialogue / narration / action；补间、运镜放入 actions 数组"
+            ),
         }
-        for a in b["actions"].as_array().context("缺少动作数组")? {
-            id(a)?;
+        for (j, a) in b["actions"]
+            .as_array()
+            .with_context(|| format!("script[{i}].actions 必须是数组，无动作填 []"))?
+            .iter()
+            .enumerate()
+        {
+            let path = || format!("script[{i}].actions[{j}]");
+            id(a).with_context(|| format!("{}.id 必须是非空字符串", path()))?;
+            for field in ["type", "target"] {
+                ensure!(
+                    a[field].is_string(),
+                    "动作结构无效：{}.{field} 必须是字符串",
+                    path()
+                );
+            }
             ensure!(
-                a["type"].is_string() && a["target"].is_string() && a["slotIndex"].is_u64(),
-                "动作结构无效"
+                a["slotIndex"].is_u64(),
+                "动作结构无效：{}.slotIndex 必须是从 0 开始的非负整数，不是毫秒",
+                path()
             );
         }
     }

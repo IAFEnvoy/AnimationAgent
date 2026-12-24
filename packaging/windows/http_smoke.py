@@ -1,7 +1,6 @@
 """Real Streamable HTTP clients, disposable projects, no paid model calls."""
 import asyncio
 import os
-import secrets
 import shutil
 import socket
 import subprocess
@@ -25,25 +24,25 @@ async def exercise(root, kind, live):
     with socket.socket() as s:
         s.bind(('127.0.0.1', 0))
         port = s.getsockname()[1]
-    token = secrets.token_hex(32)
+    env = os.environ.copy()
+    env.pop("AA_MCP_TOKEN", None)
     url = f'http://127.0.0.1:{port}/mcp'
     args = ['desktop-http', path] if live else ['mcp-http', path, kind]
-    proc = subprocess.Popen([EXE, *args, str(port)], env=dict(os.environ, AA_MCP_TOKEN=token),
+    proc = subprocess.Popen([EXE, *args, str(port)], env=env,
                             creationflags=subprocess.CREATE_NO_WINDOW, cwd=root)
     try:
         async with httpx.AsyncClient(trust_env=False, timeout=10) as client:
             for _ in range(150):
                 assert proc.poll() is None, proc.returncode
                 try:
-                    assert (await client.get(url)).status_code == 401
+                    assert (await client.get(url)).status_code == 405
                     break
                 except httpx.ConnectError:
                     await asyncio.sleep(.1)
             else:
                 raise RuntimeError('listener not ready')
-            client.headers['Authorization'] = 'Bearer ' + token
-            assert (await client.get(url)).status_code == 405
             assert (await client.get(url, headers={'Origin':'https://example.invalid'})).status_code == 403
+            assert (await client.get(url, headers={'Host':'example.invalid'})).status_code == 403
             init_msg = dict(jsonrpc='2.0',id=1,method='initialize',params=dict(protocolVersion='2025-11-25',capabilities={},clientInfo=dict(name='test',version='1')))
             headers = {'Accept':'application/json, text/event-stream'}
             handshake = await client.post(url,json=init_msg,headers=headers)
@@ -70,6 +69,16 @@ async def exercise(root, kind, live):
                         assert (await call(session,'read_scene',scene=scene))['scene']['title']=='HTTP 测试'
                         assert field(await session.call_tool('apply_commands',data),'is_error','isError')
                         assert path.read_bytes()!=original
+                        assert ('request_agent_task' in tools) == live
+                        if live:
+                            current = await call(session,'read_scene',scene=scene)
+                            job = dict(scene=scene,revision=current['revision'],task='仅测试桌面确认，不发送模型')
+                            stale = dict(job,revision=snap['revision'])
+                            assert field(await session.call_tool('request_agent_task',stale),'is_error','isError')
+                            pending = await call(session,'request_agent_task',**job)
+                            assert pending == dict(status='pending_confirmation',scene=scene)
+                            assert field(await session.call_tool('request_agent_task',job),'is_error','isError')
+                            assert await call(session,'read_scene',scene=scene) == current
                     elif kind == 'source':
                         snap = await call(session,'read_source')
                         scope = {k:snap[k] for k in ('document','revision','frame')}

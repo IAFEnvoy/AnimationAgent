@@ -77,6 +77,8 @@ struct Session {
     #[serde(default)]
     usage: Usage,
     #[serde(skip)]
+    context_estimate: Option<usize>,
+    #[serde(skip)]
     work: bool,
     #[serde(skip)]
     attach_frame: bool,
@@ -99,10 +101,19 @@ struct Turn {
     note: String,
     failed: bool,
 }
+// Byte ranges refer to the existing persisted strings; never duplicate streamed text.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+enum Part {
+    Thinking(std::ops::Range<usize>),
+    Answer(std::ops::Range<usize>),
+    Tool(usize),
+}
 #[derive(Default, Serialize, Deserialize)]
 struct Row {
     id: String,
     title: String,
+    #[serde(default)]
+    parts: Vec<Part>,
     thinking: String,
     tools: Vec<String>,
     answer: String,
@@ -112,8 +123,63 @@ struct Row {
     question_draft: String,
     #[serde(skip)]
     question_error: String,
+    #[serde(skip)]
+    retry_status: String,
+    #[serde(skip)]
+    checkpoint: Option<Box<Input>>,
+    #[serde(skip)]
+    completed: Option<Box<Reply>>,
+    #[serde(skip)]
+    origin: Option<(std::path::PathBuf, String, bool)>,
+}
+impl Turn {
+    fn can_resume(&self) -> bool {
+        self.failed
+            && self.replies.iter().any(|r| r.checkpoint.is_some())
+            && self.replies.iter().all(|r| {
+                r.completed.is_some() || r.checkpoint.as_ref().is_some_and(|i| i.resume.is_some())
+            })
+    }
 }
 impl Row {
+    fn tool(&mut self, line: String) {
+        self.parts.push(Part::Tool(self.tools.len()));
+        self.tools.push(line);
+    }
+    fn text(&mut self, thinking: bool, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let buf = if thinking {
+            &mut self.thinking
+        } else {
+            &mut self.answer
+        };
+        let start = buf.len();
+        buf.push_str(delta);
+        let range = start..buf.len();
+        match (thinking, self.parts.last_mut()) {
+            (true, Some(Part::Thinking(last))) | (false, Some(Part::Answer(last))) => {
+                last.end = range.end
+            }
+            (true, _) => self.parts.push(Part::Thinking(range)),
+            (false, _) => self.parts.push(Part::Answer(range)),
+        }
+    }
+    // Older SQLite rows only recorded category order.
+    fn restore_parts(&mut self) {
+        if !self.parts.is_empty() {
+            return;
+        }
+        if !self.thinking.is_empty() {
+            self.parts.push(Part::Thinking(0..self.thinking.len()));
+        }
+        self.parts.extend((0..self.tools.len()).map(Part::Tool));
+        if !self.answer.is_empty() {
+            self.parts.push(Part::Answer(0..self.answer.len()));
+        }
+    }
+
     fn clear_question(&mut self) {
         self.question = None;
         self.question_draft.clear();
@@ -157,7 +223,7 @@ impl Row {
         if let Some(reply) = reply {
             match crate::bridge::invoke("agent", 5, &(question.id, &reply), |_, _| Ok(())) {
                 Ok(()) => {
-                    self.tools.push(format!(
+                    self.tool(format!(
                         "Agent 提问：{}\n你的回答：{}",
                         question.prompt.question,
                         reply.trim()
@@ -209,6 +275,23 @@ pub(super) struct Chat {
     config_error: String,
 }
 impl Chat {
+    pub(super) fn external(&mut self, doc: &Document, scene: String, task: String) -> Result<()> {
+        ensure!(!self.busy() && !self.settings_open(), "Agent 正忙");
+        let previous = self.active;
+        self.sessions.push(Session {
+            work: true,
+            draft: format!("[MCP] {task}"),
+            ..Default::default()
+        });
+        self.active = self.sessions.len() - 1;
+        if let Err(err) = self.send(doc, &BTreeSet::from([scene]), 0., false) {
+            self.sessions.pop();
+            self.active = previous;
+            return Err(err);
+        }
+        self.error.clear();
+        Ok(())
+    }
     pub fn settings(&mut self) {
         self.settings = Some(self.cfg.clone());
     }
@@ -245,6 +328,7 @@ impl Chat {
             row.clear_question();
         }
         let proposal = result?;
+        self.current().turns.last_mut().unwrap().note.clear();
         ensure!(proposal.path == doc.path, "工程已改变");
         let replies = &proposal.replies;
         let s = self.current();
@@ -309,11 +393,12 @@ impl Chat {
                 if old["setup"] != new["setup"] {
                     details.push("已更新场景布局".into())
                 }
-                row.answer = if details.is_empty() {
+                let summary = if details.is_empty() {
                     "场景内容未变化".into()
                 } else {
                     details.join("。")
                 };
+                row.text(false, &summary);
             }
             s.histories.insert(row.id.clone(), reply.history);
         }
@@ -325,6 +410,17 @@ impl Chat {
         let turn = self.current().turns.last_mut().unwrap();
         for row in &mut turn.replies {
             row.clear_question();
+        }
+        if message.starts_with("已停止")
+            || !turn
+                .replies
+                .iter()
+                .all(|r| r.checkpoint.is_some() || r.completed.is_some())
+        {
+            for row in &mut turn.replies {
+                row.checkpoint = None;
+                row.completed = None;
+            }
         }
         turn.note = message;
         turn.failed = true;
@@ -348,7 +444,7 @@ impl Chat {
         let s = self.current();
         let task = s.draft.trim().to_owned();
         ensure!(!task.is_empty(), "请输入问题或任务");
-        let attachment = if s.attach_frame {
+        let attachment = if s.attach_frame && task != "/compact" {
             ensure!(
                 targets.len() == 1 && targets.contains(id(doc.scene())?),
                 "附图仅支持当前场景，请切换到仅当前场景"
@@ -363,6 +459,7 @@ impl Chat {
         for key in targets {
             let before = scene(&doc.p, &key)?;
             inputs.push(Input {
+                resume: None,
                 before: before.clone(),
                 image: None,
                 task: task.clone(),
@@ -370,9 +467,16 @@ impl Chat {
             });
             rows.push(Row {
                 id: key,
+                origin: Some((doc.path.clone(), version(before), s.work)),
                 title: st(before, "title").into(),
                 ..Default::default()
             });
+        }
+        if let Some(last) = s.turns.last_mut() {
+            for row in &mut last.replies {
+                row.checkpoint = None;
+                row.completed = None;
+            }
         }
         s.attach_frame = false;
         s.draft.clear();
@@ -382,16 +486,80 @@ impl Chat {
             note: String::new(),
             failed: false,
         });
+        self.launch(doc, inputs, attachment, time, setup, vec![]);
+        Ok(())
+    }
+    fn resume(&mut self, doc: &Document) -> Result<()> {
+        ensure!(!self.busy() && !self.settings_open(), "Agent 正忙");
+        self.cfg.endpoint()?;
+        self.cfg.token()?;
+        let s = self.current();
+        let last = s.turns.last_mut().context("没有待继续的任务")?;
+        ensure!(last.can_resume(), "任务不能继续");
+        for row in &last.replies {
+            let (path, rev, work) = row.origin.as_ref().context("缺少原始场景")?;
+            ensure!(*work == s.work, "请恢复任务原来的编辑权限后再继续");
+            ensure!(
+                path == &doc.path && version(scene(&doc.p, &row.id)?) == *rev,
+                "工程或场景已改变，请重新编辑任务"
+            );
+        }
+        let mut inputs = vec![];
+        let mut rows = vec![];
+        let mut cached = vec![];
+        for (index, row) in last.replies.iter_mut().enumerate() {
+            let mut next = Row {
+                id: row.id.clone(),
+                title: row.title.clone(),
+                origin: row.origin.clone(),
+                ..Default::default()
+            };
+            if let Some(input) = row.checkpoint.take() {
+                next.tool(format!(
+                    "从第 {} 轮继续",
+                    input.resume.as_ref().unwrap().round
+                ));
+                inputs.push(*input);
+            } else if let Some(reply) = row.completed.take() {
+                next.text(false, &row.answer);
+                next.tool("沿用已完成场景，不重复请求".into());
+                cached.push((index, *reply));
+            }
+            rows.push(next);
+        }
+        let task = last.task.clone();
+        s.turns.push(Turn {
+            task,
+            replies: rows,
+            note: "正在继续上次任务…".into(),
+            failed: false,
+        });
+        self.error.clear();
+        self.launch(doc, inputs, None, 0., false, cached);
+        Ok(())
+    }
+    fn launch(
+        &mut self,
+        doc: &Document,
+        mut inputs: Vec<Input>,
+        attachment: Option<(V, std::path::PathBuf, crate::mcp::http::RenderPermit)>,
+        time: f32,
+        setup: bool,
+        cached: Vec<(usize, Reply)>,
+    ) {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let mut cfg = self.cfg.clone();
         if !self.current().work {
-            cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，不要调用 apply_commands 或 apply_track_edits，不要声称已修改工程。");
+            cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，禁止调用所有 apply_ 开头的写工具，不要声称已修改工程。");
         }
         let path = doc.path.clone();
         std::thread::spawn(move || {
             let run = || -> Result<Vec<Reply>> {
-                let mut result = None;
+                let mut result: Option<Vec<Reply>> = None;
+                let indices: Vec<_> = (0..inputs.len() + cached.len())
+                    .filter(|i| !cached.iter().any(|(j, _)| i == j))
+                    .collect();
                 if let Some((project, root, _permit)) = attachment {
                     let input = &mut inputs[0];
                     input.image = Some(crate::mcp::agent_frame(
@@ -402,26 +570,43 @@ impl Chat {
                         setup,
                     )?);
                 }
-                crate::bridge::invoke("agent", 4, &(inputs, cfg), |tag, data| {
+                let response = crate::bridge::invoke("agent", 4, &(inputs, cfg), |tag, data| {
                     match tag {
                         0 => result = Some(serde_json::from_slice(data)?),
-                        1 => tx
-                            .send(Update::Delta(serde_json::from_slice(data)?))
-                            .map_err(|_| anyhow::anyhow!("已停止"))?,
+                        1 => {
+                            let mut event: Event = serde_json::from_slice(data)?;
+                            event.index = *indices.get(event.index).context("无效场景索引")?;
+                            tx.send(Update::Delta(event))
+                                .map_err(|_| anyhow::anyhow!("已停止"))?;
+                        }
                         2 => tx
                             .send(Update::Tick)
                             .map_err(|_| anyhow::anyhow!("已停止"))?,
                         _ => anyhow::bail!("未知 Agent 事件"),
                     }
                     Ok(())
-                })?;
-                result.context("没有收到回复")
+                });
+                if let Err(err) = response {
+                    for (index, reply) in cached {
+                        let _ = tx.send(Update::Delta(Event {
+                            index,
+                            kind: "completed_scene".into(),
+                            text: serde_json::to_string(&reply)?,
+                        }));
+                    }
+                    return Err(err);
+                }
+                let mut replies = result.context("没有收到回复")?;
+                ensure!(replies.len() == indices.len(), "场景回复数量不符");
+                for (index, reply) in cached {
+                    replies.insert(index, reply);
+                }
+                Ok(replies)
             };
             let _ = tx.send(Update::End(
                 run().and_then(|replies| Proposal::prepare(path, replies)),
             ));
         });
-        Ok(())
     }
     pub(super) fn cancel_settings(&mut self) {
         if self.settings.take().is_some() {
@@ -475,16 +660,42 @@ impl Chat {
                         .suffix(" tokens"),
                 );
             });
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut c.compact, "自动压缩历史");
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut c.compact, "自动压缩");
+                ui.label("触发");
                 ui.add_enabled(
                     c.compact,
                     e::DragValue::new(&mut c.threshold)
                         .range(30..=95)
                         .suffix("%"),
                 );
+                ui.label("目标");
+                ui.add_enabled(
+                    c.compact,
+                    e::DragValue::new(&mut c.compact_target)
+                        .range(10..=c.threshold.saturating_sub(1))
+                        .suffix("%"),
+                );
             });
-            ui.weak("按估算用量摘录较早的对话。配置由 Windows 当前用户加密保存。");
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut c.ai_compact, true, "AI 智能摘要");
+                ui.selectable_value(&mut c.ai_compact, false, "本地规则");
+            });
+            if c.ai_compact {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("保留近期工具轮次");
+                    ui.add(e::DragValue::new(&mut c.keep_rounds).range(1..=8));
+                    ui.checkbox(&mut c.rule_fallback, "失败时使用本地规则");
+                });
+                ui.label("摘要模型 · 同一接口");
+                ui.add(
+                    e::TextEdit::singleline(&mut c.summary_model)
+                        .hint_text("留空跟随当前模型")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.weak("AI 摘要会向已配置的接口发送历史并额外计费。超限时可能减少保留轮次。");
+            }
+            ui.weak("触发与目标为本地估算，/compact 可手动压缩。不会删除聊天面板记录。");
             ui.weak("切换接口、模型或思考模式会清空本次会话列表。");
             if !self.config_error.is_empty() {
                 ui.colored_label(C::LIGHT_RED, &self.config_error);
@@ -530,6 +741,10 @@ impl Studio {
             match rx.try_recv() {
                 Ok(Update::Tick) => {}
                 Ok(Update::Delta(ev)) => {
+                    if ev.kind == "context" {
+                        chat.current().context_estimate = ev.text.parse().ok();
+                        continue;
+                    }
                     if ev.kind == "usage" {
                         chat.current().usage.record(&ev.text);
                         continue;
@@ -538,13 +753,24 @@ impl Studio {
                     let Some(row) = turn.replies.get_mut(ev.index) else {
                         continue;
                     };
+                    if ev.kind != "retry" {
+                        row.retry_status.clear();
+                    }
                     match ev.kind.as_str() {
-                        "answer" => row.answer.push_str(&ev.text),
-                        "thinking" => row.thinking.push_str(&ev.text),
-                        "tool" => row.tools.push(ev.text),
+                        "retry" => {
+                            if ev.text.contains("秒后") {
+                                row.tool(ev.text.clone());
+                            }
+                            row.retry_status = ev.text;
+                        }
+                        "checkpoint" => row.checkpoint = serde_json::from_str(&ev.text).ok(),
+                        "completed_scene" => row.completed = serde_json::from_str(&ev.text).ok(),
+                        "answer" => row.text(false, &ev.text),
+                        "thinking" => row.text(true, &ev.text),
+                        "tool" => row.tool(ev.text),
                         "question" => match serde_json::from_str(&ev.text) {
                             Ok(question) => row.question = Some(question),
-                            Err(err) => row.tools.push(format!("无法显示 Agent 提问：{err}")),
+                            Err(err) => row.tool(format!("无法显示 Agent 提问：{err}")),
                         },
                         _ => {}
                     }
@@ -630,6 +856,10 @@ impl Studio {
         }
     }
     pub(super) fn chat_ui(&mut self, ui: &mut Ui) {
+        if let Some(note) = self.mcp_status.activity.as_deref() {
+            ui.weak(note);
+            ui.separator();
+        }
         let chat = &mut self.chat;
         let busy = chat.busy();
         let locked = busy || chat.settings.is_some();
@@ -663,6 +893,21 @@ impl Studio {
             });
         });
         chat.local_controls(ui, locked);
+        if !chat.current().turns.is_empty() {
+            let estimate = chat.current().context_estimate;
+            let max = chat.cfg.limit.max(1);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!locked && !chat.current().histories.is_empty(),e::Button::new("压缩").small()).on_hover_text("压缩所选场景历史（/compact）。AI 模式可能额外计费，不发送草稿。").clicked(){
+                    let draft=std::mem::replace(&mut chat.current().draft,"/compact".into());
+                    let attach=chat.current().attach_frame;
+                    if let Err(err)=chat.send(&self.doc,&self.targets,self.time,self.setup){chat.error=err.to_string();}
+                    chat.current().draft=draft;chat.current().attach_frame=attach;
+                }
+                let ratio=estimate.unwrap_or(0) as f32/max as f32;
+                let text=estimate.map_or_else(||"上下文 · 暂无估算".to_string(),|_|format!("上下文 ≈ {:.0}%",ratio*100.));
+                ui.add(e::ProgressBar::new(ratio.min(1.)).desired_width(ui.available_width().max(1.)).desired_height(16.).text(text)).on_hover_text(format!("最近一次场景请求的文本预算估算：{} / {max} tokens，不含图片。计费用量另按服务端上报统计。",estimate.map_or_else(||"—".to_string(),|n|n.to_string())));
+            });
+        }
         let empty = chat.current().turns.is_empty();
         let height = ui.available_height();
         if empty && height > 325. {
@@ -678,6 +923,7 @@ impl Studio {
         }
         let space =
             (ui.available_height() - if chat.error.is_empty() { 183. } else { 208. }).max(26.);
+        let mut resume = false;
         let mut retry = None;
         let mut suggestion = None;
         let active = chat.active;
@@ -740,33 +986,52 @@ impl Studio {
                         ui.colored_label(LILAC, "助手");
                         ui.add(e::Label::new(R::new(&r.title).small().weak()).truncate());
                     });
-                    if !r.thinking.is_empty() {
-                        let live = pending && r.answer.is_empty() && r.tools.is_empty();
-                        e::CollapsingHeader::new(format!(
-                            "思考过程 · {} 字",
-                            r.thinking.chars().count()
-                        ))
-                        .id_salt((active, i, j, live))
-                        .default_open(live)
-                        .show(ui, |ui| {
-                            ui.add(
-                                e::Label::new(R::new(&r.thinking).weak().small())
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        });
-                    }
-                    if !r.tools.is_empty() {
-                        e::CollapsingHeader::new(format!("工具记录 · {}", r.tools.len()))
-                            .id_salt(("tools", active, i, j))
-                            .show(ui, |ui| {
-                                for line in &r.tools {
-                                    ui.label(line);
+                    r.restore_parts();
+                    for (k, part) in r.parts.iter().enumerate() {
+                        let key = (active, i, j, k);
+                        match part {
+                            Part::Thinking(range) => {
+                                let Some(text) = r.thinking.get(range.clone()) else {
+                                    continue;
+                                };
+                                let live = pending
+                                    && k + 1 == r.parts.len()
+                                    && r.question.is_none()
+                                    && r.completed.is_none();
+                                e::CollapsingHeader::new(format!(
+                                    "思考过程 · {} 字",
+                                    text.chars().count()
+                                ))
+                                .id_salt(("thinking", key, live))
+                                .default_open(live)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        e::Label::new(R::new(text).weak().small())
+                                            .wrap()
+                                            .selectable(true),
+                                    );
+                                });
+                            }
+                            Part::Tool(index) => {
+                                if let Some(line) = r.tools.get(*index) {
+                                    ui.add(
+                                        e::Label::new(
+                                            R::new(format!("工具 · {line}")).small().color(LILAC),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
                                 }
-                            });
+                            }
+                            Part::Answer(range) => {
+                                if let Some(text) = r.answer.get(range.clone()) {
+                                    aa_markdown_ui::show(ui, key, text);
+                                }
+                            }
+                        }
                     }
-                    if !r.answer.is_empty() {
-                        aa_markdown_ui::show(ui, (active, i, j), &r.answer);
+                    if pending && !r.retry_status.is_empty() {
+                        ui.colored_label(C::YELLOW, &r.retry_status);
                     }
                     r.question_ui(ui);
                 }
@@ -777,14 +1042,37 @@ impl Studio {
                     });
                 }
                 if !t.note.is_empty() {
-                    ui.colored_label(if t.failed { C::LIGHT_RED } else { MINT }, &t.note);
+                    ui.colored_label(
+                        if t.failed { C::LIGHT_RED } else { MINT },
+                        t.note.lines().next().unwrap_or_default(),
+                    )
+                    .on_hover_text(&t.note);
                 }
-                if t.failed && !busy && ui.small_button("重新编辑").clicked() {
-                    retry = Some(t.task.clone());
+                if t.failed && !locked {
+                    ui.horizontal_wrapped(|ui| {
+                        if i + 1 == turn_count && t.can_resume() {
+                            resume = ui
+                                .button("继续")
+                                .on_hover_text(
+                                    "重发中断的请求，保留已完成的工具结果。可能产生额外费用。",
+                                )
+                                .clicked();
+                        }
+                        if ui.small_button("重新编辑").clicked() {
+                            retry = Some(t.task.clone());
+                        }
+                    });
                 }
                 ui.separator();
             }
         });
+        if resume {
+            if let Err(err) = chat.resume(&self.doc) {
+                self.notices.error(&err.to_string());
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
         let id = ui.make_persistent_id(("agent-draft", active));
         if let Some(text) = suggestion.or(retry) {
             let draft = &mut chat.current().draft;
@@ -1115,5 +1403,165 @@ fn accepted_chat_edit_is_undoable() -> Result<()> {
     );
     doc.history(false)?;
     assert_eq!(doc.scene(), &before);
+    Ok(())
+}
+
+#[test]
+fn continue_interrupted_turn_preserves_context_and_checks_scene() -> Result<()> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("resume.aaproj");
+    std::fs::write(&path, include_bytes!("../../../../examples/stage.aaproj"))?;
+    let mut app = Studio {
+        doc: Document::open(&path)?,
+        ..Default::default()
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    app.chat.cfg.base = format!("http://{}", listener.local_addr()?);
+    app.chat.attach(&app.doc.path);
+    let server = std::thread::spawn(move || -> Result<()> {
+        for i in 0..2 {
+            let (mut socket, _) = listener.accept()?;
+            let mut reader = BufReader::new(&socket);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                ensure!(reader.read_line(&mut line)? > 0, "EOF");
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse()?;
+                }
+            }
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes)?;
+            let data: V = serde_json::from_slice(&bytes)?;
+            assert_eq!(
+                arr(&data, "messages")
+                    .iter()
+                    .filter(|v| v["role"] == "user")
+                    .count(),
+                1
+            );
+            let mut body = format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":if i==0{"partial"}else{"done"}}}]})
+            );
+            if i == 1 {
+                body.push_str("data: [DONE]\n\n");
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )?;
+        }
+        Ok(())
+    });
+    let ctx = e::Context::default();
+    let poll = |app: &mut Studio| {
+        let end = Instant::now() + Duration::from_secs(8);
+        while app.chat.busy() {
+            assert!(Instant::now() < end);
+            ctx.run_ui(Default::default(), |ui| app.chat_tick(ui))
+                .drop_without_applying_deltas();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    app.chat.current().draft = "测试继续".into();
+    app.chat.send(&app.doc, &BTreeSet::new(), 0., false)?;
+    poll(&mut app);
+    let turn = &app.chat.current().turns[0];
+    assert!(turn.can_resume(), "{}", turn.note);
+    assert!(!serde_json::to_string(turn)?.contains("checkpoint"));
+    app.chat.current().work = true;
+    assert!(app.chat.resume(&app.doc).is_err());
+    app.chat.current().work = false;
+    let original = app.doc.path.clone();
+    app.doc.path = tmp.path().join("different.aaproj");
+    assert!(app.chat.resume(&app.doc).is_err());
+    app.doc.path = original;
+    app.chat.resume(&app.doc)?;
+    poll(&mut app);
+    let turns = &app.chat.current().turns;
+    assert!(!turns[0].can_resume());
+    assert_eq!(turns[1].replies[0].answer, "done");
+    assert!(!turns[1].failed);
+    server.join().unwrap()?;
+    Ok(())
+}
+
+#[test]
+fn streamed_parts_keep_order_across_reload() {
+    let mut row = Row::default();
+    row.text(true, "甲");
+    row.text(true, "乙");
+    row.tool("预览".into());
+    row.text(true, "丙");
+    row.tool("应用".into());
+    row.text(false, "好");
+    let mut value = serde_json::to_value(row).unwrap();
+    let mut restored: Row = serde_json::from_value(value.clone()).unwrap();
+    restored.restore_parts();
+    assert_eq!(
+        restored.parts,
+        [
+            Part::Thinking(0..6),
+            Part::Tool(0),
+            Part::Thinking(6..9),
+            Part::Tool(1),
+            Part::Answer(0..3)
+        ]
+    );
+    value.as_object_mut().unwrap().remove("parts");
+    let mut legacy: Row = serde_json::from_value(value).unwrap();
+    legacy.restore_parts();
+    assert_eq!(
+        legacy.parts,
+        [
+            Part::Thinking(0..9),
+            Part::Tool(0),
+            Part::Tool(1),
+            Part::Answer(0..3)
+        ]
+    );
+}
+
+#[test]
+fn mcp_takeover_locks_edits_but_allows_layout() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("dispatch.aaproj");
+    std::fs::write(&path, include_bytes!("../../../../examples/stage.aaproj"))?;
+    let mut app = Studio {
+        doc: Document::open(&path)?,
+        ..Default::default()
+    };
+    let before = app.doc.p.clone();
+    app.chat.attach(&app.doc.path);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    app.chat.cfg.base = format!("http://{}", listener.local_addr()?);
+    let mut args = json!({"scene":app.doc.scene()["id"],"revision":"stale","task":"检查场景"});
+    assert!(app.request_mcp_agent(&args).is_err());
+    args["revision"] = json!(version(app.doc.scene()));
+    assert_eq!(
+        app.request_mcp_agent(&args)?["status"],
+        "pending_confirmation"
+    );
+    assert!(!app.chat.busy());
+    assert!(app.request_mcp_agent(&args).is_err());
+    app.mcp_status = Default::default();
+    app.mcp_status.takeover = true;
+    assert_eq!(app.request_mcp_agent(&args)?["status"], "started");
+    assert!(app.chat.busy() && !app.can_run_commands());
+    assert!(app.request_mcp_agent(&args).is_err());
+    app.workspace.request(PanelId::Layers);
+    assert_eq!(app.doc.p, before);
+    // Use the Stop button path rather than waiting for transport retries.
+    app.chat.failed("已停止，未提交本轮修改".into());
+    drop(listener);
+    assert!(app.can_run_commands());
+    assert_eq!(app.doc.p, before);
     Ok(())
 }
