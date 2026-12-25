@@ -68,6 +68,7 @@ fn memory_is_opt_in_and_bound_to_one_project() -> Result<()> {
 }
 impl Chat {
     pub(in crate::desktop) fn attach(&mut self, path: &Path) {
+        self.production = Default::default();
         self.sessions = vec![Session::default()];
         self.active = 0;
         self.store = Store::default();

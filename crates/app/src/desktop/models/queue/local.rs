@@ -347,6 +347,68 @@ fn publish_in(
 fn execute(m: &Model, j: Job, cancel: &AtomicBool, progress: &dyn Fn(&str)) -> Result<Output> {
     execute_in(m, &m.dir()?, j, cancel, progress)
 }
+
+// Give the RGB-only network valid context outside the silhouette. The worker
+// independently upsamples the original alpha channel and writes straight RGBA.
+fn extend_transparent_rgb(rgba: &mut image::RgbaImage) -> bool {
+    let width = rgba.width() as usize;
+    let mut known: Vec<_> = rgba.pixels().map(|p| p[3] != 0).collect();
+    if known.iter().all(|&v| v) {
+        return false;
+    }
+    let mut pending = std::collections::VecDeque::new();
+    pending.extend(
+        known
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| v.then_some(i)),
+    );
+    let data: &mut [u8] = rgba.as_mut();
+    if pending.is_empty() {
+        data.fill(0);
+        return true;
+    }
+    while let Some(i) = pending.pop_front() {
+        let col = i % width;
+        let rgb = [data[4 * i], data[4 * i + 1], data[4 * i + 2]];
+        let adjacent = [
+            (col > 0).then(|| i - 1),
+            (col + 1 < width).then_some(i + 1),
+            i.checked_sub(width),
+            (i + width < known.len()).then_some(i + width),
+        ];
+        for j in adjacent.into_iter().flatten() {
+            if !known[j] {
+                known[j] = true;
+                data[4 * j..4 * j + 3].copy_from_slice(&rgb);
+                pending.push_back(j);
+            }
+        }
+    }
+    true
+}
+
+fn prepare_upscale(path: &Path, scratch: &NamedTempFile) -> Result<((u32, u32), bool)> {
+    use image::ImageDecoder;
+    let decoder = image::ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    ensure!(
+        w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 2_100_000,
+        "超分输入最多 210 万像素"
+    );
+    let mut staged = false;
+    if decoder.color_type().has_alpha() {
+        let mut rgba = image::DynamicImage::from_decoder(decoder)?.into_rgba8();
+        staged = extend_transparent_rgb(&mut rgba);
+        if staged {
+            rgba.save_with_format(scratch.path(), image::ImageFormat::Png)?;
+        }
+    }
+    Ok(((w * 4, h * 4), staged))
+}
+
 fn execute_in(
     m: &Model,
     dir: &Path,
@@ -376,6 +438,11 @@ fn execute_in(
     let out = NamedTempFile::new()?;
     let image = m.adapter == "anime4x";
     let stereo = m.adapter == "kim";
+    let (image_size, staged_image) = if image {
+        prepare_upscale(&j.input, &raw)?
+    } else {
+        ((0, 0), false)
+    };
     let (pcm, hz) = if image {
         (vec![], 0)
     } else {
@@ -403,7 +470,7 @@ fn execute_in(
     );
     resident::run(
         m,
-        serde_json::json!({"op":"run","adapter":m.adapter,"path":dir,"input":if image{j.input.as_path()}else{raw.path()},"output":out.path(),"target":target}),
+        serde_json::json!({"op":"run","adapter":m.adapter,"path":dir,"input":if image && !staged_image{j.input.as_path()}else{raw.path()},"output":out.path(),"target":target}),
         cancel,
         progress,
     )?;
@@ -419,7 +486,14 @@ fn execute_in(
             )?));
         }
         "anime4x" => {
-            ensure!(data.starts_with(b"\x89PNG\r\n\x1a\n"), "无效 PNG");
+            ensure!(
+                data.starts_with(b"\x89PNG\r\n\x1a\n")
+                    && image::ImageReader::open(out.path())?
+                        .with_guessed_format()?
+                        .into_dimensions()?
+                        == image_size,
+                "超分 PNG 尺寸无效"
+            );
             publish(&j.input, "4x.png", &data)?
         }
         "gtcrn" | "kim" => {
@@ -443,6 +517,41 @@ fn execute_in(
     };
     Ok(Output::Files(vec![path]))
 }
+#[test]
+fn upscale_stages_clean_rgb_with_original_alpha_and_dimensions() -> Result<()> {
+    use image::{Rgba, RgbaImage};
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("edge.png");
+    let scratch = NamedTempFile::new()?;
+    let mut pixels = RgbaImage::from_pixel(7, 5, Rgba([255, 0, 255, 0]));
+    for y in 1..4 {
+        for x in 1..6 {
+            pixels.put_pixel(x, y, Rgba([8, 165, 220, if x == 1 { 32 } else { 255 }]));
+        }
+    }
+    pixels.put_pixel(3, 2, Rgba([255, 0, 255, 0]));
+    pixels.save(&source)?;
+    assert_eq!(prepare_upscale(&source, &scratch)?, ((28, 20), true));
+    let staged = image::ImageReader::open(scratch.path())?
+        .with_guessed_format()?
+        .decode()?
+        .into_rgba8();
+    assert_eq!(staged.dimensions(), pixels.dimensions());
+    for (input, output) in pixels.pixels().zip(staged.pixels()) {
+        assert_eq!(&output.0[..3], &[8, 165, 220]);
+        assert_eq!(input[3], output[3]);
+    }
+    assert_eq!(image::open(&source)?.into_rgba8(), pixels);
+
+    let mut empty = RgbaImage::from_pixel(3, 2, Rgba([10, 20, 30, 0]));
+    assert!(extend_transparent_rgb(&mut empty));
+    assert!(empty.as_raw().iter().all(|&b| b == 0));
+    let mut opaque = RgbaImage::from_pixel(3, 2, Rgba([10, 20, 30, 255]));
+    assert!(!extend_transparent_rgb(&mut opaque));
+    assert_eq!(opaque[(0, 0)], Rgba([10, 20, 30, 255]));
+    Ok(())
+}
+
 #[test]
 fn preserves_sources() -> Result<()> {
     assert_eq!(resample(&[1.; 12], 48000, false), vec![1.; 2]);

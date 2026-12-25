@@ -1,4 +1,4 @@
-//! Conservative three-way refresh: only change the artwork of uniquely identifiable leaves.
+//! Three-way artwork refresh and confirmed source rebinding for shared symbols.
 use super::*;
 const ART: &[&str] = &[
     "color",
@@ -119,8 +119,13 @@ impl Batch {
                 "工程已变化，请重新预览"
             );
             let changed = plan.apply(&mut next, &sources, choices);
-            let summary = format!("已更新 {changed} 个分件外观");
-            if changed == 0 {
+            let rebound = plan.apply_rebindings(&mut next, choices);
+            let summary = if rebound == 0 {
+                format!("已更新 {changed} 个分件外观")
+            } else {
+                format!("已更新 {changed} 个分件外观，已重绑定 {rebound} 个元件来源")
+            };
+            if changed == 0 && rebound == 0 {
                 return Ok(summary);
             }
             let before = d.p.clone();
@@ -278,4 +283,152 @@ fn source_mismatch_and_rename_preview() {
     let objects = &project["episodes"][0]["scenes"][0]["setup"]["objects"];
     assert_eq!(objects[0]["aaSymbol"], "old");
     assert_eq!(objects[2]["name"], "old part");
+}
+
+#[test]
+fn moved_xfl_source_rebinds_on_confirmation_and_refreshes_from_new_path() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let old_path = dir.path().join("original");
+    let moved_path = dir.path().join("moved");
+    fs::create_dir_all(old_path.join("LIBRARY"))?;
+    fs::write(
+        old_path.join("DOMDocument.xml"),
+        r#"<DOMDocument><symbols><Include href="Tile.xml"/></symbols><timelines>
+        <DOMTimeline name="Stage"><layers><DOMLayer><frames><DOMFrame><elements>
+        <DOMSymbolInstance name="instance" libraryItemName="Tile"/>
+        </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline>
+        </timelines></DOMDocument>"#,
+    )?;
+    let tile = r##"<DOMSymbolItem name="Tile" itemID="stable-tile"><timeline>
+      <DOMTimeline><layers><DOMLayer name="paint"><frames><DOMFrame><elements>
+      <DOMShape><fills><FillStyle index="1"><SolidColor color="#ff0000"/></FillStyle></fills>
+      <edges><Edge fillStyle1="1" edges="!0 0|200 0|0 200|0 0"/></edges></DOMShape>
+      </elements></DOMFrame></frames></DOMLayer></layers></DOMTimeline></timeline></DOMSymbolItem>"##;
+    fs::write(old_path.join("LIBRARY/Tile.xml"), tile)?;
+    let load = |source: &Path| -> Result<Batch> {
+        let mut batch = Batch::load(vec![source.to_path_buf()], false)?;
+        batch.bind_xfl_source(source);
+        Ok(batch)
+    };
+    let project = dir.path().join("stage.aaproj");
+    crate::editor::create(&project)?;
+    let mut doc = Document::open(&project)?;
+    load(&old_path)?.commit_stages(&mut doc, false)?;
+    let symbol = doc
+        .objs()
+        .iter()
+        .position(|o| o["aaSymbol"] == "Tile")
+        .unwrap();
+    let leaf = doc
+        .objs()
+        .iter()
+        .position(|o| o["aaVector"].is_object())
+        .unwrap();
+    doc.scene_mut()["setup"]["objects"][leaf]["x"] = json!(42.);
+    doc.save()?;
+    let before = doc.p.clone();
+
+    fs::rename(&old_path, &moved_path)?;
+    let moved = load(&moved_path)?;
+    let (rows, decline) = moved.preview_art(&doc, false)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, Some(false));
+    assert!(rows[0].0.contains("重绑定来源"));
+    decline(&mut doc, &[false])?;
+    assert_eq!(doc.p, before);
+
+    let (_, accept) = moved.preview_art(&doc, false)?;
+    assert!(accept(&mut doc, &[true])?.contains("已重绑定 1 个"));
+    let new_source = doc.objs()[symbol]["aaXflSource"].clone();
+    assert_eq!(
+        new_source,
+        moved.stages[0].scene["setup"]["objects"][symbol]["aaXflSource"]
+    );
+    let mut expected = before.clone();
+    let scenes = expected["episodes"][doc.ep]["scenes"]
+        .as_array_mut()
+        .unwrap();
+    let scene = scenes
+        .iter_mut()
+        .find(|s| s["id"] == doc.scene()["id"])
+        .unwrap();
+    assert_ne!(scene["setup"]["objects"][symbol]["aaXflSource"], new_source);
+    scene["setup"]["objects"][symbol]["aaXflSource"] = new_source;
+    assert_eq!(doc.p, expected);
+    doc.history(false)?;
+    assert_eq!(doc.p, before);
+    doc.history(true)?;
+    assert_eq!(doc.p, expected);
+
+    fs::write(
+        moved_path.join("LIBRARY/Tile.xml"),
+        tile.replace("#ff0000", "#00ff00"),
+    )?;
+    let updated = load(&moved_path)?;
+    let (rows, apply) = updated.preview_art(&doc, false)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, Some(true));
+    apply(&mut doc, &[true])?;
+    assert_eq!(doc.objs()[leaf]["x"], 42.);
+    assert_eq!(
+        doc.objs()[leaf]["aaVector"]["frames"][0]["styles"][0]["color"],
+        "#00ff00"
+    );
+    Ok(())
+}
+
+#[test]
+fn rebind_rejects_ambiguous_origins_and_mismatched_artwork_or_paths() {
+    let mut old = json!({"setup":{"objects":[
+        {"id":"owner","aaXflSource":"old","aaXflItem":"tile-id","aaSymbol":"Tile"},
+        {"id":"leaf","type":"prop","name":"paint","parentId":"owner","color":"red"}
+    ]}});
+    stamp(&mut old);
+    let project = json!({"episodes":[{"scenes":[old]}]});
+    let mut moved = old.clone();
+    moved["setup"]["objects"][0]["aaXflSource"] = json!("moved");
+    let mut another_origin = moved.clone();
+    another_origin["setup"]["objects"][0]["aaXflSource"] = json!("another");
+    let mut changed = moved.clone();
+    changed["setup"]["objects"][1]["color"] = json!("blue");
+    stamp(&mut changed);
+    let mut different_path = moved.clone();
+    different_path["setup"]["objects"][1]["name"] = json!("new paint");
+    let mut no_item = moved.clone();
+    no_item["setup"]["objects"][0]["aaXflItem"] = V::Null;
+    let mut duplicate_path = moved.clone();
+    let mut duplicate = moved["setup"]["objects"][1].clone();
+    duplicate["id"] = json!("duplicate");
+    duplicate_path["setup"]["objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(duplicate);
+
+    for candidates in [
+        vec![moved.clone(), another_origin],
+        vec![moved.clone(), old],
+        vec![changed],
+        vec![different_path],
+        vec![no_item],
+        vec![duplicate_path],
+    ] {
+        let diff = plan(&project, &candidates, None);
+        assert!(
+            !diff
+                .rows
+                .iter()
+                .any(|(text, _)| text.contains("重绑定来源"))
+        );
+    }
+
+    let mut project = project;
+    let local = &mut project["episodes"][0]["scenes"][0]["setup"]["objects"][1];
+    local["color"] = json!("blue");
+    let diff = plan(&project, &[moved.clone(), moved], None);
+    assert_eq!(diff.rows.len(), 1);
+    assert_eq!(diff.rows[0].1, Some(false));
+    assert_eq!(diff.apply_rebindings(&mut project, &[true]), 1);
+    let objects = &project["episodes"][0]["scenes"][0]["setup"]["objects"];
+    assert_eq!(objects[0]["aaXflSource"], "moved");
+    assert_eq!(objects[1]["color"], "blue");
 }

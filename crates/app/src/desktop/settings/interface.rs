@@ -13,18 +13,24 @@ pub(super) struct Options {
 }
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone, Copy)]
 struct Autosave {
+    #[serde(default)]
+    enabled: bool,
     idle_ms: u64,
     keep: usize,
 }
 impl Default for Autosave {
     fn default() -> Self {
         Self {
+            enabled: false,
             idle_ms: 450,
             keep: 5,
         }
     }
 }
 impl Preferences {
+    pub(in crate::desktop) fn auto_write(&self) -> bool {
+        self.options.as_ref().is_some_and(|o| o.autosave.enabled)
+    }
     pub(in crate::desktop) fn autosave_delay(&self) -> Duration {
         Duration::from_millis(
             self.options
@@ -158,10 +164,13 @@ impl Studio {
                 Page::Storage => {
                     if page.section(&prefs.filter,0){
                         ui.strong("自动保存与恢复");
-                        ui.weak("工程有修改时，停止操作达到指定时间后自动写回工程。持续编辑时仍会生成待恢复快照。");
+                        ui.checkbox(&mut o.autosave.enabled,"空闲时自动写回工程");
+                        ui.weak("关闭时仍为原生工程保留恢复快照。按 Ctrl+S 保存，标题中的 * 表示尚未保存。");
+                        ui.add_enabled_ui(o.autosave.enabled,|ui|{
                         ui.horizontal_wrapped(|ui|{
                             ui.label("空闲间隔");
                             for (ms,label) in [(450,"450 毫秒"),(1000,"1 秒"),(5000,"5 秒"),(15000,"15 秒"),(30000,"30 秒"),(60000,"1 分钟")]{ui.selectable_value(&mut o.autosave.idle_ms,ms,label);}
+                        });
                         });
                         ui.horizontal_wrapped(|ui|{
                             ui.label("每工程保留保存时版本");

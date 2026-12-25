@@ -9,7 +9,7 @@ pub struct Reported {
     pub cached: Option<u64>,
 }
 impl Reported {
-    fn parse(u: &V) -> Option<Self> {
+    pub(crate) fn parse(u: &V) -> Option<Self> {
         let input = u
             .get("prompt_tokens")
             .or_else(|| u.get("input_tokens"))?

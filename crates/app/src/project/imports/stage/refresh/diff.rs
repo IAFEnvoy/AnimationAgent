@@ -1,8 +1,12 @@
 use super::*;
 
+mod rebind;
+
 struct Leaf {
     symbol: String,
     owner: String,
+    owner_index: usize,
+    item: String,
     identity: String,
     verified: bool,
     source: String,
@@ -13,13 +17,19 @@ struct Leaf {
 // Generated IDs distinguish instances within a scene, never across imports.
 fn index(scene: &V) -> Vec<Leaf> {
     let objects = arr(&scene["setup"], "objects");
-    let ids: HashMap<_, _> = objects.iter().map(|o| (st(o, "id"), o)).collect();
+    let ids: HashMap<_, _> = objects
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !st(o, "id").is_empty())
+        .map(|(i, o)| (st(o, "id"), i))
+        .collect();
     let mut leaves = vec![];
     for (index, o) in objects
         .iter()
         .enumerate()
         .filter(|(_, o)| artwork(o) || o["aaArtworkBase"].is_string())
     {
+        let mut owner_index = index;
         let mut p = o;
         let mut path = vec![];
         let mut names = vec![];
@@ -33,6 +43,8 @@ fn index(scene: &V) -> Vec<Leaf> {
                 leaves.push(Leaf {
                     symbol: symbol.into(),
                     owner: st(p, "id").into(),
+                    owner_index,
+                    item: item.into(),
                     identity,
                     verified: !source.is_empty() || !item.is_empty(),
                     source: source.into(),
@@ -44,10 +56,11 @@ fn index(scene: &V) -> Vec<Leaf> {
             }
             names.push(st(p, "name"));
             path.push(json!([p["type"], p["name"], p["aaXflLayer"]]));
-            let Some(parent) = ids.get(st(p, "parentId")) else {
+            let Some(&parent) = ids.get(st(p, "parentId")) else {
                 break;
             };
-            p = parent;
+            owner_index = parent;
+            p = &objects[parent];
         }
     }
     leaves
@@ -56,6 +69,7 @@ fn index(scene: &V) -> Vec<Leaf> {
 pub(super) struct Plan {
     pub(super) rows: Vec<(String, Option<bool>)>,
     edits: Vec<Edit>,
+    rebindings: Vec<rebind::Rebind>,
 }
 struct Edit {
     row: usize,
@@ -88,6 +102,13 @@ impl Plan {
         }
         changed
     }
+
+    pub(super) fn apply_rebindings(&self, project: &mut V, choices: &[bool]) -> usize {
+        self.rebindings
+            .iter()
+            .filter(|binding| binding.apply(project, choices))
+            .count()
+    }
 }
 pub(super) fn plan(project: &V, sources: &[V], episode: Option<usize>) -> Plan {
     let mut result = Plan::default();
@@ -96,9 +117,12 @@ pub(super) fn plan(project: &V, sources: &[V], episode: Option<usize>) -> Plan {
     let mut names = BTreeSet::new();
     let mut source_files = BTreeSet::new();
     let mut origins = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut bindings = rebind::Candidates::default();
     for (t, s) in sources.iter().enumerate() {
         let mut seen = BTreeSet::new();
-        for leaf in index(s) {
+        let leaves = index(s);
+        bindings.add(s, &leaves);
+        for leaf in leaves {
             names.insert(leaf.symbol.clone());
             origins
                 .entry(leaf.symbol.clone())
@@ -147,6 +171,14 @@ pub(super) fn plan(project: &V, sources: &[V], episode: Option<usize>) -> Plan {
         }
         for (s, scene) in arr(ep, "scenes").iter().enumerate() {
             let leaves = index(scene);
+            let offered = bindings.offer(
+                &mut result,
+                &mut matched,
+                &source_files,
+                scene,
+                &leaves,
+                [e, s],
+            );
             let mut seen = BTreeSet::new();
             let mut duplicates = BTreeSet::new();
             for l in &leaves {
@@ -156,6 +188,9 @@ pub(super) fn plan(project: &V, sources: &[V], episode: Option<usize>) -> Plan {
                 }
             }
             for l in &leaves {
+                if offered.contains(&l.owner_index) {
+                    continue;
+                }
                 let label = format!(
                     "第{}集 / {} / {} / {}",
                     e + 1,

@@ -17,6 +17,16 @@ pub struct Config {
     pub summary_model: String,
     pub rule_fallback: bool,
     pub thinking: bool,
+    pub vision_enabled: bool,
+    pub vision_base: String,
+    pub vision_key: String,
+    pub vision_model: String,
+    pub task_tokens: u64,
+    pub task_cost: f64,
+    pub input_price: f64,
+    pub output_price: f64,
+    pub vision_input_price: f64,
+    pub vision_output_price: f64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -34,6 +44,16 @@ impl Default for Config {
             rule_fallback: true,
             compact: true,
             thinking: true,
+            vision_enabled: false,
+            vision_base: String::new(),
+            vision_key: String::new(),
+            vision_model: String::new(),
+            task_tokens: 0,
+            task_cost: 0.,
+            input_price: 0.,
+            output_price: 0.,
+            vision_input_price: 0.,
+            vision_output_price: 0.,
         }
     }
 }
@@ -111,11 +131,58 @@ impl Config {
         self.key = self.key.trim().into();
         self.model = self.model.trim().into();
         self.endpoint()?;
+        self.vision_base = self.vision_base.trim().trim_end_matches('/').into();
+        self.vision_model = self.vision_model.trim().into();
+        self.vision_key = self.vision_key.trim().into();
+        if self.vision_enabled {
+            self.vision_endpoint()?;
+        }
+        self.validate_budget()?;
         let dir = file.parent().unwrap();
         fs::create_dir_all(dir)?;
         let tmp = tempfile::NamedTempFile::new_in(dir)?;
         fs::write(tmp.path(), protect(&mut serde_json::to_vec(self)?, true)?)?;
         tmp.persist(file)?;
+        Ok(())
+    }
+    pub fn vision_endpoint(&self) -> Result<reqwest::Url> {
+        ensure!(self.vision_enabled, "未启用视觉模型");
+        let model = Self {
+            base: self.vision_base.clone(),
+            model: self.vision_model.clone(),
+            ..Default::default()
+        };
+        let url = model.endpoint()?;
+        ensure!(
+            url.scheme() == "http" || !self.vision_key.is_empty(),
+            "请填写独立视觉 API Key"
+        );
+        Ok(url)
+    }
+    pub fn validate_budget(&self) -> Result<()> {
+        ensure!(
+            [
+                self.task_cost,
+                self.input_price,
+                self.output_price,
+                self.vision_input_price,
+                self.vision_output_price
+            ]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.),
+            "预算和价格必须是非负数"
+        );
+        if self.task_cost > 0. {
+            ensure!(
+                self.input_price > 0. && self.output_price > 0.,
+                "启用费用限制需填写输入、输出单价"
+            );
+            ensure!(
+                !self.vision_enabled
+                    || (self.vision_input_price > 0. && self.vision_output_price > 0.),
+                "请填写独立视觉单价"
+            );
+        }
         Ok(())
     }
     pub fn endpoint(&self) -> Result<reqwest::Url> {

@@ -86,7 +86,40 @@ def mock():
                 return {'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
                                          'function': {'name': name, 'arguments': json.dumps(args)}}]}
 
-            if task == 'qa01-camera':
+            if task == 'ag09-cast':
+                assert {'search_project_assets', 'preview_cast', 'apply_cast'} <= set(tool_names)
+                count = state['ag09_round'] = state.get('ag09_round', 0) + 1
+                if count == 1:
+                    delta = call('search_project_assets', dict(query='纸灯', kind='prop'))
+                elif count == 2:
+                    result = json.loads(last['content'])
+                    assert [entry['id'] for entry in result['items']] == ['lantern']
+                    assert 'private-source.png' not in str(req)
+                    delta = call('search_project_assets', dict(query='林夏 冬装', kind='model'))
+                elif count in (3, 4):
+                    result = json.loads(last['content'])
+                    if count == 3:
+                        model, = result['items']
+                        assert model['template_available'] and model['id'] == 'winter'
+                        state['ag09_preview'] = dict(scene=snapshot['scene']['id'],
+                            revision=snapshot['revision'], catalog_revision=result['catalog_revision'],
+                            cast=[dict(actor=model['actor'], model=model['id'], dialogue=['line'])])
+                        delta = call('preview_cast', dict(state['ag09_preview'], scene='scene_2'))
+                    else:
+                        assert 'error' in result
+                        delta = call('preview_cast', state['ag09_preview'])
+                elif count == 5:
+                    result = json.loads(last['content'])
+                    assert result['cast'][0]['model'] == 'winter'
+                    state['ag09_preview_id'] = result['preview_id']
+                    state['ag09_instance'] = result['cast'][0]['object']
+                    delta = call('apply_cast', dict(preview_id='stale'))
+                else:
+                    assert count == 6 and 'error' in json.loads(last['content'])
+                    delta = call('apply_cast', dict(preview_id=state['ag09_preview_id']))
+                delta['tool_calls'][0]['id'] = f'ag09_{count}'
+                finish = 'tool_calls'
+            elif task == 'qa01-camera':
                 action = dict(id='qa-pan',type='camera_move',category='duration',target='camera',
                               slotIndex=0,slotSpan=1,params=dict(x=3374))
                 payload = dict(scene='short',revision=snapshot['revision'],
@@ -465,6 +498,7 @@ def main():
             env = dict(os.environ, LOCALAPPDATA=tmp, AA_MCP_SELF_TEST='1')
             cfg = {'base': f'http://127.0.0.1:{server.server_port}', 'model': 'local-mock'}
             configure(root, cfg)
+            verify_cast(root, env, state)
             for transport in (Stdio, Http):
                 project = root / f'{transport.__name__}.aaproj'
                 subprocess.run([EXE, 'new', project], env=env, check=True, timeout=10)
@@ -481,6 +515,34 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
+
+
+def verify_cast(root, env, state):
+    path = root / 'ag09.anime'
+    subprocess.run([EXE, 'new', path], env=env, check=True, timeout=10)
+    project = json.loads(path.read_bytes())
+    project['assets']['props'] = [dict(id='lantern', name='纸灯', url='private-source.png')]
+    project['actors'] = [dict(id='hero', name='林夏', characterId='winter')]
+    project['compositeCharacters'] = [dict(id='winter', name='冬装', rootCompositeId='root',
+        objects=[dict(id='root', type='composite', parentId=None)])]
+    episode = project['episodes'][0]
+    episode['scenes'][0]['script'] = [dict(id='line', type='dialogue', text='你好', actions=[])]
+    legacy = project.get('screenplays', {}).get(episode['id'])
+    if legacy is not None:
+        legacy['scenes'] = episode['scenes']
+    path.write_bytes(encode(project))
+    jobs = [dict(scene='scene_1', task='ag09-cast')]
+    call = subprocess.run([EXE, 'agent', path, json.dumps(jobs)], env=env, capture_output=True, timeout=30)
+    assert call.returncode == 0, (call.stderr, state['errors'])
+    saved = json.loads(path.read_bytes())
+    chosen, other = saved['episodes'][0]['scenes']
+    instance = state['ag09_instance']
+    assert chosen['script'][0]['instanceId'] == instance and chosen['script'][0]['actorId'] == 'hero'
+    assert any(o['id'] == instance and o['extraInfo']['modelId'] == 'winter' for o in chosen['setup']['objects'])
+    assert other == episode['scenes'][1]
+    assert saved['actors'] == project['actors'] and saved['compositeCharacters'] == project['compositeCharacters']
+    assert state['ag09_round'] == 6 and not state['errors'], state['errors']
+    print('AG09: local project search, scoped cast preview, stale preview rejection, exact candidate commit')
 
 
 def verify(editor, agent, project, env, cfg, state, test_cli_and_dll):

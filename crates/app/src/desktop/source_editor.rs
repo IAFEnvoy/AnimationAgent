@@ -687,6 +687,11 @@ impl Source {
         self.tabs.push(tab);
         Ok(())
     }
+    pub(super) fn dirty(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.editor.as_ref().is_some_and(|e| e.view().is_dirty()))
+    }
     pub(super) fn block_close(&mut self) -> bool {
         if let Some(i) = self.tabs.iter_mut().position(Tab::block_close) {
             self.selected = Some(i);

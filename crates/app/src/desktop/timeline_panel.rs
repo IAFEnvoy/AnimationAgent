@@ -158,10 +158,13 @@ impl Studio {
         if (resp.clicked() || resp.dragged())
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            if resp.drag_started() && self.scrub.enabled {
-                self.scrub.resume = self.playing.is_some();
-            }
+            let resume = if self.scrub.enabled && resp.dragged() {
+                self.playing_mode().or(self.scrub.resume)
+            } else {
+                None
+            };
             self.stop();
+            self.scrub.resume = resume;
             self.setup = false;
             let mut target = ((pos.x - left) / w).clamp(0., 1.) * total;
             if self.timeline_snap {
@@ -207,7 +210,7 @@ impl Studio {
         .enumerate()
         {
             let d = duration(b);
-            if (resp.clicked() || resp.dragged() || self.playing.is_some())
+            if (resp.clicked() || resp.dragged())
                 && self.time >= start
                 && (self.time < start + d || start + d >= total)
             {
@@ -473,11 +476,23 @@ impl Studio {
         use transport::{Icon, icon};
         ui.scope(|ui| -> Result<()> {
             ui.spacing_mut().item_spacing = vec2(4., 2.);
-            ui.horizontal(|ui| {
+            ui.horizontal(|ui| -> Result<()> {
                 ui.selectable_value(&mut self.timeline_script, false, "时间轴");
                 if !self.timeline_script {
                     ui.checkbox(&mut self.scrub.enabled, "拖动试听")
                         .on_hover_text("拖动播放头试听当前场景，松开停止");
+                    let quick = self.playing_mode() == Some(playback::PreviewMode::Quick);
+                    if ui
+                        .add_enabled(
+                            !self.doc.scene().is_null() && !self.chat.busy(),
+                            e::Button::selectable(quick, "快速预览"),
+                        )
+                        .on_hover_text("从播放头立即开始静音预览，点击同一按钮暂停")
+                        .clicked()
+                    {
+                        self.quick_preview()?;
+                        ui.ctx().request_repaint();
+                    }
                 }
                 if ui
                     .selectable_value(&mut self.timeline_script, true, "剧本工作台")
@@ -494,7 +509,9 @@ impl Studio {
                         self.hide_timeline();
                     }
                 });
-            });
+                Ok(())
+            })
+            .inner?;
             ui.separator();
             if self.chat.busy() {
                 ui.disable();

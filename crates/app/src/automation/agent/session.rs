@@ -16,6 +16,26 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
 }
+impl Input {
+    /// Attach the live project to the first input immediately before batch dispatch, after any
+    /// frame render that consumes `before`. Checkpoints carry the plain scene,
+    /// so the caller supplies the current catalog again on resume.
+    pub fn attach_project_catalog(&mut self, project: &V) {
+        let before = if Self::catalog_envelope(&self.before) {
+            self.before["$agent_scene"].take()
+        } else {
+            self.before.take()
+        };
+        self.before =
+            json!({"$agent_scene":before,"$agent_catalog":mcp::agent_assets::catalog(project)});
+    }
+
+    fn catalog_envelope(value: &V) -> bool {
+        value.get("id").is_none()
+            && value.get("$agent_scene").is_some()
+            && value.get("$agent_catalog").is_some()
+    }
+}
 #[derive(serde::Serialize, Deserialize)]
 pub struct Checkpoint {
     pub round: usize,
@@ -102,7 +122,8 @@ async fn run(
     gates: UnboundedSender<(Event, tokio::sync::oneshot::Sender<()>)>,
     edit: bool,
     interactive: bool,
-) -> Result<Reply> {
+    project_catalog: Option<Arc<V>>,
+) -> Result<(Reply, bool)> {
     let Input {
         before,
         resume,
@@ -110,7 +131,9 @@ async fn run(
         task,
         image,
     } = input;
-    let review = visual_review::enabled(&task, image.as_deref());
+    let catalog = project_catalog;
+    let review = visual_review::enabled(&task, image.as_deref())
+        || (cfg.vision_enabled && task.starts_with("/visual-review\n"));
     let send = |kind: &str, text: &str| {
         let _ = events.send(Event {
             index,
@@ -123,7 +146,7 @@ async fn run(
         tools.push(questions::tool());
         tools.push(json!({"type":"function","function":{"name":"update_plan","description":"复杂任务先列出简短执行步骤，可与读取工具并用。进入下一步时更新 current（从 1 开始），不要写推理过程，不得声称已写入。简单任务跳过。","parameters":{"type":"object","additionalProperties":false,"required":["steps","current"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":60}},"current":{"type":"integer","minimum":1,"maximum":8}}}}}));
     }
-    let view = scene_view::View::new(&before);
+    let mut view = scene_view::View::new(&before, catalog);
     view.configure(&mut tools);
     if review {
         for tool in &mut tools {
@@ -140,9 +163,10 @@ async fn run(
     }
     let mut system = prompt(&cfg.system, edit)?;
     system["content"] = json!(format!(
-        "{}\n{}",
+        "{}\n{}\n{}",
         system["content"].as_str().unwrap(),
-        scene_view::HINT
+        scene_view::HINT,
+        view.hint()
     ));
     let mut preview = resume.as_ref().and_then(|v| v.preview.clone());
     let manual = interactive && task.trim() == "/compact" && resume.is_none();
@@ -181,10 +205,13 @@ async fn run(
     if manual {
         budget.manage(&mut history, true, send).await?;
         send("answer", "上下文检查完成。未改动工程或删除聊天记录。");
-        return Ok(Reply {
-            history,
-            change: None,
-        });
+        return Ok((
+            Reply {
+                history,
+                change: None,
+            },
+            false,
+        ));
     }
     for round in start..=MAX_ROUNDS {
         // A desktop worker may pause here, before another billable round.
@@ -274,10 +301,13 @@ async fn run(
                     .is_some_and(|s| !s.trim().is_empty()),
                 "模型没有返回正文"
             );
-            return Ok(Reply {
-                history,
-                change: None,
-            });
+            return Ok((
+                Reply {
+                    history,
+                    change: None,
+                },
+                false,
+            ));
         }
         for call in &calls {
             let f = &call["function"];
@@ -357,9 +387,13 @@ async fn run(
                         }]
                         .as_array()
                         .map_or(0, Vec::len);
-                        send("tool", &format!("{name} · {count} 条命令通过校验"));
                         change = Some((before.clone(), after));
-                        output["commands"] = json!(count);
+                        if name == "apply_cast" {
+                            send("tool", "apply_cast · 选角通过校验");
+                        } else {
+                            send("tool", &format!("{name} · {count} 条命令通过校验"));
+                            output["commands"] = json!(count);
+                        }
                         output
                     }
                     Err(e) => {
@@ -370,6 +404,7 @@ async fn run(
                                 | "apply_track_edits"
                                 | "apply_video_edits"
                                 | "apply_scene_batch"
+                                | "apply_cast"
                         ) {
                             rejected_write = Some(e.to_string());
                         }
@@ -388,19 +423,20 @@ async fn run(
                 json!({"role":"tool","tool_call_id":call["id"],"content":output.to_string()}),
             );
             if change.is_some() {
-                return Ok(Reply { history, change });
+                return Ok((Reply { history, change }, name == "apply_cast"));
             }
         }
     }
     bail!("已达到 {MAX_ROUNDS} 轮工具调用上限，未提交修改")
 }
 pub(super) async fn batch(
-    inputs: Vec<Input>,
+    mut inputs: Vec<Input>,
     cfg: Config,
     edit: bool,
     interactive: bool,
     sink: &mut crate::bridge::Sink<'_>,
-) -> Result<Vec<Reply>> {
+    mut catalog: Option<Arc<V>>,
+) -> Result<(Vec<Reply>, bool)> {
     ensure!((1..=8).contains(&inputs.len()), "每批 1–8 个任务");
     cfg.endpoint()?;
     let cfg = Arc::new(cfg);
@@ -413,7 +449,17 @@ pub(super) async fn batch(
     let mut tasks = JoinSet::new();
     let mut results = Vec::new();
     let mut ids = HashSet::new();
-    for input in &inputs {
+    // Desktop sends one catalog per batch, shared across the scene workers.
+    for input in &mut inputs {
+        if Input::catalog_envelope(&input.before) {
+            let data = input.before["$agent_catalog"].take();
+            ensure!(
+                catalog.is_none() && data.is_object(),
+                "工程素材目录无效或重复"
+            );
+            catalog = Some(Arc::new(data));
+            input.before = input.before["$agent_scene"].take();
+        }
         ensure!(ids.insert(id(&input.before)?), "同批任务不能重复指定场景");
         ensure!(!input.task.trim().is_empty(), "任务为空");
     }
@@ -427,6 +473,7 @@ pub(super) async fn batch(
             gates.clone(),
             edit,
             interactive,
+            catalog.clone(),
         );
         tasks.spawn(async move { Ok::<_, anyhow::Error>((i, job.await?)) });
     }
@@ -437,6 +484,8 @@ pub(super) async fn batch(
     while !tasks.is_empty() || !rx.is_empty() {
         tokio::select! {
             Some((event,permit))=gates_rx.recv()=>{
+                // Deliver usage from previous rounds before admitting a new request.
+                while let Ok(prior)=rx.try_recv(){sink(1,&serde_json::to_vec(&prior)?)?;}
                 sink(1,&serde_json::to_vec(&event)?)?;
                 let _=permit.send(());
             },
@@ -451,7 +500,7 @@ pub(super) async fn batch(
     }
     if let Some(error) = interrupted {
         // Only interrupted batches need to retain successful siblings. No changes have been committed.
-        for (index, reply) in results {
+        for (index, (reply, _)) in results {
             let event = Event {
                 index,
                 kind: "completed_scene".into(),
@@ -462,7 +511,11 @@ pub(super) async fn batch(
         return Err(error);
     }
     results.sort_by_key(|(i, _)| *i);
-    Ok(results.into_iter().map(|(_, r)| r).collect())
+    let cast = results.iter().any(|(_, (_, cast))| *cast);
+    Ok((
+        results.into_iter().map(|(_, (reply, _))| reply).collect(),
+        cast,
+    ))
 }
 #[test]
 fn mixed_context_cost() {

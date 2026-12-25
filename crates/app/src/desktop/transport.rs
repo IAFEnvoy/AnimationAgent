@@ -1,3 +1,4 @@
+use super::playback::PreviewMode;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -733,23 +734,28 @@ impl Studio {
         self.set_preview_speed(next)
     }
     fn set_preview_speed(&mut self, next: f32) -> Result<()> {
-        let resume = self.playing.is_some();
+        let resume = self.playing_mode();
         let once = self.edit.once.clone();
         self.stop();
         self.player.speed = next;
-        if resume {
-            self.playback()?;
+        if let Some(mode) = resume {
+            self.begin_playback(mode, false)?;
             self.edit.once = once;
         }
         Ok(())
     }
 
-    fn player_toggle_loop(&mut self) {
+    fn player_toggle_loop(&mut self) -> Result<()> {
         if self.tools.range.enabled {
             self.stop();
             self.tools.range.enabled = false;
         }
         self.player.looping = !self.player.looping;
+        if self.playing_mode() == Some(PreviewMode::Audio) && self.edit.once.is_none() {
+            self.stop();
+            self.begin_playback(PreviewMode::Audio, false)?;
+        }
+        Ok(())
     }
 
     fn player_toggle_mute(&mut self) {
@@ -795,7 +801,7 @@ impl Studio {
                 if player_icon(ui, Icon::Repeat, "循环播放本集", self.player.looping, false)
                     .clicked()
                 {
-                    self.player_toggle_loop();
+                    self.player_toggle_loop()?;
                 }
                 if player_icon(
                     ui,
@@ -841,12 +847,17 @@ impl Studio {
         fps: f32,
         last: f32,
     ) -> Result<()> {
-        let playing = self.playing.is_some();
-        let play_icon = if playing { Icon::Pause } else { Icon::Play };
-        let play_label = if playing {
+        let play_icon = if self.preview_active() {
+            Icon::Pause
+        } else {
+            Icon::Play
+        };
+        let play_label = if self.preview_preparing() {
+            "取消预览准备 · Space"
+        } else if self.preview_active() {
             "暂停 · Space"
         } else {
-            "播放 · Space"
+            "从播放头播放本集 · Space"
         };
         match layout.mode {
             PlayerToolbarMode::Wide | PlayerToolbarMode::Compact => {
@@ -943,11 +954,13 @@ impl Studio {
             .show(|ui| -> Result<()> {
                 ui.set_min_width(190.);
                 ui.spacing_mut().item_spacing.y = 4.;
+                self.preview_menu_items(ui)?;
+                ui.separator();
                 match layout.mode {
                     PlayerToolbarMode::Wide => {}
                     PlayerToolbarMode::Compact => {
                         if player_menu_item(ui, "循环播放本集", self.player.looping) {
-                            self.player_toggle_loop();
+                            self.player_toggle_loop()?;
                             ui.close();
                         }
                         ui.separator();
@@ -983,7 +996,7 @@ impl Studio {
                             }
                         }
                         if player_menu_item(ui, "循环播放本集", self.player.looping) {
-                            self.player_toggle_loop();
+                            self.player_toggle_loop()?;
                             ui.close();
                         }
                         if player_menu_item(ui, format!("播放速度：{}×", self.player.speed), false)
@@ -1027,12 +1040,27 @@ impl Studio {
         Ok(())
     }
 
+    fn preview_menu_items(&mut self, ui: &mut Ui) -> Result<()> {
+        let quick = self.playing_mode() == Some(PreviewMode::Quick);
+        if player_menu_item(ui, "快速预览（静音）", quick) {
+            self.quick_preview()?;
+            ui.ctx().request_repaint();
+            ui.close();
+        }
+        if player_menu_item(ui, "从本集开头播放", false) {
+            self.play_episode_from_start()?;
+            ui.close();
+        }
+        Ok(())
+    }
+
     pub(super) fn control_menu(&mut self, ui: &mut Ui) -> Result<()> {
         if self.doc.scene().is_null() {
             ui.disable();
         }
         use super::menu::{check_item, mark};
         super::commands::Command::Play.menu(self, ui)?;
+        self.preview_menu_items(ui)?;
         if ui.button((mark(false), "只播放本场")).clicked() {
             self.play_once(false)?;
             ui.close();
@@ -1050,8 +1078,9 @@ impl Studio {
         ui.menu_button((mark(self.edit.record.is_some()), "动作录制"), |ui| {
             self.record_menu(ui)
         });
-        if ui.button((mark(false), "从头播放")).clicked() {
+        if ui.button((mark(false), "从本场开头连续播放")).clicked() {
             self.player_first_frame();
+            self.tools.range.enabled = false;
             self.playback()?;
             ui.close();
         }
@@ -1136,7 +1165,7 @@ impl Studio {
         ui.separator();
         self.range_menu(ui);
         if super::menu::check_item(ui, "循环播放本集", self.player.looping) {
-            self.player_toggle_loop();
+            self.player_toggle_loop()?;
         }
         if super::menu::check_item(ui, "静音", self.player.muted) {
             self.player_toggle_mute();

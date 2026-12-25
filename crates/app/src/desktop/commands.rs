@@ -504,7 +504,8 @@ fn matches(entry: &Entry, query: &str) -> bool {
 
 impl Studio {
     pub(super) fn can_run_commands(&self) -> bool {
-        self.worker.is_none()
+        self.closing.request.is_none()
+            && self.worker.is_none()
             && self.importing.is_none()
             && self.import_screenplay.is_none()
             && !self.chat.busy()

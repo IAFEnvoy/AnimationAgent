@@ -1,6 +1,11 @@
 use super::*;
 use crate::ai::{Model, resident};
 use serde_json::json;
+use std::{
+    cell::{Cell, RefCell},
+    io::{Seek, SeekFrom},
+    time::{Duration, Instant},
+};
 
 pub(super) struct Rife<'a> {
     model: &'a Model,
@@ -9,37 +14,64 @@ pub(super) struct Rife<'a> {
     progress: &'a dyn Fn(&str),
     size: [u32; 2],
     total: u64,
-    frames: AtomicU64,
+    frames: Cell<u64>,
+    last_update: Cell<Option<Instant>>,
+    input: RefCell<tempfile::NamedTempFile>,
+    output: tempfile::NamedTempFile,
 }
 impl Pipeline for Rife<'_> {
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
     fn advance(&self) {
-        let frame = self.frames.fetch_add(1, Relaxed) + 1;
-        (self.progress)(&format!("RIFE · 输出帧 {frame} / 约 {}", self.total));
+        let frame = self.frames.get() + 1;
+        self.frames.set(frame);
+        let now = Instant::now();
+        if self
+            .last_update
+            .get()
+            .is_none_or(|at| now - at >= Duration::from_millis(250))
+        {
+            self.last_update.set(Some(now));
+            (self.progress)(&format!("RIFE · 输出帧 {frame} / 约 {}", self.total));
+        }
     }
-    fn synthesize(&self, a: &[u8], b: &[u8], out: &mut [u8], phase: u64, span: u64) -> Result<()> {
-        let mut input = tempfile::NamedTempFile::new()?;
-        let output = tempfile::NamedTempFile::new()?;
+    fn prepare_pair(&self, a: &[u8], b: &[u8]) -> Result<()> {
+        let mut input = self.input.borrow_mut();
+        input.as_file_mut().rewind()?;
         for n in self.size {
             input.write_all(&n.to_le_bytes())?;
         }
-        input.write_all(&(phase as f32 / span as f32).to_le_bytes())?;
+        input.write_all(&[0; 4])?;
         input.write_all(a)?;
         input.write_all(b)?;
+        Ok(())
+    }
+    fn synthesize(
+        &self,
+        _a: &[u8],
+        _b: &[u8],
+        out: &mut [u8],
+        phase: u64,
+        span: u64,
+    ) -> Result<()> {
+        let mut input = self.input.borrow_mut();
+        input.as_file_mut().seek(SeekFrom::Start(8))?;
+        input.write_all(&(phase as f32 / span as f32).to_le_bytes())?;
         input.flush()?;
         resident::run(
             self.model,
-            json!({"op":"run","adapter":"rife","path":self.dir,"input":input.path(),"output":output.path()}),
+            json!({"op":"run","adapter":"rife","path":self.dir,"input":input.path(),"output":self.output.path()}),
             self.cancel,
             &|_| {},
         )?;
         ensure!(
-            output.as_file().metadata()?.len() == out.len() as u64,
+            self.output.as_file().metadata()?.len() == out.len() as u64,
             "RIFE 帧长度异常"
         );
-        output.reopen()?.read_exact(out)?;
+        let mut output = self.output.as_file();
+        output.rewind()?;
+        output.read_exact(out)?;
         Ok(())
     }
 }
@@ -76,9 +108,16 @@ pub(in crate::desktop) fn run(
         progress,
         size: info.size,
         total: (info.duration_ms * rate.fps() / 1000.).round() as u64,
-        frames: AtomicU64::new(0),
+        frames: Cell::new(0),
+        last_update: Cell::new(None),
+        input: RefCell::new(tempfile::NamedTempFile::new()?),
+        output: tempfile::NamedTempFile::new()?,
     };
-    export(source, &path, rate, threshold, &job)?;
+    let cuts = export_with_size(source, &path, info.size, rate, threshold, &job)?;
+    progress(&format!(
+        "RIFE · 已输出 {} 帧，保护 {cuts} 处切镜",
+        job.frames.get()
+    ));
     Ok(path)
 }
 #[test]
@@ -99,10 +138,14 @@ fn rife_real() -> Result<()> {
         progress: &|_| {},
         size: [96, 64],
         total: 1,
-        frames: AtomicU64::new(0),
+        frames: Cell::new(0),
+        last_update: Cell::new(None),
+        input: RefCell::new(tempfile::NamedTempFile::new()?),
+        output: tempfile::NamedTempFile::new()?,
     };
     let a = vec![120; 96 * 64 * 3];
     let mut out = vec![0; a.len()];
+    job.prepare_pair(&a, &a)?;
     job.synthesize(&a, &a, &mut out, 1, 2)?;
     assert!(out.iter().map(|x| x.abs_diff(120) as u64).sum::<u64>() < out.len() as u64 * 15);
     let src =

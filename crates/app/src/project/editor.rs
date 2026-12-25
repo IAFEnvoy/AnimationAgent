@@ -150,7 +150,16 @@ pub fn commit(path: &Path, changes: &[(V, V)]) -> Result<()> {
     commit_media(path, changes, None)
 }
 pub fn commit_media(path: &Path, changes: &[(V, V)], root: Option<&Path>) -> Result<()> {
+    commit_checked(path, changes, root, |_| Ok(()))
+}
+pub(crate) fn commit_checked(
+    path: &Path,
+    changes: &[(V, V)],
+    root: Option<&Path>,
+    check: impl FnOnce(&V) -> Result<()>,
+) -> Result<()> {
     transact(path, root, |p| {
+        check(p)?;
         let mut seen = HashSet::new();
         for (before, after) in changes {
             let key = id(before)?;

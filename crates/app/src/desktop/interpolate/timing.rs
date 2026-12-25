@@ -49,10 +49,13 @@ impl Rate {
         Ok(rate)
     }
     pub fn ticks(self) -> (u64, u64) {
-        (
-            self.src.0 as u64 * self.dst.1 as u64,
-            self.dst.0 as u64 * self.src.1 as u64,
-        )
+        let step = u64::from(self.src.0) * u64::from(self.dst.1);
+        let span = u64::from(self.dst.0) * u64::from(self.src.1);
+        let (mut a, mut b) = (step, span);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        (step / a, span / a)
     }
     pub fn fps(self) -> f64 {
         self.dst.0 as f64 / self.dst.1 as f64

@@ -69,7 +69,7 @@ impl Studio {
             || self.setup
             || self.playing.is_some()
         {
-            self.scrub.cancel_preparation();
+            self.stop();
             return;
         }
         if pending.ready.is_none() {
@@ -99,14 +99,20 @@ impl Studio {
         let Some(result) = pending.ready.take() else {
             return;
         };
-        let ep = &self.doc.p["episodes"][self.doc.ep];
-        let base = arr(ep, "scenes")
-            .iter()
-            .take(self.doc.sc)
-            .map(length)
-            .sum::<f32>();
+        let Some(sequence) = &self.scrub.sequence else {
+            return;
+        };
+        let scenes = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
+        if !sequence.matches(scenes, self.doc.sc) {
+            self.stop_changed_preview();
+            return;
+        }
+        let base = sequence.start(self.doc.sc);
         let offset = base + self.time;
-        let bounds = pending.region.map(|(a, b)| (base + a, base + b));
+        let bounds = pending
+            .region
+            .map(|(a, b)| (base + a, base + b))
+            .or_else(|| self.repeat_episode().then(|| (0., sequence.total())));
         self.audio = None;
         self.status = match result {
             Ok(prepared) => match prepared.mix.play(
@@ -196,7 +202,6 @@ impl Studio {
             self.start_prepared_audio();
         } else if cancel || modal.should_close() {
             self.stop();
-            self.scrub.cancel_preparation();
             self.status = "已取消预览准备".into();
         }
         true

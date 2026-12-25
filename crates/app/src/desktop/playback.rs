@@ -1,9 +1,12 @@
 use super::*;
 #[path = "playback/preview_audio.rs"]
 mod preview_audio;
+#[path = "playback/sequence.rs"]
+mod sequence;
 #[path = "export_tools.rs"]
 mod tools;
 use media::{Detection, Encoder, Quality, Speed};
+use sequence::Sequence;
 #[derive(Default)]
 pub(super) struct ExportOptions {
     open: bool,
@@ -24,16 +27,27 @@ impl ExportOptions {
 #[derive(Default)]
 pub(super) struct Scrub {
     pub(super) enabled: bool,
-    pub(super) resume: bool,
+    pub(super) resume: Option<PreviewMode>,
     active: Option<Arc<AtomicU32>>,
     last: Option<Instant>,
     worker: Option<std::thread::JoinHandle<Result<()>>>,
     preparing: Option<preview_audio::Pending>,
+    sequence: Option<Sequence>,
+    mode: PreviewMode,
 }
 impl Scrub {
-    pub(super) fn cancel_preparation(&mut self) {
+    pub(super) fn stop_playback(&mut self) {
         self.preparing = None;
+        self.sequence = None;
+        self.resume = None;
     }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PreviewMode {
+    #[default]
+    Audio,
+    Quick,
 }
 impl Drop for Scrub {
     fn drop(&mut self) {
@@ -464,18 +478,59 @@ impl Studio {
         Ok(true)
     }
     pub(super) fn playback(&mut self) -> Result<()> {
-        if self.playing.is_some() || self.scrub.preparing.is_some() {
-            let preparing = self.scrub.preparing.is_some();
+        if self.preview_active() {
+            let preparing = self.preview_preparing();
             self.stop();
-            self.scrub.cancel_preparation();
-            if preparing {
-                self.status = "已取消预览准备".into();
+            self.status = if preparing {
+                "已取消预览准备"
+            } else {
+                "预览已暂停"
             }
+            .into();
             return Ok(());
         }
-        self.begin_playback(true)
+        self.begin_playback(PreviewMode::Audio, true)
     }
-    fn begin_playback(&mut self, prompt: bool) -> Result<()> {
+
+    pub(super) fn quick_preview(&mut self) -> Result<()> {
+        let was_quick = self.playing_mode() == Some(PreviewMode::Quick);
+        self.stop();
+        if was_quick {
+            self.status = "预览已暂停".into();
+        } else {
+            self.begin_playback(PreviewMode::Quick, false)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn play_episode_from_start(&mut self) -> Result<()> {
+        self.stop();
+        self.tools.range.enabled = false;
+        self.select_playback_scene(0);
+        self.time = 0.;
+        self.begin_playback(PreviewMode::Audio, true)
+    }
+
+    pub(super) fn preview_active(&self) -> bool {
+        self.playing.is_some() || self.preview_preparing()
+    }
+
+    pub(super) fn preview_preparing(&self) -> bool {
+        self.scrub.preparing.is_some()
+    }
+
+    pub(super) fn playing_mode(&self) -> Option<PreviewMode> {
+        self.playing.map(|_| self.scrub.mode)
+    }
+
+    fn repeat_episode(&self) -> bool {
+        self.player.looping && self.edit.once.is_none()
+    }
+
+    pub(super) fn begin_playback(&mut self, mode: PreviewMode, prompt: bool) -> Result<()> {
+        if self.doc.scene().is_null() {
+            return Ok(());
+        }
         self.setup = false;
         self.sync_range();
         let region = self.region();
@@ -489,8 +544,83 @@ impl Studio {
         if let Some(pos) = self.scrub.active.take() {
             pos.store(u32::MAX, Ordering::Relaxed);
         }
-        self.prepare_audio(region, prompt)
+        let scenes = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
+        let sequence = Sequence::new(scenes);
+        let offset = sequence.start(self.doc.sc) + self.time;
+        self.scrub.mode = mode;
+        self.scrub.sequence = Some(sequence);
+        match mode {
+            PreviewMode::Audio => {
+                if let Err(err) = self.prepare_audio(region, prompt) {
+                    self.stop();
+                    return Err(err);
+                }
+            }
+            PreviewMode::Quick => {
+                self.playing = Some((Instant::now(), offset));
+                self.status = "正在快速预览 · 静音".into();
+            }
+        }
+        Ok(())
     }
+
+    fn select_playback_scene(&mut self, scene: usize) {
+        if self.doc.sc == scene {
+            return;
+        }
+        self.doc.select(self.doc.ep, scene);
+        self.tools.reset_scene();
+        self.edit.locked.clear();
+        self.edit.passthrough.clear();
+        self.edit.grouping = false;
+        self.edit.record = None;
+        self.group.clear();
+        self.path_editor = None;
+        self.drag = None;
+        self.confirm = false;
+        self.invalidate_stage();
+    }
+
+    fn update_playback_position(&mut self, elapsed: f32) {
+        let Some(sequence) = &self.scrub.sequence else {
+            return;
+        };
+        let scenes = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
+        if !sequence.matches(scenes, self.doc.sc) {
+            self.stop_changed_preview();
+            return;
+        }
+        if let Some(bounds) = self.region() {
+            self.time = loop_position(elapsed - sequence.start(self.doc.sc), bounds);
+        } else if let Some((scene, time, finished)) =
+            sequence.position(elapsed, self.repeat_episode())
+        {
+            if scene != self.doc.sc && !sequence.matches(scenes, scene) {
+                self.stop_changed_preview();
+                return;
+            }
+            self.select_playback_scene(scene);
+            self.time = time;
+            if finished {
+                self.time = length(self.doc.scene());
+                self.stop();
+                self.status = "预览结束".into();
+            }
+        }
+        let mut end = 0.;
+        let blocks = arr(self.doc.scene(), "script");
+        let block = blocks.iter().position(|block| {
+            end += duration(block);
+            self.time < end
+        });
+        self.doc.block = block.unwrap_or_else(|| blocks.len().saturating_sub(1));
+    }
+
+    fn stop_changed_preview(&mut self) {
+        self.stop();
+        self.status = "场景顺序或时长已更改，请重新预览".into();
+    }
+
     pub(super) fn tick(&mut self, ui: &Ui) -> Result<()> {
         self.export_options.monitor.poll();
         self.tick_preview_audio(ui);
@@ -510,41 +640,23 @@ impl Studio {
                 pos.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             }
             self.scrub.last = None;
-            if std::mem::take(&mut self.scrub.resume)
+            if let Some(mode) = self.scrub.resume.take()
                 && focused
                 && !down
-                && self.playing.is_none()
-                && self.scrub.preparing.is_none()
+                && !self.timeline_script
+                && !self.preview_active()
                 && self.time < length(self.doc.scene())
             {
-                self.playback()?;
+                self.begin_playback(mode, true)?;
             }
         }
         if let Some((start, offset)) = self.playing {
-            let mut t = start.elapsed().as_secs_f32() * 1000. * self.player.speed + offset;
-            let list = arr(&self.doc.p["episodes"][self.doc.ep], "scenes");
-            if let Some(bounds) = self.region() {
-                let base = list.iter().take(self.doc.sc).map(length).sum::<f32>();
-                self.time = loop_position(t - base, bounds);
+            let elapsed = start.elapsed().as_secs_f32() * 1000. * self.player.speed + offset;
+            self.stop_at_boundary();
+            if self.playing.is_some() {
+                self.update_playback_position(elapsed);
             } else {
-                let mut i = 0;
-                while i + 1 < list.len() && t >= length(&list[i]) {
-                    t -= length(&list[i]);
-                    i += 1;
-                }
-                if i != self.doc.sc {
-                    self.doc.select(self.doc.ep, i);
-                }
-                let end = length(self.doc.scene());
-                self.time = t.min(end);
-                if t >= end {
-                    self.stop();
-                    if self.player.looping {
-                        self.doc.select(self.doc.ep, 0);
-                        self.time = 0.;
-                        self.begin_playback(false)?;
-                    }
-                }
+                self.status = "预览结束".into();
             }
             ui.ctx().request_repaint();
         }
@@ -612,4 +724,115 @@ fn loop_stays_in_scene_and_preserves_overshoot() {
     assert_eq!(loop_position(159., bounds), 159.);
     assert_eq!(loop_position(160., bounds), 120.);
     assert_eq!(loop_position(247., bounds), 127.);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn studio() -> Studio {
+        let mut studio = Studio::default();
+        studio.doc.p = json!({"episodes": [
+            {"scenes": [
+                {"id": "a", "script": [{"type": "action", "duration": 100}]},
+                {"id": "b", "script": [
+                    {"type": "action", "duration": 40},
+                    {"type": "action", "duration": 120}
+                ]}
+            ]},
+            {"scenes": [{"id": "other"}]}
+        ]});
+        studio
+    }
+
+    #[test]
+    fn quick_preview_skips_audio_and_moves_scene_and_block_without_editing_project() -> Result<()> {
+        let mut studio = studio();
+        let project = studio.doc.p.clone();
+        studio.time = 50.;
+        studio.zoom = 2.;
+        studio.group.insert("old-selection".into());
+        studio.doc.object = "old-selection".into();
+        studio.quick_preview()?;
+        let clock = studio.playing;
+        assert_eq!(clock.map(|(_, offset)| offset), Some(50.));
+        assert!(studio.audio.is_none());
+        assert!(!studio.preview_preparing());
+
+        studio.update_playback_position(150.);
+        assert_eq!((studio.doc.ep, studio.doc.sc, studio.doc.block), (0, 1, 1));
+        assert_eq!(studio.time, 50.);
+        assert_eq!(studio.playing, clock);
+        assert!(studio.group.is_empty() && studio.doc.object.is_empty());
+        assert_eq!(studio.zoom, 2.);
+
+        studio.update_playback_position(260.);
+        assert!(studio.playing.is_none());
+        assert_eq!((studio.doc.ep, studio.doc.sc), (0, 1));
+        assert_eq!(studio.time, 160.);
+        assert_eq!(studio.doc.p, project);
+        assert!(studio.doc.undo.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn episode_loop_reuses_clock_and_quick_toggle_pauses() -> Result<()> {
+        let mut studio = studio();
+        studio.doc.select(0, 1);
+        studio.player.looping = true;
+        studio.quick_preview()?;
+        let clock = studio.playing;
+        studio.update_playback_position(270.);
+        assert_eq!((studio.doc.sc, studio.time), (0, 10.));
+        assert_eq!(studio.playing, clock);
+        studio.quick_preview()?;
+        assert!(!studio.preview_active());
+        assert_eq!(studio.time, 10.);
+        Ok(())
+    }
+
+    #[test]
+    fn marked_range_takes_precedence_over_episode_loop() -> Result<()> {
+        let mut studio = studio();
+        studio.doc.select(0, 1);
+        studio.sync_range();
+        studio.tools.range.start = Some(1);
+        studio.tools.range.end = Some(2);
+        studio.tools.range.enabled = true;
+        studio.player.looping = true;
+        studio.quick_preview()?;
+        assert_eq!(studio.time, 40.);
+        studio.update_playback_position(227.);
+        assert_eq!((studio.doc.sc, studio.time), (1, 47.));
+        Ok(())
+    }
+
+    #[test]
+    fn once_boundary_stops_before_episode_scene_handoff() -> Result<()> {
+        let mut studio = studio();
+        studio.player.looping = true;
+        studio.quick_preview()?;
+        studio.edit.once = Some(("a".into(), 100.));
+        studio.playing = Some((Instant::now(), 105.));
+        let ctx = e::Context::default();
+        let mut result = Ok(());
+        ctx.run_ui(e::RawInput::default(), |ui| result = studio.tick(ui))
+            .drop_without_applying_deltas();
+        result?;
+        assert!(!studio.preview_active());
+        assert_eq!(studio.doc.sc, 0);
+        assert!(studio.time > 99. && studio.time < 100.);
+        Ok(())
+    }
+
+    #[test]
+    fn playback_stops_when_the_next_scene_no_longer_matches_the_snapshot() -> Result<()> {
+        let mut studio = studio();
+        studio.quick_preview()?;
+        studio.doc.p["episodes"][0]["scenes"][1]["script"][0]["duration"] = json!(20);
+        studio.update_playback_position(150.);
+        assert!(!studio.preview_active());
+        assert_eq!(studio.doc.sc, 0);
+        Ok(())
+    }
 }

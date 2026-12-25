@@ -76,7 +76,11 @@ pub(super) fn recognize(p: Profile, url: String, file: Option<PathBuf>) -> Resul
     Ok(src)
 }
 pub(super) fn local_source(pcm: Vec<f32>, rate: u32, out: V, reference: String) -> Result<Source> {
-    let src = Source {
+    ensure!(
+        rate >= 8000 && !pcm.is_empty() && pcm.len() % 2 == 0,
+        "本地录音格式无效"
+    );
+    let mut src = Source {
         text: if reference.is_empty() {
             st(&out, "text").into()
         } else {
@@ -88,6 +92,11 @@ pub(super) fn local_source(pcm: Vec<f32>, rate: u32, out: V, reference: String) 
         rate,
     };
     ensure!(src.marks.is_array(), "缺少逐字结果");
+    let mut marks: Vec<Mark> =
+        serde_json::from_value(src.marks.clone()).context("逐字时间戳格式错误")?;
+    validate_marks(&marks, src.ms)?;
+    calibrate_local(&mut marks, &envelope(&src.pcm, rate));
+    src.marks = json!(marks);
     split(&src, &src.text)?;
     Ok(src)
 }
@@ -137,36 +146,75 @@ fn estimate(src: &Source, chars: &[char]) -> Result<Vec<Mark>> {
         });
     }
     if src.rate > 0 && !src.pcm.is_empty() {
-        refine(&mut marks, &src.pcm, src.rate);
+        refine(&mut marks, &envelope(&src.pcm, src.rate), 150);
     }
     Ok(marks)
 }
-// Move adjacent boundaries toward low-energy transitions. Never cross a pause
-// or a neighbouring boundary. This is acoustic estimation, not forced ASR.
-fn refine(marks: &mut [Mark], pcm: &[f32], rate: u32) {
-    let frame = (rate as usize / 200).max(1) * 2;
-    let power: Vec<f32> = pcm
-        .chunks(frame)
-        .map(|c| c.iter().map(|v| v * v).sum::<f32>() / c.len() as f32)
-        .collect();
+const ENERGY_MS: u64 = 5;
+
+fn envelope(pcm: &[f32], rate: u32) -> Vec<f32> {
+    let frames = (pcm.len() / 2) as u64;
+    let sample_at = |i: u64| (i * u64::from(rate) / 200).min(frames) as usize * 2;
+    (0..(frames * 200).div_ceil(u64::from(rate)))
+        .map(|i| {
+            let slice = &pcm[sample_at(i)..sample_at(i + 1)];
+            slice.iter().map(|v| v * v).sum::<f32>() / slice.len() as f32
+        })
+        .collect()
+}
+
+// Keep the model's character order and centres when trimming padding into silence.
+fn calibrate_local(marks: &mut [Mark], power: &[f32]) {
+    let quiet = 0.0001_f32.min(power.iter().copied().fold(0.0, f32::max) * 0.0025);
+    let mut pauses = Vec::new();
+    let mut start = None;
+    for (i, p) in power.iter().copied().chain([f32::INFINITY]).enumerate() {
+        let ms = i as u64 * ENERGY_MS;
+        if p < quiet {
+            start.get_or_insert(ms);
+        } else if let Some(from) = start.take()
+            && ms - from >= 100
+        {
+            pauses.push((from, ms));
+        }
+    }
+    let mut first = 0;
+    for mark in &mut *marks {
+        first += pauses[first..].partition_point(|&(_, end)| end <= mark.start_ms);
+        let center = mark.start_ms + (mark.end_ms - mark.start_ms) / 2;
+        for &(start, end) in &pauses[first..] {
+            if start >= mark.end_ms {
+                break;
+            }
+            if start <= mark.start_ms && end <= center && end - mark.start_ms <= 85 {
+                mark.start_ms = end;
+            }
+            if start > center && mark.end_ms <= end && mark.end_ms - start <= 85 {
+                mark.end_ms = start;
+                break;
+            }
+        }
+    }
+    refine(marks, power, 30);
+}
+
+// Move shared boundaries toward low-energy transitions within each pair.
+fn refine(marks: &mut [Mark], power: &[f32], max_radius: u64) {
     for i in 1..marks.len() {
         let at = marks[i].start_ms;
         if marks[i - 1].end_ms != at {
             continue;
         }
-        let radius = ((at - marks[i - 1].start_ms).min(marks[i].end_ms - at) * 2 / 5).min(150);
+        let radius =
+            ((at - marks[i - 1].start_ms).min(marks[i].end_ms - at) * 2 / 5).min(max_radius);
         if radius < 10 {
             continue;
         }
-        let energy = |ms: u64| {
-            power
-                .get((ms * rate as u64 * 2 / 1000 / frame as u64) as usize)
-                .copied()
-                .unwrap_or(1.)
-        };
+        let energy = |ms: u64| power.get((ms / ENERGY_MS) as usize).copied().unwrap_or(1.);
         let baseline = energy(at);
         let mut best = (at, baseline);
-        for t in (at - radius..=at + radius).step_by(5) {
+        let lo = (at - radius).next_multiple_of(ENERGY_MS);
+        for t in (lo..=at + radius).step_by(ENERGY_MS as usize) {
             let cost =
                 energy(t) + baseline * 0.25 * (t.abs_diff(at) as f32 / radius as f32).powi(2);
             if cost < best.1 {
@@ -249,8 +297,11 @@ fn validate(lines: &[Line], ms: u64) -> Result<()> {
         !lines.is_empty() && lines.len() <= 500,
         "请分批导入，最多 500 句"
     );
+    validate_marks(lines.iter().flat_map(|l| &l.marks), ms)
+}
+fn validate_marks<'a>(marks: impl IntoIterator<Item = &'a Mark>, ms: u64) -> Result<()> {
     let mut last = 0;
-    for m in lines.iter().flat_map(|l| &l.marks) {
+    for m in marks {
         ensure!(
             last <= m.start_ms && m.start_ms < m.end_ms && m.end_ms <= ms,
             "「{}」时间重叠、倒序或超出录音",
@@ -644,6 +695,71 @@ mod tests {
         assert_eq!(lines[0].marks.last().unwrap().end_ms, 480);
         assert_eq!(lines[1].text, "OK！");
         assert_eq!(lines[1].marks[0].start_ms, 500);
+        Ok(())
+    }
+
+    #[test]
+    fn local_marks_trim_pause_padding_and_calibrate_a_joined_boundary() -> Result<()> {
+        let rate = 44_100;
+        let mut pcm = vec![0.; rate as usize * 2];
+        let mut set = |a: usize, b: usize, value: f32| {
+            let i = |ms| ms * rate as usize / 1000 * 2;
+            // Speech can be present in only one channel.
+            for frame in pcm[i(a)..i(b)].chunks_exact_mut(2) {
+                frame[1] = value;
+            }
+        };
+        set(150, 395, 0.3);
+        set(395, 405, 0.015);
+        set(405, 560, 0.45);
+        set(730, 890, 0.25);
+        let text = "好好，A。";
+        let out = json!({"characters":[
+            {"text":"好","startMs":100,"endMs":420},
+            {"text":"好","startMs":420,"endMs":610},
+            {"text":"A","startMs":680,"endMs":940}
+        ]});
+        let src = local_source(pcm, rate, out.clone(), text.into())?;
+        let (lines, exact) = split(&src, text)?;
+        assert!(exact);
+        let marks = &lines[0].marks;
+        assert_eq!(marks[0].start_ms, 150);
+        assert!((395..405).contains(&marks[0].end_ms));
+        assert_eq!(marks[1].start_ms, marks[0].end_ms);
+        assert_eq!(marks[1].end_ms, 560);
+        assert_eq!((marks[2].start_ms, marks[2].end_ms), (730, 890));
+
+        let external = Source {
+            marks: out["characters"].clone(),
+            ..src
+        };
+        let (lines, _) = split(&external, text)?;
+        assert_eq!(
+            (lines[0].marks[0].start_ms, lines[0].marks[0].end_ms),
+            (100, 420)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_keeps_model_intervals_inside_long_pauses_if_no_edge_is_near() -> Result<()> {
+        let mut power = vec![0.; 2000];
+        power[1500..].fill(0.2);
+        let mut marks: Vec<_> = (0..100)
+            .map(|i| Mark {
+                text: "哈".into(),
+                start_ms: i * 75,
+                end_ms: i * 75 + 20,
+            })
+            .collect();
+        calibrate_local(&mut marks, &power);
+        validate_marks(&marks, 10_000)?;
+        assert!(
+            marks
+                .iter()
+                .enumerate()
+                .all(|(i, m)| m.start_ms == i as u64 * 75)
+        );
         Ok(())
     }
 

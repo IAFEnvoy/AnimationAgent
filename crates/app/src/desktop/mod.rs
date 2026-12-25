@@ -6,6 +6,7 @@ mod beats;
 mod canvas;
 mod capture_motion;
 mod chat;
+mod closing;
 mod commands;
 mod edit_tools;
 mod import;
@@ -234,6 +235,7 @@ struct Studio {
     video_overlay_draft: Option<V>,
     video_overlay: video_overlay::Preview,
     window_title: String,
+    closing: closing::State,
     palette: commands::Palette,
     inspector_hidden: bool,
     player: transport::PreviewControls,
@@ -295,6 +297,7 @@ impl Studio {
             path
         };
         let doc = Document::open_desktop(path)?;
+        recovery::validate_project_structure(&doc.p).context("工程结构完整性检查失败")?;
         self.chat.init();
         self.install_document(doc);
         Ok(())
@@ -314,6 +317,7 @@ impl Studio {
         self.import_screenplay = None;
         self.import_report = Default::default();
         self.last_change = None;
+        self.closing = Default::default();
         self.doc = doc;
         self.script_search.clear();
         self.layer_filter.clear();
@@ -364,7 +368,7 @@ impl Studio {
         self.invalidate_stage();
     }
     fn stop(&mut self) {
-        self.scrub.cancel_preparation();
+        self.scrub.stop_playback();
         self.edit.once = None;
         self.audio = None;
         self.playing = None;
@@ -751,25 +755,8 @@ impl Studio {
         }
         #[cfg(feature = "smoke-sp04")]
         self.sp04_smoke();
-        self.poll_http(ui);
-        let title = if self.doc.p.is_null() {
-            "AnimationAgent".to_owned()
-        } else {
-            format!(
-                "{}{} — AnimationAgent",
-                st(&self.doc.p["meta"], "name"),
-                if self.doc.dirty() { " *" } else { "" }
-            )
-        };
-        let title = if self.safeguards.safe {
-            format!("[安全启动 · 已停用用户特效] {title}")
-        } else {
-            title
-        };
-        if self.window_title != title {
-            ui.ctx()
-                .send_viewport_cmd(e::ViewportCommand::Title(title.clone()));
-            self.window_title = title;
+        if self.closing.request.is_none() {
+            self.poll_http(ui);
         }
         e::Panel::top("header")
             .exact_size(workspace_layout::TOP_BAR_HEIGHT)
@@ -798,7 +785,6 @@ impl Studio {
         {
             self.edit.record = None;
         }
-        self.stop_at_boundary();
         self.tick(ui)?;
         self.poll_queue(ui);
         self.chat_tick(ui);
@@ -948,9 +934,12 @@ impl Studio {
             }
         }
         if !self.edit.focus {
+            let started = Instant::now();
             self.workspace_ui(ui)?;
+            self.performance.phases.workspace = Some(started.elapsed());
         }
         nodes::display(ui, self.view.as_mut());
+        let started = Instant::now();
         e::CentralPanel::default()
             .frame(appearance::frame(INK, 12, 9))
             .show(ui, |ui| {
@@ -960,10 +949,18 @@ impl Studio {
                 self.canvas(ui, frame.wgpu_render_state().context("无法使用 wgpu")?)
             })
             .inner?;
+        self.performance.phases.stage = Some(started.elapsed());
         if !self.edit.focus {
             self.save_layout(ui);
         }
-        if self.doc.dirty() {
+        if !self.doc.dirty() {
+            self.last_change = None;
+            self.closing.checkpoint = None;
+        } else if self.closing.request.is_none() && !ui.input(|i| i.viewport().close_requested()) {
+            if !self.preferences.auto_write() {
+                self.manual_checkpoint(ui);
+                return Ok(());
+            }
             let timer = self.last_change.get_or_insert_with(Instant::now);
             if ui.input(|i| i.pointer.any_down() || !i.events.is_empty()) {
                 *timer = Instant::now();
@@ -1000,7 +997,12 @@ impl eframe::App for Studio {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        if self.closing.approved {
+            ui.ctx().send_viewport_cmd(e::ViewportCommand::Close);
+            return;
+        }
         let ui_started = Instant::now();
+        self.performance.phases = Default::default();
         self.timings.first_ui();
         if !self.smoke {
             self.safeguards.check_window(ui, frame);
@@ -1201,15 +1203,7 @@ impl eframe::App for Studio {
             }
             ui.ctx().request_repaint();
         }
-        if ui.input(|i| i.viewport().close_requested())
-            && (self.source_editor.block_close()
-                || self.worker.is_some()
-                || self.chat.busy()
-                || self.save_with_recovery().is_err())
-        {
-            ui.ctx().send_viewport_cmd(e::ViewportCommand::CancelClose);
-            self.status = "任务未完成或保存冲突，暂无法关闭".into();
-        }
+        self.close_ui(ui);
     }
 }
 impl Studio {

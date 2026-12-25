@@ -738,6 +738,7 @@ impl Studio {
                 .show(ui.ctx(), |ui| {
                     ui.strong(format!("目标场景：{key}"));
                     if let Some(ms) = order.frame {
+                        ui.label(self.chat.vision_label());
                         ui.colored_label(
                             C::YELLOW,
                             format!("视觉复核：外发 {ms:.0} ms 原图；如有修改，还将发送候选场景与最多 5 帧拼图另行付费复核。需视觉模型。"),

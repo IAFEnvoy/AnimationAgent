@@ -1,5 +1,9 @@
 use super::*;
 
+fn rgb(values: &[u8]) -> Vec<u8> {
+    values.iter().flat_map(|&v| [v; 3]).collect()
+}
+
 #[test]
 fn exact_fractional_rate_and_limits() {
     let rate = Rate::parse("30000/1001", 2).unwrap();
@@ -17,7 +21,15 @@ fn linear_rgb_blend_then_cut_then_tail_hold() {
     let mut out = Vec::new();
     let job = Job::default();
     assert_eq!(
-        interpolate(input, &mut out, 3, Rate::parse("24", 2).unwrap(), 18, &job).unwrap(),
+        interpolate(
+            input,
+            &mut out,
+            [1, 1],
+            Rate::parse("24", 2).unwrap(),
+            18,
+            &job
+        )
+        .unwrap(),
         1
     );
     assert_eq!(
@@ -34,10 +46,18 @@ fn exact_duration_for_all_multipliers() {
     for factor in 2..=4 {
         let rate = Rate::parse("24000/1001", factor).unwrap();
         let mut out = Vec::new();
-        interpolate(&[0u8, 12][..], &mut out, 1, rate, 18, &Job::default()).unwrap();
-        assert_eq!(out.len() as u32 * rate.src.0, 2 * rate.dst.0);
-        assert_eq!(out[1], (12 / factor) as u8);
-        assert!(out[factor as usize..].iter().all(|&v| v == 12));
+        interpolate(
+            &rgb(&[0, 12])[..],
+            &mut out,
+            [1, 1],
+            rate,
+            18,
+            &Job::default(),
+        )
+        .unwrap();
+        assert_eq!(out.len() as u32 / 3 * rate.src.0, 2 * rate.dst.0);
+        assert_eq!(out[3], (12 / factor) as u8);
+        assert!(out[factor as usize * 3..].iter().all(|&v| v == 12));
     }
 }
 
@@ -49,7 +69,7 @@ fn rejects_empty_partial_and_cancelled_streams() {
             interpolate(
                 input,
                 std::io::sink(),
-                3,
+                [1, 1],
                 Rate::parse("24", 2).unwrap(),
                 18,
                 &job
@@ -62,7 +82,7 @@ fn rejects_empty_partial_and_cancelled_streams() {
         interpolate(
             &[1u8, 2, 3][..],
             std::io::sink(),
-            3,
+            [1, 1],
             Rate::parse("24", 2).unwrap(),
             18,
             &job
@@ -120,21 +140,68 @@ fn audio_beyond_last_video_frame_is_not_trimmed() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires configured FFmpeg with libx264 and lavfi"]
+fn long_ffmpeg_export_keeps_video_grid_and_audio_tail() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("long-source.mp4");
+    let dst = dir.path().join("long-output.mp4");
+    let exe = crate::media::video_audio_executable()?;
+    let log = tempfile::tempfile()?;
+    let status = command(&exe, &log)?
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=64x48:rate=2:duration=600",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:sample_rate=16000:duration=601",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ])
+        .arg(&src)
+        .status()?;
+    ensure!(status.success(), "无法生成长视频测试源");
+
+    let job = Job::default();
+    export(&src, &dst, Rate::target("2", "5")?, 18, &job)?;
+    assert_eq!(job.frames.load(Relaxed), 3000);
+    assert_eq!(timing::detect(&dst)?, "5");
+    let mut frames = 0;
+    crate::media::video::audio_window(&exe, &dst, 600_250., Some(250.), |data, _| {
+        frames += data.len() / 2;
+        Ok(())
+    })?;
+    assert!(frames > 0);
+    Ok(())
+}
+
+#[test]
 fn custom_rate_uses_exact_phase_instead_of_rounded_multiplier() -> Result<()> {
     let rate = Rate::target("24", "60")?;
     let mut out = vec![];
     interpolate(
-        &[0u8, 10, 20, 30][..],
+        &rgb(&[0, 10, 20, 30])[..],
         &mut out,
-        1,
+        [1, 1],
         rate,
         18,
         &Job::default(),
     )?;
-    assert_eq!(out, [0, 4, 8, 12, 16, 20, 24, 28, 30, 30]);
+    assert_eq!(out, rgb(&[0, 4, 8, 12, 16, 20, 24, 28, 30, 30]));
     let mut cut = vec![];
-    interpolate(&[0u8, 255][..], &mut cut, 1, rate, 18, &Job::default())?;
-    assert_eq!(cut, [0, 0, 0, 255, 255]);
+    interpolate(
+        &rgb(&[0, 255])[..],
+        &mut cut,
+        [1, 1],
+        rate,
+        18,
+        &Job::default(),
+    )?;
+    assert_eq!(cut, rgb(&[0, 0, 0, 255, 255]));
     assert_eq!(Rate::target("23.976", "59.94")?.fps(), 59.94);
     for bad in ["0", "24", "12", "240.1", "1/0", "60.0.0"] {
         assert!(Rate::target("24", bad).is_err());
@@ -153,14 +220,96 @@ fn fractional_conversion_drift_is_at_most_half_a_frame() -> Result<()> {
         let rate = Rate::target(source, target)?;
         for count in [1, 2, 7, 111, 24000] {
             let job = Job::default();
-            interpolate(&vec![0u8; count][..], std::io::sink(), 1, rate, 18, &job)?;
+            interpolate(
+                std::io::repeat(0).take(count * 3),
+                std::io::sink(),
+                [1, 1],
+                rate,
+                18,
+                &job,
+            )?;
             let (step, span) = rate.ticks();
-            assert_eq!(
-                job.frames.load(Relaxed),
-                (count as u64 * span + step / 2) / step
-            );
+            assert_eq!(job.frames.load(Relaxed), (count * span + step / 2) / step);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn scene_detection_handles_dim_cuts_and_fast_motion() {
+    let cols = CUT_GRID;
+    let dark = vec![[18; 3]; cols * cols];
+    let brighter = vec![[38; 3]; dark.len()];
+    assert!(is_cut(&dark, &brighter, cols, 18));
+    assert!(!is_cut(&dark, &brighter, cols, 100));
+    let mut left = dark.clone();
+    let mut right = dark.clone();
+    for row in 0..cols {
+        left[row * cols..row * cols + 7].fill([240; 3]);
+        right[row * cols + 25..(row + 1) * cols].fill([240; 3]);
+    }
+    assert!(!is_cut(&left, &right, cols, 18));
+    let texture: Vec<_> = (0..cols * cols)
+        .map(|i| {
+            [if (i / cols + i % cols) % 2 == 0 {
+                20
+            } else {
+                200
+            }; 3]
+        })
+        .collect();
+    for (from, to) in texture.chunks_exact(cols).zip(right.chunks_exact_mut(cols)) {
+        to[1..].copy_from_slice(&from[..cols - 1]);
+    }
+    assert!(!is_cut(&texture, &right, cols, 18));
+}
+
+#[test]
+fn long_stream_keeps_exact_duration_and_only_prepares_changed_pairs() -> Result<()> {
+    struct CountingPipeline {
+        job: Job,
+        pairs: std::cell::Cell<u64>,
+    }
+    impl Pipeline for CountingPipeline {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn advance(&self) {
+            self.job.advance();
+        }
+        fn prepare_pair(&self, _: &[u8], _: &[u8]) -> Result<()> {
+            self.pairs.set(self.pairs.get() + 1);
+            Ok(())
+        }
+        fn synthesize(
+            &self,
+            a: &[u8],
+            b: &[u8],
+            out: &mut [u8],
+            phase: u64,
+            span: u64,
+        ) -> Result<()> {
+            self.job.synthesize(a, b, out, phase, span)
+        }
+    }
+    let job = CountingPipeline {
+        job: Job::default(),
+        pairs: Default::default(),
+    };
+    let count = 86_400;
+    let rate = Rate::target("24000/1001", "60")?;
+    let end = rgb(&[8, 240]);
+    let input = std::io::repeat(0)
+        .take((count - 2) * 3)
+        .chain(end.as_slice());
+    let cuts = interpolate(input, std::io::sink(), [1, 1], rate, 18, &job)?;
+    let (step, span) = rate.ticks();
+    assert_eq!(
+        job.job.frames.load(Relaxed),
+        (count * span + step / 2) / step
+    );
+    assert_eq!(job.pairs.get(), 1);
+    assert_eq!(cuts, 1);
     Ok(())
 }
 

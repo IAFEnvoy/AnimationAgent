@@ -168,6 +168,16 @@ enum Loaded {
     Extracted(PathBuf),
     Document(Box<Document>),
 }
+
+pub(super) fn open_checked(path: &Path) -> Result<Document> {
+    (|| -> Result<Document> {
+        let doc = Document::open_desktop(path)?;
+        recovery::validate_project_structure(&doc.p).context("工程结构完整性检查失败")?;
+        Ok(doc)
+    })()
+    .with_context(|| format!("无法打开工程：{}", path.display()))
+}
+
 // Only one owned job at a time; a retry cannot receive an earlier attempt's result.
 pub(super) struct Startup {
     path: Option<PathBuf>,
@@ -235,10 +245,7 @@ impl Startup {
             } else {
                 timings.mark("document_start");
                 self.launch(Phase::Open, move || {
-                    Ok(Loaded::Document(Box::new(
-                        Document::open_desktop(&path)
-                            .with_context(|| format!("无法打开工程：{}", path.display()))?,
-                    )))
+                    open_checked(&path).map(|doc| Loaded::Document(Box::new(doc)))
                 })?;
             }
         } else {
@@ -411,6 +418,24 @@ mod tests {
                 .to_string(),
             "original"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_rejects_duplicate_episode_ids_in_readable_legacy_project() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("duplicate.anime");
+        let project = json!({"meta":{"version":"2.0.0"},"episodes":[
+            {"id":"same","scenes":[]}, {"id":"same","scenes":[]}
+        ]});
+        let bytes = serde_json::to_vec(&project)?;
+        std::fs::write(&path, &bytes)?;
+        let mut app = Studio::default();
+        let mut boot = Startup::new(Some(path.clone()));
+        let err = drive(&mut boot, &mut app).unwrap_err();
+        assert!(format!("{err:#}").contains("分集 ID 重复"));
+        assert!(app.doc.p.is_null());
+        assert_eq!(std::fs::read(&path)?, bytes);
         Ok(())
     }
 

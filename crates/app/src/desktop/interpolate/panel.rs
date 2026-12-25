@@ -50,7 +50,15 @@ impl Sample {
         let next = read_frame(&mut pipe, &mut b)?;
         ensure!(child.0.wait()?.success(), "预览解码失败");
         ensure!(next || 2 * (span - phase) >= step, "该帧超出输出时长");
-        let cut = next && is_cut(&a, &b, self.threshold);
+        let cut = if next {
+            let size = [w as usize, h as usize];
+            let (mut left, mut right) = (Vec::new(), Vec::new());
+            scene_sample(&a, size, &mut left);
+            scene_sample(&b, size, &mut right);
+            is_cut(&left, &right, size[0].min(CUT_GRID), self.threshold)
+        } else {
+            false
+        };
         let mut mixed = a.clone();
         let label = if !next {
             "尾帧保持"

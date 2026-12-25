@@ -72,7 +72,7 @@
 | --- | --- | --- | --- | --- | --- |
 | PR01 | 新建、打开、保存、关闭 | 已实现 | 首次保存后重开，名称和场景仍在 | `components/TopMenuBar.vue` | [panels](../crates/app/src/desktop/panels.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
 | PR02 | 工程名、分辨率和帧率 | 已实现 | 修改设置后核对导出尺寸和帧率 | `components/ProjectSettingsModal.vue` | [object](../crates/app/src/desktop/inspector/object.rs) |
-| PR03 | 空闲自动保存与退出保护 | 已实现 | 空闲约450毫秒写盘，写入失败时阻止关闭 | `composables/useAutoSave.ts` | [desktop](../crates/app/src/desktop/mod.rs) |
+| PR03 | 空闲自动保存与退出保护 | 已实现 | 默认保留恢复快照，可选空闲写回；标题星号，关闭前确认，保存失败不退出 | `composables/useAutoSave.ts` | [desktop](../crates/app/src/desktop/mod.rs) |
 | PR04 | 工程目录入口与文件选择 | 已实现 | 工程面板扫描目录并选择候选工程；欢迎页仍只选文件。 | `views/ProjectHomePage.vue` | [desktop](../crates/app/src/desktop/mod.rs) |
 | PR05 | 工程内文件树与缩略图浏览 | 已实现 | 文件树、媒体筛选、图片缩略图，音视频不生成缩略图。 | `components/FileBrowserDialog.vue` | [desktop](../crates/app/src/desktop/mod.rs) |
 | PR06 | 分集管理 | 已实现 | 分集切换、改名、删除确认及保护。 | `views/ProjectHomePage.vue` | [panels](../crates/app/src/desktop/panels.rs) |

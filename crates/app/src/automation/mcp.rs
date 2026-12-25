@@ -1,3 +1,4 @@
+pub(crate) mod agent_assets;
 pub(crate) mod final_cut;
 mod personal;
 mod production;
@@ -96,6 +97,15 @@ pub fn snapshot(s: &V) -> V {
 pub enum Outcome {
     Read(V),
     Write(V),
+}
+
+// Use the same validation and casting implementation as the editor MCP, on
+// a detached project containing exactly the Agent's current scene.
+fn cast_agent_model(draft: &mut V, scene: &str, actor: &str, model: &str, parts: &V) -> Result<V> {
+    let before = crate::editor::scene(draft, scene)?;
+    let args = json!({"op":"cast","scene":scene,"actor":actor,"model":model,
+        "part_map":parts,"revision":tracks::project_revision(draft),"scene_revision":version(before)});
+    tracks::project_write(draft, "apply_character_model", &args)?.context("选角工具不可用")
 }
 pub fn scoped(s: &V, name: &str, args: &V) -> Result<Outcome> {
     match name {

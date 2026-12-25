@@ -338,12 +338,10 @@ impl Studio {
             "关闭工程并返回欢迎页",
             "",
         ) {
-            self.doc.save()?;
-            self.install_document(Document::default());
-            self.status = "已关闭工程".into();
+            self.closing.request = Some(closing::Target::Project);
         }
         if action(ui, self.can_run_commands(), "退出", "") {
-            ui.ctx().send_viewport_cmd(e::ViewportCommand::Close);
+            self.closing.request = Some(closing::Target::Exit);
         }
         Ok(())
     }
@@ -530,6 +528,9 @@ impl Studio {
             Command::Help.menu(self, ui)?;
             self.palette_button(ui, true);
             ui.separator();
+            if aligned_action(ui, "性能诊断与视频代理缓存…") {
+                self.performance.open();
+            }
             if aligned_action(ui, "打开 Markdown 文档…")
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("Markdown", &["md", "markdown"])

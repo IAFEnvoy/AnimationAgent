@@ -8,6 +8,7 @@ pub(super) enum Page {
     General,
     Appearance,
     Storage,
+    Backup,
     Agent,
     Models,
     Runtime,
@@ -22,6 +23,8 @@ pub(super) struct Preferences {
     collapsed: [bool; 3],
     options: Option<interface::Options>,
     warning: String,
+    backup_draft: Option<recovery::Policy>,
+    backup_status: String,
 }
 impl Preferences {
     pub(super) fn open(&mut self, page: Page) {
@@ -37,6 +40,7 @@ impl Page {
             Self::General => "常规",
             Self::Appearance => "外观",
             Self::Storage => "性能与存储",
+            Self::Backup => "备份与恢复",
             Self::Agent => "AI 助手",
             Self::Keys => "键盘快捷键",
             Self::Models => "本地模型",
@@ -46,7 +50,7 @@ impl Page {
     }
     fn group(self) -> (usize, &'static str) {
         match self {
-            Self::General | Self::Appearance | Self::Storage => (0, "应用程序"),
+            Self::General | Self::Appearance | Self::Storage | Self::Backup => (0, "应用程序"),
             Self::Keys | Self::Agent => (1, "操作与助手"),
             _ => (2, "模型与服务"),
         }
@@ -57,6 +61,7 @@ impl Page {
                 return (0..2).any(|i| self.section(filter, i));
             }
             Self::Agent => "agent 对话 密钥",
+            Self::Backup => "自动保存 待恢复 检查点 快照 空间 上限 保存前 版本 完整性 校验",
             Self::Keys => "快捷键 keymap 导入 导出 恢复默认 组合键",
             Self::Models => "下载 配音 转写 抠图",
             Self::Runtime => "runtime cpu",
@@ -68,9 +73,7 @@ impl Page {
         self.matches_text(
             filter,
             match (self, index) {
-                (Self::Storage, 0) => {
-                    "自动保存间隔 空闲延迟 保留数 版本 快照 恢复中心 备份 autosave"
-                }
+                (Self::Storage, 0) => "自动保存间隔 空闲延迟 保留数 版本 恢复中心 autosave",
                 (Self::Storage, 1) => "性能诊断 视频代理缓存 内存 帧耗时",
                 (Self::General, 0) => "通知记录 错误提示 报错 趣味图标",
                 (Self::General, 1) => "悬停提示 显示延迟 鼠标静止",
@@ -107,6 +110,7 @@ impl Preferences {
                     Page::General,
                     Page::Appearance,
                     Page::Storage,
+                    Page::Backup,
                     Page::Keys,
                     Page::Agent,
                     Page::Models,
@@ -306,6 +310,7 @@ impl Studio {
                                 close |= !self.chat.settings_open();
                             }
                             Page::Keys => self.keymap.editor(ui, &mut self.preferences.query, h),
+                            Page::Backup => self.backup_preferences(ui, h, &mut close),
                             Page::General | Page::Appearance | Page::Storage => {
                                 self.interface_page(ui, page, h, &mut close)
                             }
@@ -320,10 +325,53 @@ impl Studio {
             self.keymap.cancel();
             self.chat.cancel_settings();
             self.preferences.page = None;
+            self.preferences.backup_draft = None;
+            self.preferences.backup_status.clear();
         } else {
             self.preferences.page = Some(page);
         }
         true
+    }
+
+    fn backup_preferences(&mut self, ui: &mut Ui, height: f32, close: &mut bool) {
+        let applied = self.recovery.backup_policy();
+        let draft = self.preferences.backup_draft.get_or_insert(applied);
+        e::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("连续编辑时的待恢复检查点间隔");
+                ui.add(e::DragValue::new(&mut draft.checkpoint_secs).range(1..=60).suffix(" 秒"));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("保存前备份");
+                for (secs, label) in [(0, "关闭"), (30, "30 秒"), (180, "3 分钟"), (600, "10 分钟")] {
+                    ui.selectable_value(&mut draft.before_save_secs, secs, label);
+                }
+            });
+            ui.weak("保存前备份保留原磁盘版本。Agent 和 MCP 写入前仍会备份。");
+            ui.horizontal_wrapped(|ui| {
+                ui.label("全部工程自动快照空间上限");
+                ui.add(e::DragValue::new(&mut draft.history_mib).range(64..=16384).suffix(" MiB"));
+            });
+            ui.weak("应用后，超限时从最旧的保存前和保存时版本开始清理。待恢复、手动及接管前快照独立保留。");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("应用并清理超限版本").clicked() {
+                    self.preferences.backup_status = match self.recovery.apply_backup_policy(*draft) {
+                        Ok(()) => "备份策略已保存".into(),
+                        Err(err) => format!("{err:#}"),
+                    };
+                }
+                if ui.button("恢复默认值").clicked() {
+                    *draft = recovery::Policy::default();
+                }
+                if ui.button("打开恢复中心…").clicked() {
+                    self.notices.recovery_requested = true;
+                    *close = true;
+                }
+            });
+            if !self.preferences.backup_status.is_empty() {
+                ui.label(&self.preferences.backup_status);
+            }
+        });
     }
 }
 
@@ -336,6 +384,7 @@ mod tests {
         assert!(Page::Runtime.matches("模型与服务"));
         assert!(Page::General.matches("通知"));
         assert!(Page::Storage.matches("自动保存 保留数"));
+        assert!(Page::Backup.matches("快照 空间"));
         assert!(Page::Appearance.matches("外观 DPI"));
         assert!(!Page::Appearance.section("缩放", 1));
         assert!(Page::Keys.matches("快捷键 导入"));

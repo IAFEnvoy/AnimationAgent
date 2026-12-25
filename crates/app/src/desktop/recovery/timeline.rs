@@ -9,6 +9,10 @@ pub(super) enum Kind {
     Manual,
 }
 impl Kind {
+    pub(super) fn automatic_history(self) -> bool {
+        matches!(self, Self::Saved | Self::Before)
+    }
+
     pub(super) fn extension(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -67,8 +71,13 @@ pub(super) fn record(dir: &Path, source: &Path, data: &V, kind: Kind, title: &st
         source.is_absolute() && data["episodes"].is_array(),
         "请先打开有效工程"
     );
+    let _lock = policy::lock_history(dir)?;
     let file = persist(dir, None, source, data, kind, title)?;
-    trim(&file, source, kind)
+    trim(&file, source, kind)?;
+    if kind.automatic_history() {
+        policy::trim_history(dir, Policy::load(dir)?.history_bytes(), Some(&file))?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -85,11 +94,13 @@ impl Center {
     // doc.p already contains the edits. Capture the disk version before the
     // first overwrite, then space out baselines during continuous editing.
     pub(super) fn before_save(&mut self, doc: &Document) -> Result<()> {
-        if !doc.dirty()
+        let seconds = self.backup_policy().before_save_secs;
+        if seconds == 0
+            || !doc.dirty()
             || doc.import_only
             || !doc.path.is_absolute()
             || self.timeline.last.as_ref().is_some_and(|(path, t)| {
-                path == &doc.path && t.elapsed() < Duration::from_secs(180)
+                path == &doc.path && t.elapsed() < Duration::from_secs(seconds)
             })
         {
             return Ok(());
@@ -119,6 +130,7 @@ impl Center {
             return;
         }
         self.message = match directory().and_then(|dir| {
+            validate_project_structure(&doc.p)?;
             if !self.timeline.replace {
                 let count = scan(&dir)?
                     .into_iter()
@@ -172,7 +184,7 @@ mod tests {
         record(
             &dir,
             &source,
-            &json!({"episodes":[]}),
+            &json!({"meta":{"version":"1.0.0"},"episodes":[]}),
             Kind::Manual,
             "draft-A",
         )?;
@@ -187,7 +199,10 @@ mod tests {
         assert!(restore(&row.file).is_err());
         fs::write(&row.file, &bytes[..bytes.len() - 1])?;
         assert!(restore(&row.file).is_err());
-        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        let files = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|item| item.path()))
+            .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
+        assert_eq!(files, [row.file, dir.join("history.lock")].into());
         Ok(())
     }
 
@@ -269,6 +284,28 @@ mod tests {
         assert_eq!(Document::open(&before)?.p["meta"]["name"], old);
         assert_eq!(Document::open(&manual)?.p["meta"]["name"], "未保存版本");
         assert_eq!(fs::read(source)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn pre_save_policy_can_disable_periodic_baseline() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("original.aaproj");
+        create(&source)?;
+        let mut doc = Document::open(&source)?;
+        doc.p["meta"]["name"] = json!("dirty");
+        assert!(doc.dirty());
+        let mut center = Center {
+            policy: Some(Policy {
+                before_save_secs: 0,
+                ..Policy::default()
+            }),
+            ..Center::default()
+        };
+        center.before_save(&doc)?;
+        assert!(center.timeline.last.is_none());
+        record_disk(temp.path(), &doc, "Agent")?;
+        assert_eq!(scan(temp.path())?[0].title, "Agent");
         Ok(())
     }
 }
