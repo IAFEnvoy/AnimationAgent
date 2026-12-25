@@ -268,6 +268,25 @@ fn green_rect() -> V {
 }
 
 #[test]
+fn vector_only_precomp_shadow_scales_in_local_space() -> Result<()> {
+    let mut anim = animation("", "a.png");
+    anim["assets"] = json!([{"id":"vector","layers":[green_rect()]}]);
+    anim["layers"] = json!([{"ty":0,"ind":1,"refId":"vector","w":4,"h":4,
+        "ks":{"s":{"a":0,"k":[200,100]},"o":{"a":0,"k":50}},
+        "ef":[{"ty":25,"ef":[{"v":{"k":[1,0,0]}},{"v":{"k":255}},
+            {"v":{"k":90}},{"v":{"k":1}},{"v":{"k":0}}]}]}]);
+    let frames = composite_frames(&anim)?;
+    let green = frames[0][(1, 2)];
+    assert_eq!(&green.0[..3], &[0, 255, 0]);
+    assert!((126..=129).contains(&green[3]));
+    let shadow = frames[0][(5, 2)];
+    assert_eq!(&shadow.0[..3], &[255, 0, 0]);
+    assert!(shadow[3] > 80);
+    assert_eq!(frames[0][(7, 2)][3], 0);
+    Ok(())
+}
+
+#[test]
 fn mixed_track_mattes_in_both_directions_and_luma() -> Result<()> {
     let mut anim = animation("", "a.png");
     let mut image = anim["layers"][0].take();

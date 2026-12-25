@@ -133,3 +133,27 @@ fn a_restored_source_and_a_candidate_claimed_after_preview_are_not_rewritten() -
     assert_eq!(fs::read(path)?, fs::read(restored)?);
     Ok(())
 }
+
+#[test]
+fn matches_legacy_separators_and_protects_implicit_audio_companions() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    write(root, "new/right/face.png")?;
+    write(root, "new/wrong/face.png")?;
+    write(root, "new/line.wav")?;
+    write(root, "new/line.timing.json")?;
+    let project = json!({"a":{"url":r"old\right\face.png"},"b":{"audioPath":"new/line.wav"},"c":{"timingAudioPath":"old/line.timing.json"}});
+    let plan = Plan::build(&project, root, &root.join("new"))?;
+    assert!(
+        plan.rows.iter().any(
+            |row| matches!(&row.matched, Match::Ready(file) if file.url == "new/right/face.png")
+        )
+    );
+    assert!(
+        plan.rows
+            .iter()
+            .any(|row| row.problem.raw == "old/line.timing.json"
+                && matches!(row.matched, Match::Conflict(_)))
+    );
+    Ok(())
+}

@@ -248,6 +248,34 @@ pub(crate) fn commit_project(
     }
     output.context("工程修改未完成")
 }
+pub(crate) fn candidate_sheet(mut project: V, root: &Path, after: &V) -> Result<String> {
+    let key = id(after)?;
+    let mut replaced = false;
+    for ep in project["episodes"].as_array_mut().context("缺少剧集")? {
+        if let Some(s) = ep["scenes"]
+            .as_array_mut()
+            .and_then(|scenes| scenes.iter_mut().find(|s| s["id"] == key))
+        {
+            *s = after.clone();
+            replaced = true;
+            break;
+        }
+    }
+    ensure!(replaced, "候选场景不存在");
+    let duration = crate::timeline::length(after);
+    let end = (duration - 1.).max(0.);
+    let times = if end > 5. {
+        vec![0., end * 0.25, end * 0.5, end * 0.75, end]
+    } else {
+        vec![0.]
+    };
+    let args = json!({"scene":key,"revision":version(after),"mode":"performance","times_ms":times});
+    let output = feedback::render(&project, root, "render_scene_contact_sheet", &args)?;
+    Ok(output["frame_image"]["data"]
+        .as_str()
+        .context("未生成复核画面")?
+        .to_owned())
+}
 pub(crate) fn agent_frame(
     project: &V,
     root: &Path,

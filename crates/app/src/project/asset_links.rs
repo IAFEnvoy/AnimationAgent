@@ -1,11 +1,13 @@
 //! Explicit media references and read-only relocation planning.
+pub(crate) mod organization;
+
 use anyhow::{Context, Result, ensure};
 use serde_json::Value as V;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -84,6 +86,11 @@ fn inventory(project: &V, root: &Path) -> (Vec<Problem>, BTreeSet<PathBuf>) {
     let mut problems = Vec::new();
     let mut occupied = BTreeSet::new();
     for (raw, locations) in refs {
+        if let Some(sidecar) = super::package::side(&raw)
+            && let FileState::Present(path) = file_state(root, &sidecar)
+        {
+            occupied.insert(path);
+        }
         let missing = match file_state(root, &raw) {
             FileState::Present(path) => {
                 occupied.insert(path);
@@ -177,6 +184,8 @@ fn indexed_files(
     let mut dirs = vec![directory.to_owned()];
     let mut count = 0;
     while let Some(dir) = dirs.pop() {
+        let meta = fs::symlink_metadata(&dir)?;
+        ensure!(meta.is_dir() && !is_reparse_point(&meta), "扫描目录已变更");
         let dir = dir.canonicalize()?;
         ensure!(dir.starts_with(directory), "子目录已移出所选扫描目录");
         for entry in fs::read_dir(dir)? {
@@ -209,20 +218,16 @@ fn indexed_files(
     Ok(found)
 }
 
-fn name(raw: &str) -> Option<String> {
-    Path::new(raw).file_name()?.to_str().map(str::to_lowercase)
+fn path_tail(path: &str) -> impl Iterator<Item = String> + '_ {
+    path.rsplit(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != ".")
+        .take_while(|part| *part != ".." && !part.ends_with(':'))
+        .map(str::to_lowercase)
 }
 
 fn suffix_score(raw: &str, candidate: &Path) -> usize {
-    let tail = |part| match part {
-        Component::Normal(s) => Some(s.to_string_lossy().to_lowercase()),
-        _ => None,
-    };
-    Path::new(raw)
-        .components()
-        .rev()
-        .map_while(tail)
-        .zip(candidate.components().rev().map_while(tail))
+    path_tail(raw)
+        .zip(path_tail(&candidate.to_string_lossy()))
         .take_while(|(a, b)| a == b)
         .count()
 }
@@ -236,7 +241,7 @@ impl Plan {
         let names: BTreeSet<_> = problems
             .iter()
             .filter(|p| p.missing)
-            .filter_map(|p| name(&p.raw))
+            .filter_map(|p| path_tail(&p.raw).next())
             .collect();
         let files = if names.is_empty() {
             BTreeMap::new()
@@ -250,7 +255,7 @@ impl Plan {
                 let mut best = Vec::new();
                 let mut score = 0;
                 if problem.missing
-                    && let Some(paths) = name(&problem.raw).and_then(|n| files.get(&n))
+                    && let Some(paths) = path_tail(&problem.raw).next().and_then(|n| files.get(&n))
                 {
                     for path in paths {
                         let current = suffix_score(&problem.raw, path);

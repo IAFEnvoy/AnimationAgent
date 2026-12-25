@@ -1,4 +1,6 @@
 use super::*;
+mod resources;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tool {
     Assets,
@@ -43,7 +45,13 @@ impl Studio {
                     ui.disable();
                 }
                 match tool {
-                    Tool::Assets => self.manager.show(ui, &mut self.doc),
+                    Tool::Assets => {
+                        if resources::tab(ui) {
+                            resources::show(ui, &mut self.doc);
+                        } else {
+                            self.manager.show(ui, &mut self.doc);
+                        }
+                    }
                     Tool::Record => self.motion_capture.show(ui, &mut self.doc),
                     Tool::Camera => speaker_camera::show(ui, &mut self.doc),
                     Tool::Beats => beats::show(ui, &mut self.doc),

@@ -1,5 +1,6 @@
-//! Restricted bitmap timeline reader. No AVM, external references or script execution.
+//! Bitmap display lists and alpha clip depths. No script execution.
 use super::*;
+mod display;
 fn word(b: &[u8]) -> Result<u16> {
     Ok(u16::from_le_bytes(
         b.get(..2).context("截断 SWF")?.try_into()?,
@@ -33,21 +34,13 @@ impl Batch {
         r = &r[4..];
         let mut pictures = HashMap::new();
         let mut shapes = HashMap::new();
-        let mut current = None;
-        let mut shown = 0;
+        let mut timeline = display::Timeline::default();
+        let mut sprites = HashMap::new();
+        let mut sprite_work = 0;
         let (mut backgrounds, mut labels) = (0usize, 0usize);
-        let mut frames = Vec::<Frame>::new();
         while !r.is_empty() {
-            let head = word(r)?;
-            r = &r[2..];
-            let mut l = (head & 63) as usize;
-            if l == 63 {
-                l = long(r)?;
-                r = &r[4..];
-            }
-            let t = r.get(..l).context("截断的 SWF 标签")?;
-            r = &r[l..];
-            match head >> 6 {
+            let (tag, t) = display::tag(&mut r)?;
+            match tag {
                 0 => break,
                 9 => backgrounds += 1,
                 43 => labels += 1,
@@ -58,7 +51,7 @@ impl Batch {
                     let w = u32::from(word(&t[3..])?);
                     let h = u32::from(word(&t[5..])?);
                     let mut data = inflate(&t[7..], size(w, h)? * 4)?;
-                    if head >> 6 == 20 {
+                    if tag == 20 {
                         for px in data.chunks_exact_mut(4) {
                             px[0] = 255;
                         }
@@ -67,7 +60,7 @@ impl Batch {
                 }
                 21 | 35 => {
                     let id = word(t)?;
-                    let (jpeg, alpha) = if head >> 6 == 35 {
+                    let (jpeg, alpha) = if tag == 35 {
                         let off = long(&t[2..])? + 6;
                         (t.get(6..off).context("JPEG3 偏移无效")?, Some(&t[off..]))
                     } else {
@@ -98,54 +91,37 @@ impl Batch {
                     };
                     shapes.insert(id, image);
                 }
-                26 => {
-                    ensure!(
-                        t.len() >= 5 && matches!(t[0], 2 | 3 | 6 | 7),
-                        "不支持复杂放置"
-                    );
-                    let depth = word(&t[1..])?;
-                    let id = word(&t[3..])?;
-                    ensure!(
-                        current.is_none_or(|(d, _)| d == depth) && (t[0] & 4 == 0 || t[5..] == [0]),
-                        "只支持单层原位切换"
-                    );
-                    current = Some((depth, id));
+                39 => {
+                    let id = word(t)?;
+                    ensure!(sprites.len() < 256, "SWF 精灵数超限");
+                    let (sprite, notes) = display::Timeline::sprite(&t[2..])?;
+                    sprite_work += sprite.frames.len() + sprite.entries;
+                    ensure!(sprite_work <= 65536, "SWF 精灵时间线总量超限");
+                    labels += notes;
+                    ensure!(sprites.insert(id, sprite).is_none(), "SWF 精灵编号重复");
                 }
-                28 => {
-                    current = None;
-                }
-                1 => {
-                    let (_, id) = current.context("空白帧或不支持的显示列表")?;
-                    let image = shapes
-                        .get(&id)
-                        .or_else(|| pictures.get(&id))
-                        .context("帧引用的位图不存在")?;
-                    shown += 1;
-                    ensure!(shown <= total, "SWF 帧数不符");
-                    if let Some(last) = frames.last_mut()
-                        && Arc::ptr_eq(&last.image, image)
-                    {
-                        last.ms += 1000. / fps;
-                    } else {
-                        frames.push(Frame {
-                            image: image.clone(),
-                            ms: 1000. / fps,
-                        });
-                    }
-                }
-                tag => bail!("SWF 标签 {tag} 超出单层位图序列范围，未执行脚本"),
+                _ => timeline.control(tag, t, total)?,
             }
         }
+        let shown = timeline.frames.len();
         ensure!(shown == total, "SWF 帧数不符");
+        let shape_count = shapes.len();
+        let picture_count = pictures.len();
+        pictures.extend(shapes);
+        let (frames, stage) = display::render(self, &timeline, &pictures, &sprites, raw, fps)?;
         let segments = frames.len();
         let summary = format!(
-            "SWF · {name} · {fps} fps · {shown} 帧 → {segments} 段（连续相同画面合并，保留时长）· 位图 {} 张 · 位图形状 {} 个",
-            pictures.len(),
-            shapes.len()
+            "SWF · {name} · {fps} fps · {shown} 帧 → {segments} 段（连续相同画面合并，保留时长）· 位图 {picture_count} 张 · 位图形状 {shape_count} 个 · 精灵 {} 个",
+            sprites.len()
         );
         self.add(name, frames, "SWF")?;
         self.notices.push(summary);
-        self.notices.push(format!("单层位图序列不保留舞台裁切和交互，仅支持整像素填充位移。忽略背景设置 {backgrounds} 处、帧标签 {labels} 处。"));
+        let mode = if stage {
+            "显示列表按舞台栅格化；深度蒙版使用位图透明度。"
+        } else {
+            "简单位图序列沿用素材尺寸。"
+        };
+        self.notices.push(format!("SWF：{mode} 位图填充形状以源位图范围近似，忽略形状轮廓和描边。忽略背景设置 {backgrounds} 处、帧标签 {labels} 处。"));
         Ok(())
     }
 }

@@ -93,6 +93,32 @@ def mock():
                                commands=[dict(op='action',block='move',action=action)])
                 delta = call('apply_commands' if last['role']=='tool' else 'preview_commands',payload)
                 finish = 'tool_calls'
+            elif task.startswith(('ag02-', '/visual-review\nag02-')):
+                case = task.rsplit('ag02-', 1)[1]
+                enabled = case in ('repair', 'blocked', 'cached')
+                assert ('Agent 未收到候选场景的工程渲染上下文' in system['content']) == enabled
+                assert str(req).count('data:image/png;base64,') == int(case != 'no-image')
+                preview_scene = next(t['function'] for t in req['tools']
+                                     if t['function']['name'] == 'preview_scene')
+                assert ('include_frame' not in preview_scene['parameters']['properties']) == enabled
+                state[case] = state.get(case, 0) + 1
+                setup = snapshot['scene']['setup']
+                setup['objects'][0]['x'] = 6000
+                if case == 'blocked':
+                    setup['objects'][0]['width'] = 200
+                payload = dict(scene=snapshot['scene']['id'], revision=snapshot['revision'],
+                               commands=[dict(op='set_setup', setup=setup)])
+                if case == 'cached' and state[case] == 1:
+                    delta = call('preview_scene', dict(scene=snapshot['scene']['id'],
+                                 revision=snapshot['revision'], mode='setup', time_ms=0, include_frame=True))
+                elif case == 'cached' and state[case] == 3:
+                    delta = call('apply_cached_commands', {'preview_id': json.loads(last['content'])['preview_id']})
+                else:
+                    if case == 'cached':
+                        assert json.loads(last['content']) == {'error': '写入前复核仅允许读取布局数据'}
+                    delta = call('preview_commands' if case == 'cached' else 'apply_commands', payload)
+                delta['tool_calls'][0]['id'] = f'ag02_{state[case]}'
+                finish = 'tool_calls'
             elif task == 'plan-gate':
                 assert 'update_plan' in tool_names
                 state['plan_requests'] += 1
@@ -270,8 +296,8 @@ def interactive(scene, cfg, state):
         callback = cb_type(lambda _, tag, ptr, n: recv(tag, c.string_at(ptr, n)))
         return entry(op, inp, len(inp), callback, None)
 
-    def attempt(items, cancel=False):
-        events, results = [], []
+    def attempt(items, cancel=False, expected_error=None):
+        events, results, errors = [], [], []
         def collect(tag, raw):
             if tag == 1:
                 event = json.loads(raw)
@@ -280,12 +306,44 @@ def interactive(scene, cfg, state):
                     return 1
             if tag == 0:
                 results.extend(json.loads(raw))
+            if tag == 0xffffffff:
+                errors.append(raw.decode())
             return 0
         code = invoke(4, [items, cfg], collect)
+        if expected_error:
+            assert len(errors) == 1 and expected_error in errors[0], errors
         return code, events, results
 
     def job_for(task):
         return dict(before=scene, history=[], task=task)
+
+    # Only the conjunction of the explicit opt-in and the approved PNG gates a write.
+    review_scene = dict(scene, setup=dict(scene['setup'], objects=[
+        dict(id='prop', type='prop', x=3360, y=1400, width=100, height=100)
+    ]))
+    for case in ('repair', 'blocked', 'cached', 'no-image', 'image-only'):
+        task = ('' if case == 'image-only' else '/visual-review\n') + 'ag02-' + case
+        job = dict(before=review_scene, history=[], task=task,
+                   image=None if case == 'no-image' else TEST_FRAME)
+        code, events, replies = attempt(
+            [job], expected_error='新增出画对象 prop' if case == 'blocked' else None)
+        enabled = case in ('repair', 'blocked', 'cached')
+        assert any(e['kind'] == 'tool' and '工程渲染上下文' in e['text'] for e in events) == enabled
+        assert state[case] == (3 if case == 'cached' else 1), (state, events)
+        if case == 'blocked':
+            assert code and not replies, (state, events)
+            continue
+        assert not code and replies, (state, events)
+        reply, = replies
+        assert reply['change'][0] == review_scene and TEST_FRAME not in json.dumps(replies)
+        x = reply['change'][1]['setup']['objects'][0]['x']
+        report = json.loads(reply['history'][-1]['content']).get('review')
+        if enabled:
+            assert 3360 < x < 6000 and report['mode'] == 'local_diagnostics'
+            assert report['rendered'] is False
+        else:
+            assert x == 6000 and report is None
+    print('AG02/03: real DLL opt-in, local correction, cached apply and blocked write passed')
 
     # Park the actual DLL at the second round; no request may leave until resumed.
     state['plan_requests'] = 0

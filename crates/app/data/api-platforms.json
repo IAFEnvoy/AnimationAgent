@@ -204,5 +204,48 @@
         "text": "${steps.poll.body.text}"
       }
     }
+  },
+  {
+    "name": "自定义 · 异步视频生成",
+    "base": "",
+    "models": [],
+    "voices": [],
+    "workflow": {
+      "id": "generate-video",
+      "video_task": {
+        "id_path": "task_id"
+      },
+      "steps": [
+        {
+          "id": "submit",
+          "method": "POST",
+          "url": "${input.base}/videos",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}",
+            "Idempotency-Key": "${input.request_id}"
+          },
+          "body": {
+            "model": "${input.model}",
+            "prompt": "${input.prompt}"
+          }
+        },
+        {
+          "id": "poll",
+          "method": "GET",
+          "url": "${input.base}/videos/${input.task_id}",
+          "headers": {
+            "Authorization": "Bearer ${env.API_KEY}"
+          },
+          "repeat_until": {
+            "expression": "${steps.poll.body.status} == 'completed'",
+            "max_attempts": 120,
+            "interval_seconds": 5
+          }
+        }
+      ],
+      "output": {
+        "video": "${steps.poll.body.video_url}"
+      }
+    }
   }
 ]

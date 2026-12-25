@@ -32,6 +32,7 @@ pub(super) enum Saved {
     Preview(Value, String, Group),
     Matte(String, String, PathBuf, PathBuf),
     Asr(Profile, String, Option<PathBuf>),
+    Video(video::Job, Profile),
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Group {
@@ -107,6 +108,7 @@ impl Saved {
                 Self::Matte(m.repo.clone(), m.revision.clone(), i.clone(), o.clone())
             }
             Work::Asr(p, url, f) => Self::Asr(scrub(p), url.clone(), f.clone()),
+            Work::Video(job, p) => Self::Video(job.clone(), scrub(p)),
         }
     }
     pub(super) fn restore(self, c: &Center) -> Result<Work> {
@@ -139,6 +141,14 @@ impl Saved {
                 o,
             ),
             Self::Asr(p, url, f) => Work::Asr(Box::new(reconnect(p, c)?), url, f),
+            Self::Video(job, p) => {
+                let profile = c
+                    .profiles
+                    .iter()
+                    .find(|current| current.video() && scrub(current) == p)
+                    .context("视频服务配置已改变")?;
+                Work::Video(job, Box::new(profile.clone()))
+            }
         })
     }
 }

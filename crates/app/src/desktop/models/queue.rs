@@ -2,6 +2,7 @@ mod local;
 mod pose;
 mod review;
 mod store;
+mod video;
 use super::*;
 use crate::ai::resident;
 use crate::{
@@ -29,6 +30,7 @@ enum Work {
     Preview(Value, String, SpeechGroup),
     Matte(Model, PathBuf, PathBuf),
     Asr(Box<Profile>, String, Option<PathBuf>),
+    Video(video::Job, Box<Profile>),
 }
 struct Entry {
     name: String,
@@ -51,7 +53,7 @@ struct Report {
     source: Option<recording::Source>,
 }
 fn session_only(job: &Option<store::Saved>) -> bool {
-    !matches!(job, Some(store::Saved::Local(_)))
+    !matches!(job, Some(store::Saved::Local(_) | store::Saved::Video(..)))
 }
 #[derive(Default)]
 pub(super) struct Queue {
@@ -67,6 +69,9 @@ pub(super) struct Queue {
     output_dir: Option<PathBuf>,
     remaining: usize,
     preview: Option<JoinHandle<Result<()>>>,
+    video_draft: video::Draft,
+    video_running: Option<video::Running>,
+    video_message: String,
 }
 impl Queue {
     pub(super) fn idle(&self) -> bool {
@@ -126,10 +131,9 @@ impl Queue {
                 elapsed_ms,
                 files,
                 review: Default::default(),
-                job: self
-                    .job
-                    .take()
-                    .filter(|j| !ok || matches!(j, store::Saved::Local(_))),
+                job: self.job.take().filter(|j| {
+                    !ok || matches!(j, store::Saved::Local(_) | store::Saved::Video(..))
+                }),
                 name,
                 ok,
                 message,
@@ -200,7 +204,7 @@ impl Center {
             return self
                 .profiles
                 .iter()
-                .any(|p| !p.recognition() && p.name == service);
+                .any(|p| p.synthesis() && p.name == service);
         }
         id.is_empty()
             && self.bound()
@@ -213,7 +217,7 @@ impl Center {
                 Provider::ThirdPartyApi { service } => self
                     .profiles
                     .iter()
-                    .any(|p| !p.recognition() && &p.name == service),
+                    .any(|p| p.synthesis() && &p.name == service),
                 _ => true,
             }
     }
@@ -361,6 +365,12 @@ impl Center {
             if q.restored {
                 ui.weak("请核对中断任务的实际结果，移除已完成项，再确认恢复。不会自动重发。");
             }
+            if let Some((job, profile)) = video::form(ui, &mut q.video_draft, &self.profiles, doc) {
+                q.push(job.label(&profile.name), Work::Video(job, Box::new(profile)));
+            }
+            if !q.video_message.is_empty() {
+                ui.label(&q.video_message);
+            }
             ui.weak("按顺序处理本批，新增任务留到下一批。关闭窗口不停止任务。");
             ui.horizontal_wrapped(|ui| {
                 ui.label("本地结果目录");
@@ -402,6 +412,7 @@ impl Center {
             });
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
             if let Some(name) = &q.active {
+                let mut stop_video = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.spinner();
                     ui.label(name);
@@ -414,7 +425,20 @@ impl Center {
                             self.cancel.store(true, Ordering::Relaxed);
                         }
                     }
+                    if let Some(task) = &q.video_running {
+                        stop_video = ui
+                            .add_enabled(
+                                !task.cancel.load(Ordering::Relaxed),
+                                egui::Button::new("停止等待视频"),
+                            )
+                            .on_hover_text("服务商任务可能继续运行，可从记录恢复查询")
+                            .clicked();
+                    }
                 });
+                if stop_video && let Some(task) = &q.video_running {
+                    task.cancel.store(true, Ordering::Relaxed);
+                    q.remaining = 0;
+                }
             }
             ui.separator();
             egui::ScrollArea::vertical().max_height(h).show(ui, |ui| {
@@ -465,7 +489,7 @@ impl Center {
                     });
                 }
                 if !q.history.is_empty() {
-                    ui.weak("保留最近 50 项。转写编辑、服务详情和非本地任务重试仅本次会话可用。");
+                    ui.weak("保留最近 50 项。转写编辑、服务详情、云配音及云转写重试仅本次会话可用。");
                 }
                 for (i, item) in q.history.iter_mut().enumerate() {
                     ui.push_id(("history", i), |ui| {
@@ -492,12 +516,26 @@ impl Center {
                         }
                         if item.ok {
                             review::show(ui, item, doc);
+                            video::review(ui, item, doc, &mut q.video_message);
                         }
                         if (!item.ok || (item.source.is_none() && matches!(&item.job, Some(store::Saved::Local(j)) if j.adapter == "wav2vec")))
                             && let Some(job) = &item.job
-                            && ui.small_button("重新入队").clicked()
+                            && ui.small_button(if matches!(job, store::Saved::Video(..)) {
+                                "继续任务"
+                            } else {
+                                "重新入队"
+                            }).clicked()
                         {
                             retry = Some((item.name.clone(), job.clone()));
+                        }
+                        if !item.ok
+                            && let Some(store::Saved::Video(job, profile)) = &item.job
+                            && ui.small_button("重新生成…").clicked()
+                            && crate::dialog::confirm("重新提交视频生成", "新的提交可能再次计费。请先核对原任务的状态。继续加入队列吗？")
+                        {
+                            let mut job = job.clone();
+                            job.fresh();
+                            retry = Some((item.name.clone(), store::Saved::Video(job, profile.clone())));
                         }
                         let edit = item.source.is_some()
                             && ui
@@ -537,6 +575,14 @@ impl Center {
         }
         if let Some((name, saved)) = retry {
             match saved.restore(self) {
+                Ok(Work::Video(job, profile)) => {
+                    let queued = self.queue.pending.iter().any(
+                        |entry| matches!(&entry.work, Work::Video(other, _) if job.same_run(other)),
+                    ) || matches!(&self.queue.job, Some(store::Saved::Video(other, _)) if job.same_run(other));
+                    if !queued {
+                        self.queue.push(name, Work::Video(job, profile));
+                    }
+                }
                 Ok(work) => self.queue.push(name, work),
                 Err(e) => self.queue.warning = e.to_string(),
             }
@@ -548,6 +594,7 @@ impl Center {
             && self.output_task.is_none()
             && self.transcribing.is_none()
             && self.queue.preview.is_none()
+            && self.queue.video_running.is_none()
         {
             self.queue.finish(
                 result.is_ok(),
@@ -652,6 +699,7 @@ impl Studio {
     pub(in crate::desktop) fn poll_queue(&mut self, ui: &Ui) {
         let settings_open = self.settings_active();
         let m = &mut self.models;
+        video::poll(&mut m.queue);
         if m.queue.preview.as_ref().is_some_and(|t| t.is_finished()) {
             let result = m
                 .queue
@@ -720,6 +768,11 @@ impl Studio {
                 }
             }
             Work::Local(job) => m.dispatch_local(job),
+            Work::Video(job, profile) => {
+                if let Err(e) = video::dispatch(m, job, *profile) {
+                    m.queue.finish(false, format!("{e:#}"));
+                }
+            }
             Work::Matte(model, input, out) => {
                 if m.cutout != model.repo {
                     m.queue.finish(false, "抠图绑定已改变".into());

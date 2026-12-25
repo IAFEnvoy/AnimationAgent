@@ -23,6 +23,7 @@ mod retry;
 mod session;
 pub(crate) mod single;
 pub(crate) mod stream;
+mod visual_review;
 pub use config::Config;
 pub use session::{Event, Input, Reply};
 pub(crate) async fn chat(

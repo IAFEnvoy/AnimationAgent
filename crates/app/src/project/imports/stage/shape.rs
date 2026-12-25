@@ -269,10 +269,7 @@ fn paint(el: Node, stroke: bool) -> Option<V> {
         m = Aff(m.0 / 20., m.1 / 20., m.2, m.3 / 20., m.4 / 20., m.5);
     }
 
-    let style = el
-        .descendants()
-        .find(|n| n.tag_name().name().ends_with("Stroke") && !n.has_tag_name("Stroke"))
-        .unwrap_or(el);
+    let style = el.descendants().find(|n| stroke_node(*n)).unwrap_or(el);
     let stops=fill.children().filter(|n|n.has_tag_name("GradientEntry")).map(|s|json!({"ratio":num(s,"ratio",0.),"color":s.attribute("color").unwrap_or("#000000"),"alpha":num(s,"alpha",1.)})).collect::<Vec<_>>();
     Some(
         json!({"kind":fill.tag_name().name(),"stroke":stroke,"color":fill.attribute("color").unwrap_or("#000000"),"alpha":num(fill,"alpha",1.),
@@ -281,6 +278,37 @@ fn paint(el: Node, stroke: bool) -> Option<V> {
  "matrix":{"a":m.0,"c":m.1,"tx":m.2,"b":m.3,"d":m.4,"ty":m.5},"spread":fill.attribute("spreadMethod").unwrap_or("pad"),"focal":num(fill,"focalPointRatio",0.),"stops":stops}),
     )
 }
+
+fn stroke_node(n: Node) -> bool {
+    let name = n.tag_name().name();
+    (name.ends_with("Stroke") && name != "Stroke") || matches!(name, "ArtBrush" | "PatternBrush")
+}
+
+fn brush_metadata(n: Node) -> bool {
+    matches!(
+        n.tag_name().name(),
+        "ArtBrush" | "ArtBrushStroke" | "PatternBrush" | "PatternBrushStroke" | "PaintBrushStroke"
+    ) || n.has_attribute("brushName")
+        || n.has_attribute("brushID")
+}
+
+fn width_metadata(n: Node) -> bool {
+    matches!(
+        n.tag_name().name(),
+        "WidthProfile"
+            | "widthProfile"
+            | "VariableWidthPoint"
+            | "WidthPoint"
+            | "PressurePoint"
+            | "pressureCurve"
+    ) || ["widthProfile", "pressure", "variableWidth"]
+        .iter()
+        .any(|&attr| {
+            n.attribute(attr)
+                .is_some_and(|v| !matches!(v, "" | "false" | "0"))
+        })
+}
+
 impl Builder<'_> {
     pub(super) fn vector(&mut self, keys: &[Key], o: &mut V) -> Result<Option<[f32; 2]>> {
         let mut frames = vec![];
@@ -293,6 +321,12 @@ impl Builder<'_> {
         let mut pad = 0f32;
         for key in keys {
             let el = key.el;
+            if el.descendants().any(brush_metadata) {
+                self.warn("艺术笔刷仅保留已有矢量轮廓和可用的基础描边");
+            }
+            if el.descendants().any(width_metadata) {
+                self.warn("笔刷压力或变宽曲线未映射，保留已有轮廓或使用基础线宽");
+            }
             let mut groups = BTreeMap::<(bool, u32), Vec<Segment>>::new();
             let mut styles = vec![];
             let simple = !el.has_tag_name("DOMShape");
@@ -380,10 +414,7 @@ impl Builder<'_> {
                                     1.5
                                 },
                         );
-                        if let Some(brush) = style
-                            .descendants()
-                            .find(|v| v.tag_name().name().ends_with("Stroke"))
-                        {
+                        if let Some(brush) = style.descendants().find(|&v| stroke_node(v)) {
                             let mut attrs = json!({});
                             for attr in brush.attributes() {
                                 attrs[attr.name()] = json!(attr.value());
@@ -412,8 +443,9 @@ impl Builder<'_> {
                                         _ => 5.,
                                     },
                                 };
-                                s["spacing"] = json!(spacing);
-                                s["roughness"] = json!(match brush
+                                s["spacing"] =
+                                    json!(num(brush, "spacing", spacing).clamp(0.5, 300.));
+                                let roughness = match brush
                                     .attribute("waveHeight")
                                     .or(brush.attribute("jiggle"))
                                 {
@@ -421,14 +453,26 @@ impl Builder<'_> {
                                     Some("wild") => 1.8,
                                     Some("very wavy" | "loose") => 1.,
                                     _ => 0.6,
-                                });
+                                };
+                                let roughness = num(brush, "roughness", roughness).clamp(0., 2.);
+                                s["roughness"] = json!(roughness);
+                                pad = pad.max(
+                                    n(&s, "weight", 1.).clamp(0.1, 1024.) * (1. + roughness * 0.5),
+                                );
                             }
                             s["brushSource"] = attrs;
-                            if !matches!(
-                                brush.tag_name().name(),
-                                "SolidStroke" | "DottedStroke" | "DashedStroke"
-                            ) {
-                                self.warn("纹理笔刷按确定性图案近似");
+                            match brush.tag_name().name() {
+                                "StippleStroke" | "RaggedStroke" | "HatchedStroke" => {
+                                    self.warn("纹理笔刷按确定性图案近似")
+                                }
+                                "SolidStroke" | "DottedStroke" | "DashedStroke" => (),
+                                kind => {
+                                    s["brushSourceKind"] = json!(kind);
+                                    s["brush"] = json!("SolidStroke");
+                                    if !brush_metadata(brush) {
+                                        self.warn("未知笔刷样式使用实线描边");
+                                    }
+                                }
                             }
                         }
                     }

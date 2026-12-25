@@ -1,6 +1,43 @@
 use super::*;
 use crate::render::Renderer;
 
+#[test]
+fn vector_mask_subtracts_in_document_coordinates() -> Result<()> {
+    let mut data = [3u32.to_be_bytes(), 0u32.to_be_bytes()].concat();
+    for (op, corners) in [
+        (1u16, [(0i32, 0i32), (8, 0), (8, 8), (0, 8)]),
+        (2, [(3, 0), (5, 0), (5, 8), (3, 8)]),
+    ] {
+        data.extend([0, 0, 0, 4]);
+        data.extend(op.to_be_bytes());
+        data.extend([0; 20]);
+        for (x, y) in corners {
+            data.extend([0, 2]);
+            for _ in 0..3 {
+                data.extend((y << 21).to_be_bytes());
+                data.extend((x << 21).to_be_bytes());
+            }
+        }
+    }
+    let mask = vector_mask::VectorMask::parse(Reader(&data))?;
+    let mut image = RgbaImage::from_pixel(4, 2, image::Rgba([255; 4]));
+    mask.apply(&mut image, (2, 2), (8, 8), 255, 0.)?;
+    assert_eq!([0, 1, 2, 3].map(|x| image[(x, 0)][3]), [255, 0, 0, 255]);
+    Ok(())
+}
+
+#[test]
+fn zip_preview_prediction_restarts_each_row() -> Result<()> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(&[250, 10, 2, 11])?;
+    let data = encoder.finish()?;
+    assert_eq!(zip_plane(&data, 2, 2, 2)?, [250, 10, 2, 11]);
+    assert_eq!(zip_plane(&data, 2, 2, 3)?, [250, 4, 2, 13]);
+    assert!(zip_plane(&data, 2, 3, 3).is_err());
+    Ok(())
+}
+
 fn block(out: &mut Vec<u8>, data: &[u8]) {
     out.extend((data.len() as u32).to_be_bytes());
     out.extend(data);

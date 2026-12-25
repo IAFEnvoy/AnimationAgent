@@ -95,10 +95,15 @@ pub(super) fn plan(project: &V, sources: &[V], episode: Option<usize>) -> Plan {
     let mut symbols = HashMap::new();
     let mut names = BTreeSet::new();
     let mut source_files = BTreeSet::new();
+    let mut origins = BTreeMap::<String, BTreeSet<String>>::new();
     for (t, s) in sources.iter().enumerate() {
         let mut seen = BTreeSet::new();
         for leaf in index(s) {
             names.insert(leaf.symbol.clone());
+            origins
+                .entry(leaf.symbol.clone())
+                .or_default()
+                .insert(leaf.source.clone());
             if !leaf.source.is_empty() {
                 source_files.insert(leaf.source.clone());
             }
@@ -163,7 +168,14 @@ pub(super) fn plan(project: &V, sources: &[V], episode: Option<usize>) -> Plan {
                         notices
                             .insert(format!("所选源场景未包含元件（可能已删除或改名）：{label}"));
                     } else if names.contains(&l.symbol) {
-                        notices.insert(format!("来源不明或不符，跳过：{label}"));
+                        let reason = if origins.get(&l.symbol).is_some_and(|o| o.len() > 1) {
+                            "同名元件来自多个源文件，请分别重导"
+                        } else if !l.source.is_empty() && !source_files.contains(&l.source) {
+                            "源文件可能已移动，或存在跨源同名元件"
+                        } else {
+                            "元件标识不一致"
+                        };
+                        notices.insert(format!("来源不明或不符，跳过：{label}（{reason}）"));
                     }
                     continue;
                 }

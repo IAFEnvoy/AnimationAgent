@@ -397,6 +397,7 @@ struct Key<'a> {
     frame: Node<'a>,
     el: Node<'a>,
     matrix: Aff,
+    bone_pose: bool,
 }
 // Immutable XML-backed definition. No materialized object, clock or parent ID is shared.
 struct LayerPlan<'a> {
@@ -404,7 +405,31 @@ struct LayerPlan<'a> {
     sounds: Vec<Node<'a>>,
     work: usize,
     unknown: bool,
+    bones: bool,
 }
+
+fn bone_layer(layer: Node) -> bool {
+    matches!(
+        layer.attribute("layerType"),
+        Some("pose" | "armature" | "ik")
+    ) || layer.children().any(bone_metadata)
+}
+
+fn bone_metadata(node: Node) -> bool {
+    matches!(
+        node.tag_name().name(),
+        "IKArmature" | "DOMArmature" | "IKPose" | "DOMPose" | "armature" | "ikPose"
+    )
+}
+
+fn bone_frame(frame: Node) -> bool {
+    matches!(
+        frame.attribute("tweenType"),
+        Some("pose" | "armature" | "ik")
+    ) || frame.children().any(bone_metadata)
+        || child(frame, "elements").is_some_and(|nodes| nodes.children().any(bone_metadata))
+}
+
 fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
     let mut runs: Vec<(usize, Vec<Key>)> = vec![];
     let mut last = BTreeMap::new();
@@ -412,6 +437,8 @@ fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
     let mut sounds = vec![];
     let mut work = 0;
     let mut unknown = false;
+    let layer_bones = bone_layer(l);
+    let mut bones = layer_bones;
 
     for frame in child(l, "frames")
         .into_iter()
@@ -427,10 +454,14 @@ fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
         if pose.is_some_and(|p| p < at || p >= end) {
             continue;
         }
-        if frame
-            .attribute("tweenType")
-            .is_some_and(|s| !matches!(s, "motion" | "none" | "shape" | "motion object"))
-        {
+        let bone_pose = layer_bones || bone_frame(frame);
+        bones |= bone_pose;
+        if frame.attribute("tweenType").is_some_and(|s| {
+            !matches!(
+                s,
+                "motion" | "none" | "shape" | "motion object" | "pose" | "armature" | "ik"
+            )
+        }) {
             unknown = true;
         }
         if frame.has_attribute("soundName") {
@@ -440,7 +471,7 @@ fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
         for (slot, el) in child(frame, "elements")
             .into_iter()
             .flat_map(|v| v.children())
-            .filter(|e| e.is_element())
+            .filter(|e| e.is_element() && !bone_metadata(*e))
             .enumerate()
         {
             work += 1;
@@ -451,6 +482,7 @@ fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
                 frame,
                 el,
                 matrix: matrix(el),
+                bone_pose,
             };
             let tag = el.tag_name().name();
             let signature = (
@@ -493,6 +525,7 @@ fn compile_layer<'a>(l: Node<'a>, pose: Option<u32>) -> Result<LayerPlan<'a>> {
         sounds,
         work,
         unknown,
+        bones,
     })
 }
 // Retain the entire intersecting run: its earlier keys set the nested playback origin,
@@ -626,6 +659,9 @@ impl<'a> Builder<'a> {
             self.spend(plan.work)?;
             if plan.unknown {
                 self.warn("未知补间类型按关键帧保持");
+            }
+            if plan.bones {
+                self.warn("骨骼层仅导入可用的二维关键帧姿态，骨骼约束和蒙皮已降级");
             }
             let mut sounds = BTreeMap::new();
             if !plan.sounds.is_empty() {
@@ -888,17 +924,32 @@ impl<'a> Builder<'a> {
                 return Ok(());
             }
         }
-        if child(el, "matrix3D").is_some() {
+        if keys.iter().any(|key| {
+            key.el
+                .children()
+                .any(|n| matches!(n.tag_name().name(), "matrix3D" | "Matrix3D"))
+        }) {
             self.warn("3D 矩阵仅保留可用的二维部分");
         }
-        if el
-            .attribute("blendMode")
-            .is_some_and(|k| !matches!(k, "normal" | "multiply" | "layer"))
-        {
+        let blend = appearance::blend(el);
+        if blend.is_none() {
             self.warn("不支持的混合模式使用正常混合");
         }
-        if el.attribute("blendMode") == Some("multiply") {
-            o["blendMode"] = json!("multiply");
+        if keys
+            .iter()
+            .skip(1)
+            .any(|k| k.el.attribute("blendMode") != el.attribute("blendMode"))
+        {
+            self.warn("混合模式随关键帧变化，使用起始模式");
+        }
+        if let Some(mode) = blend.filter(|&mode| mode != "normal") {
+            o["blendMode"] = json!(mode);
+        }
+        if o["type"] == "composite"
+            && (blend.is_some_and(|mode| mode != "normal")
+                || el.attribute("blendMode") == Some("layer"))
+        {
+            o["compositeMode"] = json!("entity");
         }
         o["visible"] = json!(el.attribute("visible") != Some("false"));
         self.motion(&mut o, keys, total, center, clock)?;

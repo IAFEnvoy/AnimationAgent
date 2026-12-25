@@ -8,7 +8,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use egui::Ui;
 use serde_json::{Value as V, json};
-use std::{fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 #[path = "cast.rs"]
 mod cast_ui;
@@ -477,6 +481,43 @@ pub fn add_actor(p: &mut V, template: &V) {
     );
 }
 
+fn character_layers<'a>(objects: &'a [V], root: &'a str) -> Vec<&'a V> {
+    if root.is_empty() {
+        return Vec::new();
+    }
+    let mut children = HashMap::<_, Vec<_>>::new();
+    let mut ids = HashSet::with_capacity(objects.len());
+    for object in objects {
+        let id = st(object, "id");
+        // Legacy projects with duplicate IDs resolve a parent to the first match.
+        if !id.is_empty() && !ids.insert(id) {
+            return objects
+                .iter()
+                .filter(|o| within(objects, o, root))
+                .collect();
+        }
+        let parent = st(object, "parentId");
+        if !parent.is_empty() {
+            children.entry(parent).or_default().push(object);
+        }
+    }
+
+    let mut reachable = HashSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        for child in children.get(parent).into_iter().flatten() {
+            let id = st(child, "id");
+            if !id.is_empty() && reachable.insert(id) {
+                pending.push(id);
+            }
+        }
+    }
+    objects
+        .iter()
+        .filter(|o| reachable.contains(st(o, "id")) || reachable.contains(st(o, "parentId")))
+        .collect()
+}
+
 pub fn character_template(scene: &V, selected: &str) -> Result<V> {
     let objs = arr(&scene["setup"], "objects");
     let selected = objs
@@ -491,9 +532,8 @@ pub fn character_template(scene: &V, selected: &str) -> Result<V> {
         ) && selected["extraInfo"]["kind"] != "actor_cast",
         "请选择人物模型的组合或可见图层"
     );
-    let mut layers = objs
-        .iter()
-        .filter(|o| within(objs, o, key))
+    let mut layers = character_layers(objs, key)
+        .into_iter()
         .cloned()
         .collect::<Vec<_>>();
     let root = layers
@@ -509,6 +549,40 @@ pub fn character_template(scene: &V, selected: &str) -> Result<V> {
     Ok(
         json!({"name":selected["name"],"id":uid(),"objects":layers,"tags":[],"gender":"other","createdAt":now(),"rootCompositeId":key,"renderChain":[key]}),
     )
+}
+
+#[test]
+fn character_layers_keep_source_order_in_deep_graph_with_detached_cycle() {
+    let mut objects = vec![
+        json!({"id":"outside-a","parentId":"outside-b"}),
+        json!({"id":"outside-b","parentId":"outside-a"}),
+        json!({"id":"orphan","parentId":"missing"}),
+    ];
+    objects.extend(
+        (1..=4096)
+            .rev()
+            .map(|i| json!({"id":format!("layer-{i}"),"parentId":format!("layer-{}", i - 1)})),
+    );
+    objects.push(json!({"id":"layer-0","parentId":"layer-4096"}));
+    objects.push(json!({"parentId":"layer-4096"}));
+    assert_eq!(
+        character_layers(&objects, "layer-0"),
+        objects[3..].iter().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn character_layers_resolve_duplicate_parent_ids_like_the_stage() {
+    let objects = [
+        json!({"id":"root"}),
+        json!({"id":"parent"}),
+        json!({"id":"parent","parentId":"root"}),
+        json!({"id":"child","parentId":"parent"}),
+    ];
+    assert_eq!(
+        character_layers(&objects, "root"),
+        vec![&objects[0], &objects[2]]
+    );
 }
 
 #[test]

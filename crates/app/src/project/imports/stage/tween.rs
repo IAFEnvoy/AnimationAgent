@@ -1,5 +1,139 @@
 use super::*;
+use aa_animate_core::xfl::{CustomEase, MAX_CUSTOM_EASE_COORDINATES, custom_ease};
 use std::f32::consts::{PI, TAU};
+
+#[derive(Default)]
+struct Eases {
+    all: Option<CustomEase>,
+    single: Option<[[f32; 2]; 4]>,
+    groups: BTreeMap<&'static str, CustomEase>,
+}
+
+impl Eases {
+    fn read(builder: &mut Builder<'_>, frame: Node) -> Self {
+        let mut eases = Self::default();
+        let mut nodes = frame
+            .children()
+            .flat_map(|n| {
+                std::iter::once(n).chain(n.children().filter(move |_| n.has_tag_name("tweens")))
+            })
+            .filter(|n| n.has_tag_name("CustomEase"))
+            .peekable();
+        let Some(first) = nodes.next() else {
+            if frame.attribute("hasCustomEase") == Some("true") {
+                builder.warn("自定义缓动缺少曲线，使用基础加速度");
+            }
+            return eases;
+        };
+        if frame.attribute("hasCustomEase") == Some("false") {
+            return eases;
+        }
+        let single = match frame.attribute("useSingleEaseCurve") {
+            Some("true" | "1") => true,
+            Some("false" | "0") => false,
+            _ => nodes.peek().is_none(),
+        };
+        for node in std::iter::once(first).chain(nodes) {
+            let target = match (single, node.attribute("target")) {
+                (true, _) | (_, None | Some("all")) => "all",
+                (_, Some("position")) => "position",
+                (_, Some("rotation")) => "rotation",
+                (_, Some("scale")) => "scale",
+                (_, Some("color")) => "color",
+                (_, Some("filters")) => "filters",
+                _ => {
+                    builder.warn("自定义缓动含未映射的属性组，使用通用缓动或基础加速度");
+                    continue;
+                }
+            };
+            let coords = node
+                .children()
+                .filter(|n| n.has_tag_name("Point"))
+                .take(MAX_CUSTOM_EASE_COORDINATES + 1)
+                .map(|point| {
+                    ["x", "y"].map(|axis| {
+                        point
+                            .attribute(axis)
+                            .map_or(0., |s| s.parse().unwrap_or(f32::NAN))
+                    })
+                })
+                .collect::<Vec<_>>();
+            if let Some(curve) = custom_ease(&coords) {
+                if target == "all" && eases.all.is_none() {
+                    eases.single = coords.as_slice().try_into().ok();
+                    eases.all = Some(curve);
+                } else if target != "all" {
+                    eases.groups.entry(target).or_insert(curve);
+                }
+            } else {
+                builder.warn("自定义缓动曲线无效或超过点数限制，使用通用缓动或基础加速度");
+            }
+            if single {
+                break;
+            }
+        }
+        eases
+    }
+
+    fn sample(&self, from: &V, to: &V, fraction: f32, time: f32) -> V {
+        let generic = self.all.as_ref().map_or_else(
+            || fraction + n(from, "aaEase", 0.) * 0.01 * fraction * (1. - fraction),
+            |curve| curve.apply(fraction),
+        );
+        let progress = |group| {
+            self.groups
+                .get(group)
+                .map_or(generic, |c| c.apply(fraction))
+        };
+        let mut pose = from.clone();
+        let fields = pose.as_object_mut().unwrap();
+        fields.remove("aaEase");
+        fields.remove("aaCurve");
+        pose["time"] = json!(time);
+        for (group, names) in [
+            ("position", &["x", "y"][..]),
+            ("rotation", &["rotation", "aaShearX"][..]),
+            ("scale", &["scaleX", "scaleY"][..]),
+            ("color", &["alpha"][..]),
+        ] {
+            let f = progress(group);
+            for &name in names {
+                let a = n(
+                    from,
+                    name,
+                    if matches!(name, "scaleX" | "scaleY" | "alpha") {
+                        1.
+                    } else {
+                        0.
+                    },
+                );
+                pose[name] = json!(a + (n(to, name, a) - a) * f);
+            }
+        }
+        for (name, group) in [
+            ("aaXflPivot", "position"),
+            ("aaXflColor", "color"),
+            ("aaXflGrade", "filters"),
+        ] {
+            if let (Some(a), Some(b)) = (from[name].as_array(), to[name].as_array()) {
+                let f = progress(group);
+                pose[name] = json!(
+                    a.iter()
+                        .zip(b)
+                        .map(|(a, b)| {
+                            let a = a.as_f64().unwrap_or_default();
+                            a + (b.as_f64().unwrap_or(a) - a) * f as f64
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        if fraction >= 0.5 {
+            pose["flipX"] = to["flipX"].clone();
+        }
+        pose
+    }
+}
 
 fn pose(key: Key<'_>, center: [f32; 2], pivot: [f32; 2]) -> V {
     let el = key.el;
@@ -140,6 +274,7 @@ impl Builder<'_> {
             .unwrap()
             .extend(base.as_object().unwrap().clone());
         let mut tracks = vec![];
+        let mut bake = vec![];
         let mut points = vec![];
         let mut last_angle = None;
         for (i, key) in keys.iter().enumerate() {
@@ -180,12 +315,20 @@ impl Builder<'_> {
             last_angle = Some(angle);
             v["rotation"] = json!(angle);
             let f = key.frame;
-            let motion = if key.el.parent().is_some_and(|p| p.has_tag_name("elements")) {
-                f.descendants().find(|c| c.has_tag_name("AnimationCore"))
-            } else {
-                None
-            };
+            let is_bone_pose = key.bone_pose;
+            let motion =
+                if !is_bone_pose && key.el.parent().is_some_and(|p| p.has_tag_name("elements")) {
+                    f.descendants().find(|c| c.has_tag_name("AnimationCore"))
+                } else {
+                    None
+                };
             if let Some(core) = motion {
+                if core
+                    .descendants()
+                    .any(|n| n.has_tag_name("TimeMap") || n.has_attribute("TimeMapIndex"))
+                {
+                    self.warn("运动对象的 TimeMap 缓动已降级为属性曲线的原始时间");
+                }
                 let props = curves(core);
                 ensure!(props.len() <= 32, "运动属性数量超限");
                 let duration = num(
@@ -224,12 +367,17 @@ impl Builder<'_> {
                     continue;
                 }
                 self.warn("无法识别的运动曲线保留起始姿态");
+            } else if !is_bone_pose
+                && f.attribute("tweenType") == Some("motion object")
+                && key.el.parent().is_some_and(|p| p.has_tag_name("elements"))
+            {
+                self.warn("运动对象缺少 AnimationCore，保持可用关键帧");
             }
             v["time"] = json!(key.at as f32 / total as f32);
             if o["aaVector"].is_object() {
                 v["aaPose"] = json!(i);
             }
-            if !matches!(f.attribute("tweenType"), Some("motion" | "shape")) {
+            if is_bone_pose || !matches!(f.attribute("tweenType"), Some("motion" | "shape")) {
                 v["aaHold"] = json!(true);
             } else {
                 if f.attribute("tweenType") == Some("motion")
@@ -255,18 +403,50 @@ impl Builder<'_> {
                     .find(|e| e.has_tag_name("MorphShape"))
                     .map_or(0., |m| num(m, "acceleration", 0.));
                 v["aaEase"] = json!(num(f, "acceleration", ease).clamp(-100., 100.));
-                if let Some(e) = f.descendants().find(|n| n.has_tag_name("CustomEase")) {
-                    let pts = e
-                        .children()
-                        .filter(|n| n.has_tag_name("Point"))
-                        .map(|p| json!([num(p, "x", 0.), num(p, "y", 0.)]))
-                        .collect::<Vec<_>>();
-                    if pts.len() == 4 {
-                        v["aaCurve"] = json!(pts);
+                let eases = Eases::read(self, f);
+                if let Some(curve) = eases.single {
+                    v["aaCurve"] = json!(curve);
+                }
+                if i + 1 == keys.len() {
+                    v["aaHold"] = json!(true);
+                    if key.end - key.at > 1 {
+                        self.warn("补间没有匹配的结束对象，保持可用关键帧");
+                    }
+                } else if !eases.groups.is_empty()
+                    || (eases.all.is_some() && eases.single.is_none())
+                {
+                    let frames = &o["aaVector"]["frames"];
+                    if v["aaGuide"].is_object() || (frames.is_array() && frames[i] != frames[i + 1])
+                    {
+                        self.warn("引导路径或变化轮廓的复杂缓动降级为单段通用缓动或基础加速度");
+                    } else {
+                        bake.push((points.len(), key.at, key.end, eases));
                     }
                 }
             }
             points.push(v);
+        }
+        if !bake.is_empty() {
+            let mut sampled = vec![];
+            let mut bake = bake.into_iter().peekable();
+            for (i, from) in points.iter().enumerate() {
+                if bake.peek().is_some_and(|job| job.0 == i) {
+                    let (_, start, end, eases) = bake.next().unwrap();
+                    self.spend((end - start) as usize)?;
+                    for frame in start..end {
+                        sampled.push(eases.sample(
+                            from,
+                            &points[i + 1],
+                            (frame - start) as f32 / (end - start) as f32,
+                            frame as f32 / total as f32,
+                        ));
+                    }
+                } else {
+                    sampled.push(from.clone());
+                }
+            }
+            points = sampled;
+            self.warn("多段或分属性缓动已按源帧采样为可编辑关键帧");
         }
         if points.len() > 1 || points.first().is_some_and(|p| p["aaMotion"] == true) {
             for field in ["scaleX", "scaleY", "alpha"] {

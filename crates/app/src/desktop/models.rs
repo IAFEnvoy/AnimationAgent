@@ -497,7 +497,7 @@ impl Center {
             let mut p = self
                 .profiles
                 .iter()
-                .find(|p| p.name == service && !p.recognition())
+                .find(|p| p.name == service && p.synthesis())
                 .ok_or_else(|| anyhow::anyhow!("找不到配音服务「{service}」，请重新绑定"))?
                 .clone();
             if !id.is_empty()
@@ -557,7 +557,7 @@ impl Center {
                 choices.push((format!("local:{}", m.repo), format!("本地 · {}", m.name)));
             }
         }
-        for p in self.profiles.iter().filter(|p| !p.recognition()) {
+        for p in self.profiles.iter().filter(|p| p.synthesis()) {
             choices.push((format!("api:{}", p.name), format!("API · {}", p.name)));
         }
         let label = choices
@@ -589,7 +589,7 @@ impl Center {
             && let Some(p) = self
                 .profiles
                 .iter()
-                .find(|p| p.name == name && !p.recognition())
+                .find(|p| p.name == name && p.synthesis())
         {
             if !p.model.is_empty() {
                 ui.weak(format!("模型：{}", p.model));
@@ -684,7 +684,7 @@ impl Center {
                         );
                     }
                 }
-                for p in self.profiles.iter().filter(|p| !p.recognition()) {
+                for p in self.profiles.iter().filter(|p| p.synthesis()) {
                     ui.selectable_value(
                         &mut self.provider,
                         Provider::ThirdPartyApi {
@@ -800,13 +800,14 @@ impl Center {
         ui.add_space(8.);
         ui.weak("绑定后在剧本、配音或素材面板添加任务，从底栏 AI 队列统一开始处理。");
         ui.separator();
-        ui.strong("更多 AI 能力");
-        for (name, description) in [("AI 视频生成", "生成背景、镜头及特殊素材")] {
-            ui.label(name).on_hover_text(description);
-            ui.add_enabled(
-                false,
-                egui::Button::new("暂未实现").min_size(egui::vec2(ui.available_width(), 22.)),
-            );
+        ui.strong("AI 视频生成");
+        let count = self.profiles.iter().filter(|p| p.video()).count();
+        if count > 0 {
+            ui.label(format!(
+                "已配置 {count} 个服务 · 在底栏 AI 队列 → 生成视频素材中选择"
+            ));
+        } else {
+            ui.weak("在 API 服务中配置「自定义 · 异步视频生成」，然后从 AI 队列提交。");
         }
     }
     fn audio(&mut self, ui: &mut Ui, doc: &mut super::Document) {
@@ -963,6 +964,9 @@ impl Center {
                     }
                 }
                 ui.weak("仅导入可信工作流。密钥使用 ${env.API_KEY} 引用。");
+                if p.video() {
+                    ui.weak("视频提交可引用 ${input.prompt}、${input.purpose} 和 ${input.request_id}。查询使用 ${input.task_id}。跨域下载需配置 video_task.download_origin。");
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("adapter-json")
                     .max_height(130.)
@@ -994,7 +998,7 @@ impl Center {
                 }
                 let prev = self.profiles.clone();
                 if let Some(old) = self.profiles.iter_mut().find(|x| x.name == p.name) {
-                    if old.recognition() != p.recognition() {
+                    if old.recognition() != p.recognition() || old.video() != p.video() {
                         self.message = "请新建服务以更换能力类型".into();
                         return;
                     }
@@ -1016,23 +1020,27 @@ impl Center {
             self.editing.clear();
             self.draft = Some(PLATFORMS[0].instance());
         }
-        ui.weak("支持多步 JSON 请求、依赖传值、轮询以及 WAV / MP3 与 Base64 响应。");
+        ui.weak("支持配音、转写和异步视频工作流。已配置的视频服务可在 AI 队列中选择。");
         let mut remove = None;
         for (i, p) in self.profiles.iter().enumerate() {
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 ui.strong(&p.name);
-                ui.weak(
-                    p.platform()
-                        .map_or(if p.recognition() { "转写" } else { "配音" }, |x| {
-                            x.name.as_str()
-                        }),
-                );
+                ui.weak(p.platform().map_or(
+                    if p.video() {
+                        "视频生成"
+                    } else if p.recognition() {
+                        "转写"
+                    } else {
+                        "配音"
+                    },
+                    |x| x.name.as_str(),
+                ));
                 ui.label(&p.model);
             });
             ui.label(&p.base);
             ui.horizontal(|ui| {
-                if ui.button("选为默认").clicked() {
+                if !p.video() && ui.button("选为默认").clicked() {
                     if p.recognition() {
                         self.recognition = p.name.clone();
                     } else {

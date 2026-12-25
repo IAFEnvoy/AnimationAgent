@@ -161,14 +161,17 @@ impl<'a> Plan<'a> {
                 "图片 ID 重复"
             );
         }
-        // Leave vector-only precomps without mattes on the native path (no intermediate
-        // raster scaling or loss of precomp effects). Validate recursion first.
+        // Plain vector-only compositions can stay on the native path.
         if images.is_empty()
             && !anim
                 .layers
                 .iter()
                 .chain(anim.assets.iter().flat_map(|a| &a.layers))
-                .any(|l| l.track_matte.unwrap_or(0) != 0)
+                .any(|l| {
+                    l.track_matte.unwrap_or(0) != 0
+                        || (l.layer_type == LayerType::PRECOMP
+                            && l.effects.iter().any(|e| e["en"] != 0 && e["en"] != false))
+                })
         {
             validate_tree(anim, &anim.layers, &assets, 0, &mut 0)?;
             let prepared = Renderer::default()
@@ -387,8 +390,6 @@ impl<'a> Builder<'a, '_> {
         let layer = &stack.layers[index];
         let content = if matches!(layer.layer_type, LayerType::IMAGE | LayerType::PRECOMP) {
             let effects = effects::parse(&layer.effects, &mut self.notices)?;
-            self.work += effects.len() * size(stack.width, stack.height)?;
-            ensure!(self.work <= 64 * MB, "图片特效画布超限");
             let id = layer.ref_id.as_deref().context("缺少图层资源引用")?;
             let (child, w, h) = if layer.layer_type == LayerType::IMAGE {
                 let image = self.images.get(id).context("Lottie 图片引用缺失")?;
@@ -418,6 +419,17 @@ impl<'a> Builder<'a, '_> {
                 )?;
                 (Some(child), w, h)
             };
+            let local_effects = child.is_some() && !effects.is_empty();
+            let (effect_w, effect_h) = if local_effects {
+                (w, h)
+            } else {
+                (stack.width, stack.height)
+            };
+            self.work += effects.len() * size(effect_w, effect_h)?;
+            ensure!(self.work <= 64 * MB, "图片或预合成特效画布超限");
+            if local_effects {
+                self.notices.insert("Lottie：预合成特效使用局部像素坐标，在图层变换和不透明度之前烘入；超出预合成边界的特效像素裁切。".into());
+            }
             let mask = if layer
                 .masks
                 .iter()
@@ -425,9 +437,9 @@ impl<'a> Builder<'a, '_> {
             {
                 None
             } else {
-                self.work += 5 * size(stack.width, stack.height)?;
+                self.work += 5 * size(effect_w, effect_h)?;
                 ensure!(self.work <= 64 * MB, "蒙版临时画布超限");
-                Some(self.vector(stack, raw, range, Some((w, h)), as_matte)?)
+                Some(self.vector(stack, raw, range, Some((w, h)), as_matte, local_effects)?)
             };
             Content::Bitmap {
                 effects,
@@ -437,7 +449,7 @@ impl<'a> Builder<'a, '_> {
                 as_matte,
             }
         } else {
-            Content::Vector(self.vector(stack, raw, range, None, as_matte)?)
+            Content::Vector(self.vector(stack, raw, range, None, as_matte, false)?)
         };
         Ok(Pass {
             content,
@@ -452,6 +464,7 @@ impl<'a> Builder<'a, '_> {
         range: std::ops::Range<usize>,
         mask: Option<(u32, u32)>,
         as_matte: bool,
+        local_mask: bool,
     ) -> Result<Box<PreparedAnimation>> {
         // Keep only this run and its transform ancestors. Never clone encoded
         // image assets or unrelated precomps into each prepared animation.
@@ -470,6 +483,7 @@ impl<'a> Builder<'a, '_> {
                 ensure!(self.vector_bytes <= 16 * MB, "矢量合成数据超限");
                 next = stack.layers[j]
                     .parent
+                    .filter(|_| !local_mask)
                     .map(|id| {
                         stack
                             .layers
@@ -522,7 +536,10 @@ impl<'a> Builder<'a, '_> {
                     // Use the native animated Bezier/mask implementation on an
                     // opaque carrier. Pad its edges to avoid double filtering.
                     l.layer_type = LayerType::SHAPE;
-                    if let Some(k) = &mut l.transform {
+                    if local_mask {
+                        l.parent = None;
+                        l.transform = None;
+                    } else if let Some(k) = &mut l.transform {
                         k.opacity = None;
                     }
                     l.masks
@@ -534,9 +551,12 @@ impl<'a> Builder<'a, '_> {
             l.time_remap = None;
             layers.push(l);
         }
+        let (width, height) = mask
+            .filter(|_| local_mask)
+            .unwrap_or((stack.width, stack.height));
         let part = Animation {
-            width: stack.width,
-            height: stack.height,
+            width,
+            height,
             layers,
             assets: vec![],
             in_point: -f32::MAX,
@@ -677,13 +697,18 @@ impl Stack<'_> {
                 } else {
                     &images[l.ref_id.as_ref().context("缺少图片引用")?]
                 };
+                let local_effects = child.is_some() && !effects.is_empty();
+                let (mask_w, mask_h) = if local_effects {
+                    (src.width(), src.height())
+                } else {
+                    (self.width, self.height)
+                };
                 let mask = mask
                     .as_ref()
                     .map(|prepared| -> Result<_> {
                         let out = prepared.render_frame(t, RenderConfig::default())?;
-                        let pixels =
-                            sk::PixmapRef::from_bytes(&out.pixels, self.width, self.height)
-                                .context("蒙版尺寸错误")?;
+                        let pixels = sk::PixmapRef::from_bytes(&out.pixels, mask_w, mask_h)
+                            .context("蒙版尺寸错误")?;
                         Ok(sk::Mask::from_pixmap(pixels, sk::MaskType::Alpha))
                     })
                     .transpose()?;
@@ -692,7 +717,22 @@ impl Stack<'_> {
                     quality: sk::FilterQuality::Bilinear,
                     ..Default::default()
                 };
-                if effects.is_empty() {
+                if local_effects {
+                    let mut surface =
+                        sk::Pixmap::new(mask_w, mask_h).context("预合成特效画布尺寸错误")?;
+                    surface.draw_pixmap(
+                        0,
+                        0,
+                        src.as_ref(),
+                        &Default::default(),
+                        sk::Transform::identity(),
+                        mask.as_ref(),
+                    );
+                    for effect in effects {
+                        effect.apply(&mut surface, t)?;
+                    }
+                    dst.draw_pixmap(0, 0, surface.as_ref(), &paint, m, None);
+                } else if effects.is_empty() {
                     dst.draw_pixmap(0, 0, src.as_ref(), &paint, m, mask.as_ref());
                 } else {
                     let mut surface = self.canvas()?;

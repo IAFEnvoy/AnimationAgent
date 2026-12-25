@@ -221,19 +221,8 @@ impl PeakSet {
         }
         let mut peak = Peak::EMPTY;
         while first <= last {
-            let mut level = 0usize;
-            while level + 1 < self.levels.len() {
-                let next = level + 1;
-                if next >= usize::BITS as usize {
-                    break;
-                }
-                let span = 1usize << next;
-                if first % span == 0 && first.checked_add(span - 1).is_some_and(|end| end <= last) {
-                    level = next;
-                } else {
-                    break;
-                }
-            }
+            // A level must fit the remaining range and start on its block boundary.
+            let level = first.trailing_zeros().min((last - first + 1).ilog2()) as usize;
             let entry = *self.levels.get(level)?.get(first >> level)?;
             peak.merge(entry);
             first += 1usize << level;
@@ -1336,7 +1325,7 @@ pub(super) fn paint_source(
     offset_secs: f32,
     reverse: bool,
 ) {
-    if url.is_empty() {
+    if url.is_empty() || !ui.is_rect_visible(rect) {
         return;
     }
     let path = match crate::render::resolve(root, url) {
@@ -1367,10 +1356,13 @@ pub(super) fn paint_source(
     let ctx = ui.ctx().clone();
     let data = {
         let mut state = store.lock().unwrap_or_else(|err| err.into_inner());
-        state.cache.drop_stale(&path, &source);
-        state.details.drop_stale(&path, &source);
-        state.prune_stale(&path, &source);
-        state.lookup(&request)
+        let data = state.lookup(&request);
+        if data.is_none() {
+            state.cache.drop_stale(&path, &source);
+            state.details.drop_stale(&path, &source);
+            state.prune_stale(&path, &source);
+        }
+        data
     };
     if let Some(data) = data {
         // Request detail for the same mirrored region that will be painted.
@@ -1442,6 +1434,30 @@ mod tests {
 
     fn flat_set(sample_rate: u32, frames: usize) -> PeakSet {
         peaks_from_pcm(sample_rate, &vec![0.0; frames * 2], Channels::Peak)
+    }
+
+    #[test]
+    fn pyramid_range_matches_base_scan_for_misaligned_and_partial_ranges() {
+        let base: Vec<_> = (0..37)
+            .map(|i| Peak {
+                min: -((i * 17 % 37) as f32),
+                max: (i * 23 % 37) as f32,
+            })
+            .collect();
+        let set = PeakSet::from_base(base.clone(), 36 * BLOCK_FRAMES + 1, 48_000);
+        for first in 0..base.len() + 2 {
+            let mut expected = Peak::EMPTY;
+            for last in first..base.len() + 2 {
+                if let Some(&entry) = base.get(last) {
+                    expected.merge(entry);
+                }
+                assert_eq!(
+                    set.merge_blocks(first, last),
+                    (!expected.is_empty()).then_some(expected),
+                    "blocks {first}..={last}",
+                );
+            }
+        }
     }
 
     fn build_wav(sample_rate: u32, frames: &[(f32, f32)]) -> Vec<u8> {

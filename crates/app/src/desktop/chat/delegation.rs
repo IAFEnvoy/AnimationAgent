@@ -64,11 +64,18 @@ impl Chat {
         }
         let mut result = self.progress();
         result["status"] = json!(state);
+        if matches!(state, "completed" | "applied")
+            && let Some(count) = result["plan"]["steps"].as_array().map(Vec::len)
+        {
+            result["plan"]["current"] = json!(count);
+            result["plan"]["finished"] = json!(true);
+        }
         let turn = self.current().turns.last().unwrap();
         if state == "failed" {
             result["error"] = json!(turn.note.chars().take(512).collect::<String>());
             result["can_continue_locally"] = json!(turn.can_resume());
         } else if matches!(state, "completed" | "applied") {
+            result["scenes"]=json!(turn.replies.iter().map(|r|json!({"scene":r.id,"answer":r.answer.chars().take(500).collect::<String>()})).collect::<Vec<_>>());
             result["answer"] = json!(
                 turn.replies[0]
                     .answer
@@ -178,5 +185,39 @@ fn gate_waits_for_resume_and_disconnect_cancels() {
             gate.store(RUN, SeqCst);
         }
         assert_eq!(job.join().unwrap().is_err(), cancel);
+    }
+}
+
+pub(super) fn check_verdict(replies: &[Reply]) -> Result<()> {
+    let [review] = replies else {
+        anyhow::bail!("视觉复核数量异常")
+    };
+    ensure!(review.change.is_none(), "视觉评审不得修改工程");
+    let answer = review
+        .history
+        .last()
+        .filter(|m| m["role"] == "assistant")
+        .and_then(|m| m["content"].as_str())
+        .context("缺少视觉评审回复")?
+        .trim();
+    ensure!(
+        answer == "PASS",
+        "候选帧未通过视觉复核：{}",
+        answer.chars().take(240).collect::<String>()
+    );
+    Ok(())
+}
+#[test]
+fn visual_verdict_requires_explicit_review_without_edits() {
+    for (word, pass) in [
+        ("PASS", true),
+        ("REJECT: 主体裁切", false),
+        ("PASS?", false),
+    ] {
+        let reply = Reply {
+            change: None,
+            history: vec![json!({"role":"assistant","content":word})],
+        };
+        assert_eq!(check_verdict(&[reply]).is_ok(), pass);
     }
 }

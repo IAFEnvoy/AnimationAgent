@@ -138,6 +138,47 @@ pub(super) fn grade(el: Node) -> [f32; 3] {
         (1. + num(f, "saturation", 0.) / 100.).clamp(0., 2.),
     ]
 }
+
+fn enabled_filters(el: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    child(el, "filters")
+        .into_iter()
+        .flat_map(|list| list.children())
+        .filter(|v| v.is_element() && !matches!(v.attribute("enabled"), Some("false" | "0")))
+}
+
+fn static_filter_signature(el: Node<'_>) -> impl Iterator<Item = &str> {
+    enabled_filters(el)
+        .filter(|f| !f.has_tag_name("AdjustColorFilter") || num(*f, "hue", 0.) != 0.)
+        .map(|f| &f.document().input_text()[f.range()])
+}
+
+fn gradient_glow_color(filter: Node<'_>) -> Option<(&str, f32)> {
+    filter
+        .children()
+        .filter(|n| n.has_tag_name("GradientEntry"))
+        .filter_map(|n| {
+            let alpha = num(n, "alpha", 1.).clamp(0., 1.);
+            (alpha > 0.).then_some((n.attribute("color")?, alpha, num(n, "ratio", 0.)))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)))
+        .map(|(color, alpha, _)| (color, alpha))
+}
+
+pub(super) fn blend(el: Node) -> Option<&'static str> {
+    Some(match el.attribute("blendMode").unwrap_or("normal") {
+        "normal" | "layer" => "normal",
+        "add" | "additive" => "additive",
+        "hardlight" | "hardLight" => "hardLight",
+        "multiply" => "multiply",
+        "screen" => "screen",
+        "overlay" => "overlay",
+        "darken" => "darken",
+        "lighten" => "lighten",
+        "difference" => "difference",
+        _ => return None,
+    })
+}
+
 fn effect(o: &mut V, params: V, clock: &[V]) {
     if !o["animations"]["xfl"].is_object() {
         let name = "Animate 时间轴";
@@ -191,14 +232,14 @@ impl Builder<'_> {
         {
             o["compositeMode"] = json!("entity");
         }
-        let Some(filters) = child(el, "filters") else {
-            return Ok(());
-        };
-        for (index, filter) in filters
-            .children()
-            .filter(|v| v.is_element() && !matches!(v.attribute("enabled"), Some("false" | "0")))
-            .enumerate()
+        if keys
+            .iter()
+            .skip(1)
+            .any(|key| static_filter_signature(el).ne(static_filter_signature(key.el)))
         {
+            self.warn("随关键帧变化的复杂滤镜使用起始滤镜栈");
+        }
+        for (index, filter) in enabled_filters(el).enumerate() {
             if index >= 8 {
                 self.warn("单个实例仅映射前八个启用的滤镜");
                 break;
@@ -247,12 +288,28 @@ impl Builder<'_> {
                         clock,
                     );
                 }
+                "GradientGlowFilter" => {
+                    if let Some((color, alpha)) = gradient_glow_color(filter) {
+                        effect(
+                            o,
+                            json!({"type":"glow","size":(x+y)*0.5,"intensity":intensity*alpha,"color":color}),
+                            clock,
+                        );
+                        self.warn("渐变发光使用代表色外发光近似，渐变和偏移已降级");
+                    } else {
+                        self.warn("渐变发光没有可用的不透明色标，已跳过");
+                    }
+                }
                 "AdjustColorFilter" => {
                     let [brightness, contrast, saturation] = grade(el);
                     o["aaColorGrade"] = json!({"enabled":true,"brightness":brightness,"contrast":contrast,"saturation":saturation});
                     if num(filter, "hue", 0.) != 0. {
                         self.warn("调整颜色滤镜未保留色相旋转");
                     }
+                }
+                "BevelFilter" | "GradientBevelFilter" => {
+                    self.warn("斜角和渐变斜角滤镜已跳过");
+                    continue;
                 }
                 _ => {
                     self.warn("未映射的 Animate 滤镜已跳过");
@@ -261,9 +318,13 @@ impl Builder<'_> {
             }
             if ["inner", "knockout", "hideObject"]
                 .iter()
-                .any(|&k| filter.attribute(k) == Some("true"))
+                .any(|&k| matches!(filter.attribute(k), Some("true" | "1")))
+                || matches!(filter.attribute("type"), Some("inner" | "full"))
             {
                 self.warn("滤镜的内侧、挖空或隐藏原对象选项未保留");
+            }
+            if num(filter, "quality", 1.) > 1. && kind != "AdjustColorFilter" {
+                self.warn("滤镜的质量级数使用默认采样");
             }
         }
         Ok(())

@@ -2,6 +2,80 @@ use super::*;
 use roxmltree::Document as Xml;
 
 #[test]
+fn classic_xfl_eases_sample_each_property_and_preserve_endpoints() -> Result<()> {
+    let doc = Xml::parse(
+        r#"<DOMDocument><timelines><DOMTimeline><layers><DOMLayer><frames>
+      <DOMFrame duration="4" tweenType="motion" hasCustomEase="true" useSingleEaseCurve="false">
+        <tweens>
+          <CustomEase target="position"><Point/><Point x="0.1"/><Point x="0.4" y="1.2"/><Point x="0.5" y="1.2"/><Point x="0.6" y="1.2"/><Point x="0.9" y="1"/><Point x="1" y="1"/></CustomEase>
+          <CustomEase target="scale"><Point/><Point x="0.2"/><Point x="0.4"/><Point x="1" y="1"/></CustomEase>
+        </tweens>
+        <elements><DOMRectangleObject name="box" objectWidth="10" objectHeight="10"/></elements>
+      </DOMFrame>
+      <DOMFrame index="4"><elements><DOMRectangleObject name="box" objectWidth="10" objectHeight="10">
+        <matrix><Matrix a="2" d="2" tx="100"/></matrix>
+      </DOMRectangleObject></elements></DOMFrame>
+    </frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>"#,
+    )?;
+    let scenes = build(&doc, &[], &HashMap::new(), 20.)?;
+    let scene = &scenes[0].scene;
+    let obj = arr(&scene["setup"], "objects")
+        .iter()
+        .find(|o| o["name"] == "box")
+        .unwrap();
+    let keys = arr(&obj["animations"]["xfl"]["tracks"][0], "keyframes");
+    assert_eq!(keys.len(), 5);
+    let end_x = n(&keys[4], "x", 0.);
+    assert!(end_x > 99.);
+    assert!((n(&keys[2], "x", 0.) - 1.2 * end_x).abs() < 0.01);
+    assert!(n(&keys[2], "scaleX", 1.) < 1.4);
+    assert!((n(&keys[4], "scaleX", 1.) - 2.).abs() < 0.001);
+    assert!(scenes[0].notes.iter().any(|n| n.contains("按源帧采样")));
+    Ok(())
+}
+
+#[test]
+fn xfl_bone_pose_brush_and_complex_filter_have_explicit_fallbacks() -> Result<()> {
+    let doc = Xml::parse(
+        r##"<DOMDocument><timelines><DOMTimeline><layers><DOMLayer layerType="pose"><frames>
+      <DOMFrame duration="4" tweenType="motion"><elements><DOMShape name="rig" blendMode="hardlight">
+        <strokes><StrokeStyle index="1"><ArtBrushStroke weight="4" brushName="Ink"><fill><SolidColor color="#333333"/></fill><PressurePoint pressure="0.8"/></ArtBrushStroke></StrokeStyle></strokes>
+        <edges><Edge strokeStyle="1" edges="!0 0|200 0"/></edges>
+        <filters><GradientGlowFilter blurX="6" blurY="4" type="inner" quality="2"><GradientEntry color="#FFFFFF" alpha="0" ratio="0"/><GradientEntry color="#457B9D" alpha="0.5" ratio="0.5"/></GradientGlowFilter><BevelFilter/></filters>
+      </DOMShape></elements></DOMFrame>
+      <DOMFrame index="4"><elements><DOMShape name="rig" blendMode="hardlight">
+        <strokes><StrokeStyle index="1"><SolidStroke weight="4"><fill><SolidColor color="#333333"/></fill></SolidStroke></StrokeStyle></strokes>
+        <edges><Edge strokeStyle="1" edges="!0 0|200 0"/></edges>
+      </DOMShape></elements></DOMFrame>
+    </frames></DOMLayer></layers></DOMTimeline></timelines></DOMDocument>"##,
+    )?;
+    let scenes = build(&doc, &[], &HashMap::new(), 20.)?;
+    let scene = &scenes[0];
+    let obj = arr(&scene.scene["setup"], "objects")
+        .iter()
+        .find(|o| o["name"] == "rig")
+        .unwrap();
+    assert_eq!(obj["blendMode"], "hardLight");
+    let style = &obj["aaVector"]["frames"][0]["styles"][0];
+    assert_eq!(style["brush"], "SolidStroke");
+    assert_eq!(style["brushSource"]["brushName"], "Ink");
+    let tracks = arr(&obj["animations"]["xfl"], "tracks");
+    assert_eq!(tracks[0]["keyframes"][0]["aaHold"], true);
+    assert_eq!(tracks[1]["effectParams"]["color"], "#457B9D");
+    for term in [
+        "骨骼层",
+        "艺术笔刷",
+        "压力",
+        "渐变发光",
+        "斜角",
+        "起始滤镜栈",
+    ] {
+        assert!(scene.notes.iter().any(|n| n.contains(term)), "{term}");
+    }
+    Ok(())
+}
+
+#[test]
 fn nested_events_follow_symbol_lifetime_and_stream_phase() -> Result<()> {
     let doc = Xml::parse(
         r#"<DOMDocument><media><DOMSoundItem name="tone" soundDataHRef="tone.dat" sampleCount="800" format="8000 16bit Mono"/></media><timelines><DOMTimeline><layers><DOMLayer><frames>

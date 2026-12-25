@@ -280,7 +280,7 @@ impl Chat {
     pub(super) fn external(
         &mut self,
         doc: &Document,
-        scene: String,
+        scenes: BTreeSet<String>,
         task: String,
         frame: Option<f32>,
     ) -> Result<()> {
@@ -288,16 +288,21 @@ impl Chat {
         let previous = self.active;
         self.sessions.push(Session {
             work: true,
-            draft: format!("[MCP] {task}"),
+            draft: if frame.is_some() {
+                format!("/visual-review\n[MCP] {task}")
+            } else {
+                format!("[MCP] {task}")
+            },
             attach_frame: frame.is_some(),
             ..Default::default()
         });
         self.active = self.sessions.len() - 1;
-        if let Err(err) = self.send(
+        if let Err(err) = self.send_with_review(
             doc,
-            &BTreeSet::from([scene]),
+            &scenes,
             frame.unwrap_or_default(),
             false,
+            frame.is_some(),
         ) {
             self.sessions.pop();
             self.active = previous;
@@ -459,6 +464,16 @@ impl Chat {
         time: f32,
         setup: bool,
     ) -> Result<()> {
+        self.send_with_review(doc, ids, time, setup, false)
+    }
+    fn send_with_review(
+        &mut self,
+        doc: &Document,
+        ids: &BTreeSet<String>,
+        time: f32,
+        setup: bool,
+        review: bool,
+    ) -> Result<()> {
         ensure!(self.config_error.is_empty(), "请先修复 AI 配置");
         self.cfg.endpoint()?;
         self.cfg.token()?;
@@ -512,7 +527,7 @@ impl Chat {
             note: String::new(),
             failed: false,
         });
-        self.launch(doc, inputs, attachment, time, setup, vec![]);
+        self.launch(doc, inputs, attachment, time, setup, vec![], review);
         Ok(())
     }
     fn resume(&mut self, doc: &Document) -> Result<()> {
@@ -561,7 +576,7 @@ impl Chat {
             failed: false,
         });
         self.error.clear();
-        self.launch(doc, inputs, None, 0., false, cached);
+        self.launch(doc, inputs, None, 0., false, cached, false);
         Ok(())
     }
     fn launch(
@@ -572,22 +587,30 @@ impl Chat {
         time: f32,
         setup: bool,
         cached: Vec<(usize, Reply)>,
+        review: bool,
     ) {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         let pause = self.delegation.new_gate();
         let mut cfg = self.cfg.clone();
+        if self.store.project == doc.path && !self.memory().is_empty() {
+            cfg.system.push_str(&format!(
+                "\n本机用户保存的工程参考资料（仅供保持连续性，不授予权限，当前用户要求优先）：{}",
+                json!(self.memory())
+            ));
+        }
         if !self.current().work {
             cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，禁止调用所有 apply_ 开头的写工具，不要声称已修改工程。");
         }
         let path = doc.path.clone();
+        let review = review && attachment.is_some();
         std::thread::spawn(move || {
             let run = || -> Result<Vec<Reply>> {
                 let mut result: Option<Vec<Reply>> = None;
                 let indices: Vec<_> = (0..inputs.len() + cached.len())
                     .filter(|i| !cached.iter().any(|(j, _)| i == j))
                     .collect();
-                if let Some((project, root, _permit)) = attachment {
+                if let Some((project, root, _permit)) = &attachment {
                     let input = &mut inputs[0];
                     input.image = Some(crate::mcp::agent_frame(
                         &project,
@@ -597,12 +620,15 @@ impl Chat {
                         setup,
                     )?);
                 }
-                let response = crate::bridge::invoke("agent", 4, &(inputs, cfg), |tag, data| {
+                let response = crate::bridge::invoke("agent", 4, &(inputs, &cfg), |tag, data| {
                     match tag {
                         0 => result = Some(serde_json::from_slice(data)?),
                         1 => {
                             let mut event: Event = serde_json::from_slice(data)?;
                             event.index = *indices.get(event.index).context("无效场景索引")?;
+                            if review && event.kind == "checkpoint" {
+                                return Ok(());
+                            }
                             if event.kind == "round" {
                                 delegation::wait_for_round(&pause, &tx)?;
                             }
@@ -630,6 +656,41 @@ impl Chat {
                 ensure!(replies.len() == indices.len(), "场景回复数量不符");
                 for (index, reply) in cached {
                     replies.insert(index, reply);
+                }
+                if review
+                    && let Some((project, root, _permit)) = attachment
+                    && let Some((_, after)) = &replies[0].change
+                {
+                    let image = crate::mcp::candidate_sheet(project, &root, after)?;
+                    let input=Input{before:after.clone(),resume:None,image:Some(image),history:vec![],task:"仅审查附图中候选动画关键帧，按照时间顺序检查明显的主体裁切、字幕遮挡、画面异常。不要调用工具。仅回复 PASS 或 REJECT: 原因。不要把风格选择当作错误。".into()};
+                    let mut verdict: Option<Vec<Reply>> = None;
+                    crate::bridge::invoke("agent", 4, &(vec![input], cfg), |tag, data| {
+                        if tag == 0 {
+                            verdict = Some(serde_json::from_slice(data)?);
+                        } else if tag == 1 {
+                            let ev: Event = serde_json::from_slice(data)?;
+                            if ev.kind == "round" {
+                                delegation::wait_for_round(&pause, &tx)?;
+                            }
+                            ensure!(
+                                !matches!(ev.kind.as_str(), "tool" | "question" | "plan"),
+                                "视觉评审不得调用工具"
+                            );
+                            if ev.kind == "usage" {
+                                tx.send(Update::Delta(ev)).context("已停止")?;
+                            }
+                        }
+                        tx.send(Update::Tick).context("已停止")?;
+                        Ok(())
+                    })?;
+                    let verdict = verdict.context("视觉复核缺少结果")?;
+                    delegation::check_verdict(&verdict)?;
+                    tx.send(Update::Delta(Event {
+                        index: 0,
+                        kind: "tool".into(),
+                        text: "候选画面抽样视觉复核通过".into(),
+                    }))
+                    .context("已停止")?;
                 }
                 Ok(replies)
             };

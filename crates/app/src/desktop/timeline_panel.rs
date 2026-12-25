@@ -103,8 +103,9 @@ impl Studio {
         let x = |ms: f32| left + ms / total * w;
         let y = rect.top();
         let ticks = (w / 90.).round().clamp(2., 2048.) as usize;
+        let clip = ui.clip_rect();
         if self.timeline_grid {
-            for i in 1..ticks * 4 {
+            for i in visible_ticks(left, w, ticks * 4, clip, 1.) {
                 if i % 4 == 0 {
                     continue;
                 }
@@ -115,7 +116,8 @@ impl Studio {
                 );
             }
         }
-        for i in 0..=ticks {
+        // Labels can extend across the clip edge even when the tick is outside.
+        for i in visible_ticks(left, w, ticks, clip, 80.) {
             let px = left + w * i as f32 / ticks as f32;
             painter.line_segment(
                 [pos2(px, y + 17.), pos2(px, rect.bottom())],
@@ -170,7 +172,7 @@ impl Studio {
                             *position += duration(block);
                             Some(*position)
                         });
-                if let Some(nearest) = std::iter::once(0.)
+                let candidates = std::iter::once(0.)
                     .chain(boundaries)
                     .chain(edits::markers(self.doc.scene(), total))
                     .chain(beats::markers(self.doc.scene(), total))
@@ -178,12 +180,8 @@ impl Studio {
                         let object = &self.doc.objs()[i];
                         let clip = VideoClip::read(object, asset(&self.doc.p, object));
                         [clip.start_ms, clip.start_ms + clip.duration_ms()]
-                    }))
-                    .min_by(|a, b| (*a - target).abs().total_cmp(&(*b - target).abs()))
-                    .filter(|boundary| (*boundary - target).abs() / total * w <= 7.)
-                {
-                    target = nearest;
-                }
+                    }));
+                target = snap_time(target, total, w, candidates);
             }
             self.time = target;
             if resp.dragged() && self.scrub.enabled {
@@ -215,7 +213,7 @@ impl Studio {
             {
                 self.doc.block = i;
             }
-            if x(start + d) < ui.clip_rect().left() || x(start) > ui.clip_rect().right() {
+            if x(start + d) < clip.left() || x(start) > clip.right() {
                 start += d;
                 continue;
             }
@@ -422,6 +420,9 @@ impl Studio {
         }
         for ms in beats::markers(self.doc.scene(), total) {
             let px = x(ms);
+            if px < clip.left() - 3. || px > clip.right() + 3. {
+                continue;
+            }
             painter.vline(
                 px,
                 ruler_y + 16.0..=rect.bottom(),
@@ -431,6 +432,9 @@ impl Studio {
         }
         for ms in edits::markers(self.doc.scene(), total) {
             let px = x(ms);
+            if px < clip.left() - 6. || px > clip.right() + 6. {
+                continue;
+            }
             let gold = C::from_rgb(250, 190, 65);
             painter.vline(
                 px,
@@ -670,4 +674,72 @@ impl Studio {
 
 fn blocks_len(doc: &Document) -> usize {
     arr(doc.scene(), "script").len()
+}
+
+fn visible_ticks(
+    left: f32,
+    width: f32,
+    ticks: usize,
+    clip: Rect,
+    margin: f32,
+) -> std::ops::Range<usize> {
+    let index = |x: f32| (x - left) / width * ticks as f32;
+    let first = index(clip.left() - margin).floor().max(0.) as usize;
+    let last = index(clip.right() + margin).ceil();
+    let end = (last + 1.).clamp(0., (ticks + 1) as f32) as usize;
+    first.min(end)..end
+}
+
+fn snap_time(target: f32, total: f32, width: f32, candidates: impl Iterator<Item = f32>) -> f32 {
+    candidates
+        .min_by(|a, b| (*a - target).abs().total_cmp(&(*b - target).abs()))
+        .filter(|boundary| (*boundary - target).abs() / total * width <= 7.)
+        .unwrap_or(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_ruler_limits_ticks_to_scrolled_view_with_label_margin() {
+        let left = -122_000.;
+        let width = 184_320.;
+        let ticks = 2048;
+        let clip = Rect::from_min_max(pos2(0., 0.), pos2(800., 200.));
+        for (count, margin) in [(ticks, 80.), (ticks * 4, 1.)] {
+            let visible = visible_ticks(left, width, count, clip, margin);
+            assert!(visible.clone().count() < 40);
+            for i in 0..=count {
+                let x = left + width * i as f32 / count as f32;
+                if (clip.left() - margin..=clip.right() + margin).contains(&x) {
+                    assert!(visible.contains(&i), "missing tick {i} at {x}");
+                }
+            }
+        }
+        assert_eq!(visible_ticks(1000., width, ticks, clip, 80.).count(), 0);
+        assert_eq!(
+            visible_ticks(-2. * width, width, ticks, clip, 80.).count(),
+            0
+        );
+    }
+
+    #[test]
+    fn beat_snap_uses_logical_points_and_preserves_tie_order() {
+        let scene = json!({"aaBeatMarkersMs": [100_000, 100_400, -5, 4_000_000]});
+        let total = 3_600_000.;
+        let width = 64_000.;
+        let snap = |target, width| {
+            snap_time(
+                target,
+                total,
+                width,
+                std::iter::once(99_800.).chain(beats::markers(&scene, total)),
+            )
+        };
+        assert_eq!(snap(99_900., width), 99_800.);
+        assert_eq!(snap(100_250., width), 100_400.);
+        assert_eq!(snap(100_800., width), 100_800.);
+        assert_eq!(snap(100_800., width / 2.), 100_400.);
+    }
 }

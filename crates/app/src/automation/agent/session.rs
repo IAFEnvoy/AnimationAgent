@@ -110,6 +110,7 @@ async fn run(
         task,
         image,
     } = input;
+    let review = visual_review::enabled(&task, image.as_deref());
     let send = |kind: &str, text: &str| {
         let _ = events.send(Event {
             index,
@@ -124,6 +125,19 @@ async fn run(
     }
     let view = scene_view::View::new(&before);
     view.configure(&mut tools);
+    if review {
+        for tool in &mut tools {
+            if tool["function"]["name"] == "preview_scene" {
+                let function = &mut tool["function"];
+                function["description"] = json!(
+                    "Read revision-bound sampled layout coordinates for this scene. No image is generated."
+                );
+                if let Some(properties) = function["parameters"]["properties"].as_object_mut() {
+                    properties.remove("include_frame");
+                }
+            }
+        }
+    }
     let mut system = prompt(&cfg.system, edit)?;
     system["content"] = json!(format!(
         "{}\n{}",
@@ -147,6 +161,15 @@ async fn run(
         }
         (1, None)
     };
+    if review {
+        visual_review::remove_history_frames(&mut history);
+        let instructions = system["content"].as_str().unwrap();
+        system["content"] = json!(format!(
+            "{instructions}\n{} 禁止声称候选场景已经渲染或通过视觉复核。不得请求工具生成附加图片。",
+            visual_review::UNAVAILABLE
+        ));
+        send("tool", visual_review::UNAVAILABLE);
+    }
     let snapshot = view.snapshot.to_string();
     let overhead = estimate(&snapshot)
         + message_cost(&system)
@@ -297,14 +320,30 @@ async fn run(
                 send("tool", "ask_user · 已收到回答");
                 output
             } else {
-                let result = view.call(&before, name, &args, &mut preview);
+                let result = if review
+                    && name == "preview_scene"
+                    && args
+                        .get("include_frame")
+                        .is_some_and(|v| v.as_bool() != Some(false))
+                {
+                    Err(anyhow::anyhow!("写入前复核仅允许读取布局数据"))
+                } else {
+                    view.call(&before, name, &args, &mut preview)
+                };
                 match result {
                     Ok(mcp::Outcome::Read(v)) => {
                         send("tool", &format!("{name} · 已读取"));
                         v
                     }
-                    Ok(mcp::Outcome::Write(after)) => {
+                    Ok(mcp::Outcome::Write(mut after)) => {
                         ensure!(calls.len() == 1, "请将修改合为一次工具调用");
+                        let mut output = json!({"ok":true});
+                        if review {
+                            let result = visual_review::check(&before, &mut after)
+                                .context("写入前本地复核未通过")?;
+                            send("tool", result);
+                            output["review"] = json!({"mode":"local_diagnostics","rendered":false,"result":result});
+                        }
                         let count = (if name == "apply_cached_commands" {
                             preview.as_ref().unwrap_or(&args)
                         } else {
@@ -320,7 +359,8 @@ async fn run(
                         .map_or(0, Vec::len);
                         send("tool", &format!("{name} · {count} 条命令通过校验"));
                         change = Some((before.clone(), after));
-                        json!({"ok":true,"commands":count})
+                        output["commands"] = json!(count);
+                        output
                     }
                     Err(e) => {
                         if matches!(

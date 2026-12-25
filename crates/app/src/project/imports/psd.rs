@@ -1,7 +1,8 @@
-//! PSD v1 RGB/8 planar channels, raw and PackBits.
+//! PSD v1 RGB/8 planar channels.
 use super::*;
 #[cfg(test)]
 mod tests;
+mod vector_mask;
 struct Reader<'a>(&'a [u8]);
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -53,11 +54,15 @@ struct Record {
     blend: [u8; 4],
     clipped: bool,
     smart: bool,
+    vector: Option<vector_mask::VectorMask>,
+    vector_density: u8,
+    vector_feather: f32,
     alpha: f32,
     visible: bool,
     group: u32,
     mask: Option<Mask>,
 }
+#[derive(Clone)]
 struct Mask {
     x: i64,
     y: i64,
@@ -78,9 +83,13 @@ impl Mask {
         } else {
             size(self.w, self.h)?;
             let mode = channel.short()?;
-            let mut lengths =
-                Reader(channel.take(if mode == 1 { self.h as usize * 2 } else { 0 })?);
-            channel.plane(self.w as usize, self.h as usize, mode, &mut lengths)?
+            let (w, h) = (self.w as usize, self.h as usize);
+            if matches!(mode, 2 | 3) {
+                zip_plane(channel.0, w, h, mode)?
+            } else {
+                let mut lengths = Reader(channel.take(if mode == 1 { h * 2 } else { 0 })?);
+                channel.plane(w, h, mode, &mut lengths)?
+            }
         };
         let at = |x: i64, y: i64| {
             let (u, v) = (x - self.x, y - self.y);
@@ -140,6 +149,8 @@ fn record(r: &mut Reader) -> Result<Record> {
     r.byte()?;
     let mut extra = r.block()?;
     let mut m = extra.block()?;
+    let mut vector_density = 255;
+    let mut vector_feather = 0.;
     let mask = if m.0.is_empty() {
         None
     } else {
@@ -159,10 +170,12 @@ fn record(r: &mut Reader) -> Result<Record> {
             0.
         };
         if params & 4 != 0 {
-            m.take(1)?;
+            vector_density = m.byte()?;
         }
         if params & 8 != 0 {
-            m.take(8)?;
+            let f = f64::from_be_bytes(m.take(8)?.try_into()?);
+            ensure!(f.is_finite() && f >= 0., "矢量蒙版羽化半径无效");
+            vector_feather = f.min(128.) as f32;
         }
         let relative = flags & 1 != 0;
         Some(Mask {
@@ -184,6 +197,7 @@ fn record(r: &mut Reader) -> Result<Record> {
         .unwrap_or_else(|_| encoding_rs::GBK.decode(bytes).0.into_owned());
     extra.take((3 - len % 4) % 4)?;
     let mut group = 0;
+    let mut vector = None;
     while extra.0.len() >= 12 {
         if extra.take(4)? != b"8BIM" {
             break;
@@ -211,6 +225,9 @@ fn record(r: &mut Reader) -> Result<Record> {
             }
         }
         smart |= matches!(key, b"SoLd" | b"SoLE" | b"PlLd" | b"plLd");
+        if matches!(key, b"vmsk" | b"vsms") {
+            vector = Some(vector_mask::VectorMask::parse(data).unwrap_or_default());
+        }
         extra.take(odd)?;
     }
     Ok(Record {
@@ -223,11 +240,64 @@ fn record(r: &mut Reader) -> Result<Record> {
         blend,
         clipped,
         smart,
+        vector,
+        vector_density,
+        vector_feather,
         alpha,
         visible,
         group,
         mask,
     })
+}
+
+impl Record {
+    fn vector_active(&self) -> bool {
+        self.vector.as_ref().is_some_and(|v| v.active())
+    }
+
+    fn apply_masks(
+        &self,
+        img: &mut RgbaImage,
+        mut pixels: Option<Reader<'_>>,
+        (x, y): (i32, i32),
+        document: (u32, u32),
+        notes: &mut std::collections::BTreeSet<String>,
+    ) -> Result<bool> {
+        let mut applied = false;
+        if let Some(mask) = self.mask.as_ref().filter(|m| m.flags & 2 == 0) {
+            if pixels.is_some() || mask.w == 0 || mask.h == 0 {
+                let mut mask = mask.clone();
+                mask.x += i64::from(self.x) - i64::from(x);
+                mask.y += i64::from(self.y) - i64::from(y);
+                mask.apply(img, &mut pixels.take().unwrap_or(Reader(&[])))?;
+                applied = true;
+            } else {
+                notes.insert("PSD：部分图层缺少用户蒙版像素，已跳过该像素蒙版。".into());
+            }
+        }
+        if let Some(vector) = &self.vector {
+            if applied && self.channels.iter().any(|(id, _)| *id == -3) {
+                // The presence of a real user mask identifies -2 as the combined preview.
+                notes.insert(
+                    "PSD：同时含 -2 与 -3 蒙版的图层使用合并像素蒙版，避免重复应用矢量路径。"
+                        .into(),
+                );
+            } else if vector.active() {
+                vector.apply(
+                    img,
+                    (x, y),
+                    document,
+                    self.vector_density,
+                    self.vector_feather,
+                )?;
+                notes.insert("PSD：矢量路径按文档坐标栅格化并烘入透明度，羽化为高斯近似，半径上限 128 像素。".into());
+                applied = true;
+            } else if !vector.supported() {
+                notes.insert("PSD：部分矢量蒙版含开放路径或不支持的数据，已跳过这些蒙版。".into());
+            }
+        }
+        Ok(applied)
+    }
 }
 fn blend_mode(
     key: &[u8; 4],
@@ -342,8 +412,9 @@ impl Batch {
         let mut section = r.block()?;
         let start = self.items.len();
         let note_start = self.notices.len();
-        let (mut empty, mut no_rgb, mut masks) = (0usize, 0usize, 0usize);
+        let (mut empty, mut no_rgb, mut masks, mut pixel_masks) = (0usize, 0usize, 0usize, 0usize);
         let mut group_masks = 0;
+        let mut mask_notes = std::collections::BTreeSet::new();
         let mut degraded = std::collections::BTreeSet::new();
         let (mut previews, mut missing, mut baked, mut orphan, mut clipped_groups) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
@@ -383,6 +454,7 @@ impl Batch {
                                         visible: layer.visible,
                                         blend: if &layer.blend == b"pass" {
                                             if layer.clipped
+                                                || layer.vector_active()
                                                 || layer
                                                     .mask
                                                     .as_ref()
@@ -486,15 +558,9 @@ impl Batch {
                             base = None;
                             continue;
                         };
-                        let mut mask = layer.mask.filter(|m| m.flags & 2 == 0);
-                        if plane.is_none() && mask.as_ref().is_some_and(|m| m.w != 0 && m.h != 0) {
-                            self.notices.push(format!(
-                                "PSD：组「{}」缺少用户蒙版通道，未应用组蒙版。",
-                                layer.name
-                            ));
-                            mask = None;
-                        }
-                        if (mask.is_some() || outer.is_some())
+                        if (layer.mask.as_ref().is_some_and(|m| m.flags & 2 == 0)
+                            || layer.vector.is_some()
+                            || outer.is_some())
                             && self.items[start..].iter().any(|item| {
                                 item.layer
                                     .as_ref()
@@ -506,11 +572,13 @@ impl Batch {
                                 "PSD 组蒙版超过批次像素上限"
                             );
                             let mut canvas = RgbaImage::from_pixel(w, h, image::Rgba([255; 4]));
-                            if let Some(mut mask) = mask {
-                                mask.x += i64::from(layer.x);
-                                mask.y += i64::from(layer.y);
-                                mask.apply(&mut canvas, &mut plane.unwrap_or(Reader(&[])))?;
-                            }
+                            let applied = layer.apply_masks(
+                                &mut canvas,
+                                plane,
+                                (0, 0),
+                                (w, h),
+                                &mut mask_notes,
+                            )?;
                             if let Some(b) = &outer {
                                 b.apply(&mut canvas, 0, 0);
                             }
@@ -519,18 +587,20 @@ impl Batch {
                                     *a = ((*a as u16 * p[3] as u16 + 127) / 255) as u8;
                                 }
                             }
-                            let pic = self.png(canvas)?;
-                            self.still(format!("{} · 组蒙版", layer.name), pic, "PSD 组蒙版")?;
-                            self.items.last_mut().unwrap().layer = Some(Layer {
-                                folders: path.clone(),
-                                document: start,
-                                title: name.clone(),
-                                center: [0.; 2],
-                                alpha: 1.,
-                                visible: true,
-                                blend: "psdGroupMask".into(),
-                            });
-                            group_masks += 1;
+                            if applied || outer.is_some() {
+                                let pic = self.png(canvas)?;
+                                self.still(format!("{} · 组蒙版", layer.name), pic, "PSD 组蒙版")?;
+                                self.items.last_mut().unwrap().layer = Some(Layer {
+                                    folders: path.clone(),
+                                    document: start,
+                                    title: name.clone(),
+                                    center: [0.; 2],
+                                    alpha: 1.,
+                                    visible: true,
+                                    blend: "psdGroupMask".into(),
+                                });
+                                group_masks += 1;
+                            }
                         }
                         if let Some(c) = coverage.as_ref().filter(|c| c.visible)
                             && let Some(parent) =
@@ -572,7 +642,7 @@ impl Batch {
                     size(layer.w, layer.h)?;
                     let mut img = RgbaImage::from_pixel(layer.w, layer.h, image::Rgba([255; 4]));
                     let mut mask_data = None;
-                    for (id, len) in layer.channels {
+                    for &(id, len) in &layer.channels {
                         let mut c = Reader(info.take(len)?);
                         if id == -2 {
                             mask_data = Some(c);
@@ -584,16 +654,27 @@ impl Batch {
                         let mode = c.short()?;
                         let mut lengths =
                             Reader(c.take(if mode == 1 { layer.h as usize * 2 } else { 0 })?);
-                        let data =
-                            c.plane(layer.w as usize, layer.h as usize, mode, &mut lengths)?;
+                        let data = match mode {
+                            2 | 3 => zip_plane(c.0, layer.w as usize, layer.h as usize, mode)?,
+                            _ => c.plane(layer.w as usize, layer.h as usize, mode, &mut lengths)?,
+                        };
                         let channel = if id < 0 { 3 } else { id as usize };
                         for (p, x) in img.pixels_mut().zip(data) {
                             p[channel] = x;
                         }
                     }
-                    if let (Some(mask), Some(mut data)) = (layer.mask, mask_data) {
-                        mask.apply(&mut img, &mut data)?;
+                    let has_pixel_mask = layer.mask.as_ref().is_some_and(|m| {
+                        m.flags & 2 == 0 && (mask_data.is_some() || m.w == 0 || m.h == 0)
+                    });
+                    if layer.apply_masks(
+                        &mut img,
+                        mask_data,
+                        (layer.x, layer.y),
+                        (w, h),
+                        &mut mask_notes,
+                    )? {
                         masks += 1;
+                        pixel_masks += usize::from(has_pixel_mask);
                     }
                     if !layer.clipped
                         && layer.visible
@@ -655,10 +736,11 @@ impl Batch {
         self.notices.insert(
             note_start,
             format!(
-                "PSD · {name} · {w} × {h} · 可用图层 {} · 烘入像素蒙版 {masks} 个",
+                "PSD · {name} · {w} × {h} · 可用图层 {} · 烘入像素蒙版 {pixel_masks} 个 · 蒙版烘入图层 {masks} 个",
                 self.items.len() - start - group_masks
             ),
         );
+        self.notices.extend(mask_notes);
         if group_masks > 0 {
             self.notices.push(format!("PSD：已导入 {group_masks} 个组蒙版，按文档画布裁切。请与组内图层一起放置；隐藏蒙版层可关闭蒙版。"));
         }
@@ -713,8 +795,20 @@ impl Batch {
             self.notices
                 .push("PSD：没有可用的独立像素层，改用合成图，不能分层编辑。".into());
         } else {
-            self.notices.push("PSD 保留分组、像素层、位置、透明度、可见性和支持的混合模式。用户像素蒙版按密度和羽化近似烘入透明度；矢量蒙版及图层样式未还原。".into());
+            self.notices.push("PSD 保留分组、像素层、位置、透明度、可见性和支持的混合模式。用户像素蒙版按密度和羽化近似烘入透明度。图层样式仅取决于文件中保存的像素。".into());
         }
         Ok(())
     }
+}
+
+fn zip_plane(bytes: &[u8], w: usize, h: usize, mode: u16) -> Result<Vec<u8>> {
+    let mut pixels = inflate(bytes, w * h)?;
+    if mode == 3 {
+        for row in pixels.chunks_exact_mut(w) {
+            for x in 1..w {
+                row[x] = row[x].wrapping_add(row[x - 1]);
+            }
+        }
+    }
+    Ok(pixels)
 }

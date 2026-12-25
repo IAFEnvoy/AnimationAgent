@@ -81,6 +81,19 @@ async def exercise(root, kind, live):
                             assert (await call(session,'get_agent_task',**ref))['status']=='pending_confirmation'
                             assert field(await session.call_tool('control_agent_task',dict(**ref,action='resume')),'is_error','isError')
                             assert field(await session.call_tool('request_agent_task',job),'is_error','isError')
+                            q=await call(session,'request_agent_task',**job,enqueue=True)
+                            assert q['position']==1 and q['status']=='queued'
+                            q2=await call(session,'request_agent_task',**dict(job,task='second'),enqueue=True)
+                            assert q2['position']==2
+                            status=await call(session,'list_agent_tasks')
+                            assert status['latest']['status']=='pending_confirmation' and len(status['queue'])==2
+                            for item in (q,q2):
+                                t=dict(task_id=item['task_id'])
+                                assert (await call(session,'get_agent_task',**t))['position']==1
+                                assert (await call(session,'control_agent_task',**t,action='stop'))['status']=='stopped'
+                                assert (await call(session,'get_agent_task',**t))['status']=='stopped'
+                            status=await call(session,'list_agent_tasks')
+                            assert len(status['history'])==2 and not status['queue']
                             assert await call(session,'read_scene',scene=scene) == current
                     elif kind == 'source':
                         snap = await call(session,'read_source')

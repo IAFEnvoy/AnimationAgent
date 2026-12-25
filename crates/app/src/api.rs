@@ -10,6 +10,8 @@ use std::{
     path::PathBuf,
     time::Duration,
 };
+#[path = "ai/video.rs"]
+pub(crate) mod video;
 
 #[cfg(test)]
 pub const TTS: &str = include_str!("../data/speech.json");
@@ -88,6 +90,7 @@ pub struct Profile {
 struct Workflow {
     steps: Vec<Step>,
     output: V,
+    video_task: Option<video::TaskSpec>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -189,6 +192,12 @@ impl Profile {
     pub fn recognition(&self) -> bool {
         serde_json::from_str::<V>(&self.adapter).is_ok_and(|v| v["output"]["text"].is_string())
     }
+    pub fn synthesis(&self) -> bool {
+        serde_json::from_str::<V>(&self.adapter).is_ok_and(|v| v["output"]["audio"].is_string())
+    }
+    pub fn video(&self) -> bool {
+        serde_json::from_str::<V>(&self.adapter).is_ok_and(|v| v["output"]["video"].is_string())
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.name.trim().is_empty(), "请填写服务名");
         let url = Url::parse(&self.base).context("请填写完整 API 基址")?;
@@ -211,8 +220,12 @@ impl Profile {
         }
         ensure!(
             (1..=12).contains(&w.steps.len())
-                && (w.output["audio"].is_string() ^ w.output["text"].is_string()),
-            "需 1–12 步，输出 audio 或 text"
+                && ["audio", "text", "video"]
+                    .into_iter()
+                    .filter(|key| w.output[*key].is_string())
+                    .count()
+                    == 1,
+            "需 1–12 步，并声明一种输出 audio、text 或 video"
         );
         let mut seen = HashSet::new();
         for s in &w.steps {
@@ -271,6 +284,11 @@ impl Profile {
                 .find(|s| !done.contains(&s.id) && s.needs.iter().all(|x| done.contains(x)))
                 .context("步骤依赖不存在或成环")?;
             done.insert(next.id.clone());
+        }
+        match (&w.video_task, w.output["video"].is_string()) {
+            (Some(spec), true) => spec.validate(&w)?,
+            (None, false) => {}
+            _ => bail!("视频输出必须配有 video_task"),
         }
         Ok(())
     }
@@ -471,7 +489,9 @@ async fn request(client: &Client, s: &Step, ctx: &V, key: &str) -> Result<V> {
             return Ok(body);
         }
         ensure!(
-            !matches!(value.as_str(), "failed" | "error" | "cancelled"),
+            !["failed", "error", "cancelled", "canceled"]
+                .iter()
+                .any(|state| value.eq_ignore_ascii_case(state)),
             "服务任务失败"
         );
         if attempt < p.max_attempts {
@@ -490,6 +510,7 @@ pub fn speech(
     lines: Vec<V>,
     mut sink: impl FnMut(u32, &[u8]) -> Result<()>,
 ) -> Result<()> {
+    ensure!(p.synthesis(), "未选择配音服务");
     runtime()?.block_on(async {
         for line in lines {
             let out = p.run(line).await?;

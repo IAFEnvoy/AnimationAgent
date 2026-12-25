@@ -1,6 +1,7 @@
 //! Non-destructive Animate editing. No caller-provided engine command names or file writes.
 mod keys;
 mod lips;
+pub mod xfl;
 use anicraft_engine::Session;
 use anyhow::{Context, Result, ensure};
 pub use lips::lip_keys;
