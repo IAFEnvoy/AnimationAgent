@@ -8,7 +8,7 @@ description: 连接 AnimationAgent 的桌面或后台 MCP，读取工程、预�
 ## 选择连接方式
 
 - 工程已经打开：点右下角「MCP → 启动 HTTP 并记住此工程 → 复制 HTTP 配置」。客户端只需复制出的 URL，不配置认证头或环境变量。仅绑定 `127.0.0.1`，本机其他程序也可读写，只在可信设备使用，不要转发端口。
-- 委托桌面内置 Agent：先 `read_scene`，再用最新 `scene`、`revision`、`task` 调用 `request_agent_task`。`pending_confirmation` 表示等用户启动，`started` 表示当前监听已开启接管且任务已启动。均不是完成信号，不重复派发；等用户采纳后重读场景。
+- 委托桌面内置 Agent：先 `read_scene`，再用最新 `scene`、`revision`、`task` 调用 `request_agent_task`。`pending_confirmation` 表示等用户启动，`started` 表示当前监听已开启接管且任务已启动。完全接管会自动写入通过校验的方案，但启动不代表完成。保存 task_id 并低频调用 get_agent_task；awaiting_user 和 awaiting_confirmation 请用户在桌面处理，applied 后重读场景。不要重派。仅在用户要求时用 control_agent_task 的 pause、resume、stop；暂停在下一轮前生效。视觉模型可选 visual_review=true 和 time_ms，外发截图另需确认。
 - 离线工程：让客户端用 stdio 启动安装目录的 `animation-agent.exe`，参数为 `mcp-editor` 和工程绝对路径。不要同时用后台和桌面写同一工程。
 - 后台 HTTP：从安装目录运行（后台 Agent 可能外发数据并产生费用）：
 

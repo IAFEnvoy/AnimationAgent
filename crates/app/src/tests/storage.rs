@@ -56,6 +56,75 @@ fn xml_external_rebase_and_drift() -> Result<()> {
 }
 
 #[test]
+fn faa_copy_and_portable_bundle_preserve_external_media_and_extensions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("work/copy"))?;
+    fs::create_dir(root.join("media"))?;
+    for (name, data) in [
+        ("脸.png", "image"),
+        ("声.wav", "voice"),
+        ("声.timing.json", "[]"),
+    ] {
+        fs::write(root.join("media").join(name), data)?;
+    }
+
+    let source = root.join("work/source.anime");
+    let original = json!({
+        "meta": {"version":"2.0.0"},
+        "episodes": [{"id":"ep","scenes":[]}],
+        "screenplays": {"ep":{"scenes":[{
+            "id":"scene",
+            "setup": {"objects":[{
+                "id":"face", "type":"symbol", "aaShearX":0.25,
+                "materials":[{"id":"mat","type":"static","url":"../media/脸.png"}],
+                "animations":{"act":{"tracks":[
+                    {"trackType":"transform","aaMuted":true,"keyframes":[{"time":0,"aaShearX":0.5}]},
+                    {"trackType":"effect","effectParams":{"type":"shatter","aaFragments":true,"aaSeed":42}}
+                ]}}
+            }],"renderChain":["face"]},
+            "script":[{"id":"line","actions":[],"ttsConfig":{"audioPath":"../media/声.wav"}}]
+        }]}}
+    });
+    let bytes = serde_json::to_vec(&original)?;
+    fs::write(&source, &bytes)?;
+    let mut doc = Document::open(&source)?;
+    let copy = root.join("work/copy/copy.aaproj");
+    doc.save_copy(&copy)?;
+    assert_eq!(fs::read(&source)?, bytes);
+    assert!(doc.warnings.is_empty());
+    let mut expected = original["screenplays"]["ep"]["scenes"][0].clone();
+    expected["setup"]["objects"][0]["materials"][0]["url"] = json!("../../media/脸.png");
+    expected["script"][0]["ttsConfig"]["audioPath"] = json!("../../media/声.wav");
+    assert_eq!(*doc.scene(), expected);
+    assert_eq!(doc.p["screenplays"]["ep"]["scenes"][0], expected);
+    let index = package::index(&copy)?;
+    assert_eq!(index.len(), 3);
+    assert!(index.contains_key("../../media/声.timing.json"));
+
+    let pack = root.join("portable.aapack");
+    Plan::new(&copy, None)?.write(&pack)?;
+    fs::rename(root.join("media"), root.join("moved"))?;
+    let out = root.join("out");
+    let unpacked = share::unpack(&pack, &out, None)?;
+    let doc = Document::open(&unpacked)?;
+    assert!(doc.warnings.is_empty());
+    let image_path = share::portable("../../media/脸.png")?;
+    let audio_path = share::portable("../../media/声.wav")?;
+    expected["setup"]["objects"][0]["materials"][0]["url"] = json!(image_path);
+    expected["script"][0]["ttsConfig"]["audioPath"] = json!(audio_path);
+    assert_eq!(*doc.scene(), expected);
+    assert_eq!(doc.p["screenplays"]["ep"]["scenes"][0], expected);
+    assert_eq!(fs::read(out.join(image_path))?, b"image");
+    assert_eq!(fs::read(out.join(&audio_path))?, b"voice");
+    assert_eq!(
+        fs::read(out.join(audio_path).with_extension("timing.json"))?,
+        b"[]"
+    );
+    Ok(())
+}
+
+#[test]
 fn delta_reuses_only_verified_content() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

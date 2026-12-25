@@ -248,7 +248,7 @@ mod tests {
 // intersected with its inner layers, before that outer union is evaluated.
 #[derive(Default)]
 pub(in crate::render) struct Nested<'a> {
-    groups: std::collections::BTreeMap<&'a str, Vec<(&'a V, Aff, Nested<'a>)>>,
+    groups: std::collections::BTreeMap<(bool, &'a str), Vec<(&'a V, Aff, Nested<'a>)>>,
     blocked: bool,
 }
 impl<'a> Nested<'a> {
@@ -283,13 +283,9 @@ impl<'a> Nested<'a> {
                 {
                     continue;
                 }
-                let group = st(child, "aaMaskGroup");
-                let group = if group.is_empty() {
-                    st(child, "id")
-                } else {
-                    group
-                };
-                let parts = result.groups.entry(group).or_default();
+                let layer = super::super::frame::mask_layer(objects, child);
+                let key = (layer.is_some(), layer.unwrap_or_else(|| st(child, "id")));
+                let parts = result.groups.entry(key).or_default();
                 let (transform, _, opacity) = world(child);
                 if opacity <= 0. || super::n(child, "alpha", 1.) <= 0. {
                     continue;
@@ -429,10 +425,11 @@ mod nested_tests {
     fn nested_union_then_intersection_and_cycle_guard() {
         let objects = vec![
             json!({"type":"mask","id":"outer","parentId":"layer"}),
-            json!({"type":"mask","id":"left","aaMaskGroup":"sides"}),
-            json!({"type":"mask","id":"right","aaMaskGroup":"sides"}),
+            json!({"type":"mask","id":"left","parentId":"sides","aaMaskGroup":"sides"}),
+            json!({"type":"mask","id":"right","parentId":"sides","aaMaskGroup":"sides"}),
             json!({"type":"mask","id":"bar"}),
             json!({"type":"composite","id":"layer"}),
+            json!({"type":"composite","id":"sides"}),
         ];
         let world = |o: &V| {
             let identity = Aff(1., 0., 0., 0., 1., 0.);
@@ -466,6 +463,20 @@ mod nested_tests {
         for (x, y, alpha) in [(2, 16, 255), (29, 16, 255), (16, 16, 0), (2, 3, 0)] {
             assert_eq!(img[(x, y)][3], alpha);
         }
+        let mut detached = objects.clone();
+        detached[2]["parentId"] = V::Null;
+        let detached_links = [
+            (&detached[1], vec![("", "layer")]),
+            (&detached[2], vec![("", "layer")]),
+            (&detached[3], vec![("", "outer")]),
+        ];
+        let clipped = render(Nested::build(
+            &detached[0],
+            &detached,
+            &detached_links,
+            &world,
+        ));
+        assert!(clipped.pixels().all(|p| p[3] == 0));
         active.push((&objects[0], vec![("", "bar")]));
         let blocked = render(Nested::build(&objects[0], &objects, &active, &world));
         assert!(blocked.pixels().all(|p| p[3] == 0));

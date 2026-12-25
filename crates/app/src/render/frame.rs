@@ -135,6 +135,16 @@ fn container<'a>(o: &'a V, map: &HashMap<&'a str, &'a V>) -> &'a str {
     }
     ""
 }
+pub(super) fn mask_layer<'a>(objects: &[V], mask: &'a V) -> Option<&'a str> {
+    let id = st(mask, "aaMaskGroup");
+    (!id.is_empty()
+        && objects
+            .iter()
+            .any(|o| o["id"] == id && o["type"] == "composite")
+        && within(objects, mask, id))
+    .then_some(id)
+}
+
 fn valid_mask_target<'a>(
     objects: &[V],
     map: &HashMap<&'a str, &'a V>,
@@ -144,11 +154,9 @@ fn valid_mask_target<'a>(
     // XFL contours live inside a mask layer (possibly in nested symbols).
     // The layer clips its siblings, so compare its outer pass with the target's.
     // A detached contour must not inherit its former layer's scope.
-    let group = st(mask, "aaMaskGroup");
-    let source = map
-        .get(group)
+    let source = mask_layer(objects, mask)
+        .and_then(|id| map.get(id))
         .copied()
-        .filter(|layer| layer["type"] == "composite" && within(objects, mask, group))
         .unwrap_or(mask);
     let id = st(target, "id");
     !id.is_empty()
@@ -679,7 +687,7 @@ impl Renderer {
                 }
             }
             let start = masks.len();
-            let mut groups = std::collections::BTreeMap::<&str, Vec<&V>>::new();
+            let mut groups = std::collections::BTreeMap::<_, Vec<&V>>::new();
             for (a, targets) in &active_masks {
                 if !targets
                     .iter()
@@ -687,9 +695,11 @@ impl Renderer {
                 {
                     continue;
                 }
-                let group = st(a, "aaMaskGroup");
-                let id = if group.is_empty() { st(a, "id") } else { group };
-                groups.entry(id).or_default().push(a);
+                let layer = mask_layer(&f.objects, a);
+                groups
+                    .entry((layer.is_some(), layer.unwrap_or_else(|| st(a, "id"))))
+                    .or_default()
+                    .push(a);
             }
             let mut hit_clips = Vec::new();
             for group in groups.values() {
@@ -814,6 +824,7 @@ impl Renderer {
                 [1., 0., 0., 0.],
                 [0., 1., 0., 0.],
             ];
+            let mut hit_background = None;
             if o["textBackgroundEnabled"] == true {
                 let mut bg = item;
                 bg[2] = rgb(st(o, "textBackgroundColor"));
@@ -832,6 +843,15 @@ impl Renderer {
                     bw + 2. * padx,
                     bh + 2. * pady,
                 ];
+                if bg[2][3] > 0. {
+                    let [a, b, ..] = bg;
+                    hit_background = Some(transform::HitBackground {
+                        inverse: Aff(a[0], a[1], a[2], b[0], b[1], b[2]).inv(),
+                        size: [bg[5][2], bg[5][3]],
+                        radius: bg[5][1],
+                        ellipse: bg[3][0] > 0.5,
+                    });
+                }
                 batches.entry(owner).or_default().push(items.len());
                 items.push(bg);
                 textures.push(self.cache[""].clone());
@@ -1110,6 +1130,8 @@ impl Renderer {
                     id: st(o, "id").into(),
                     transform: m,
                     parent,
+                    ellipse: mask[0] > 0.5,
+                    background: hit_background,
                     alpha: video
                         .map_or_else(|| self.hit_maps.get(&key).cloned(), |frame| frame.alpha),
                     clips: hit_clips,

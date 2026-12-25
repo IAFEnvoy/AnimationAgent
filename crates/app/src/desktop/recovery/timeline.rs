@@ -5,6 +5,7 @@ pub(super) enum Kind {
     Pending,
     Saved,
     Before,
+    Takeover,
     Manual,
 }
 impl Kind {
@@ -13,19 +14,27 @@ impl Kind {
             Self::Pending => "pending",
             Self::Saved => "saved",
             Self::Before => "before",
+            Self::Takeover => "takeover",
             Self::Manual => "manual",
         }
     }
     pub(super) fn parse(path: &Path) -> Option<Self> {
-        [Self::Pending, Self::Saved, Self::Before, Self::Manual]
-            .into_iter()
-            .find(|k| path.extension().is_some_and(|ext| ext == k.extension()))
+        [
+            Self::Pending,
+            Self::Saved,
+            Self::Before,
+            Self::Takeover,
+            Self::Manual,
+        ]
+        .into_iter()
+        .find(|k| path.extension().is_some_and(|ext| ext == k.extension()))
     }
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Pending => "待恢复",
             Self::Saved => "保存时",
             Self::Before => "自动 · 保存前",
+            Self::Takeover => "MCP 完全接管前",
             Self::Manual => "手动",
         }
     }
@@ -34,6 +43,7 @@ impl Kind {
             Self::Pending => usize::MAX,
             Self::Saved => 5,
             Self::Before => 20,
+            Self::Takeover => 5,
             Self::Manual => 10,
         }
     }

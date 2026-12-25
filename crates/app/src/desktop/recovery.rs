@@ -31,6 +31,37 @@ pub(super) fn before_agent(doc: &Document, label: &str) -> Result<()> {
     record_disk(&directory()?, doc, label.trim()).context("写入前工程快照失败")
 }
 
+pub(super) fn before_takeover(doc: &Document) -> Result<()> {
+    ensure!(!doc.import_only, "只读工程不能接管");
+    takeover_snapshot(&directory()?, doc)
+}
+fn takeover_snapshot(dir: &Path, doc: &Document) -> Result<()> {
+    ensure!(
+        doc.path.is_absolute() && doc.p["episodes"].is_array(),
+        "请先打开有效工程"
+    );
+    let file = persist(dir, None, &doc.path, &doc.p, Kind::Takeover, "")?;
+    let (source, data) = read_snapshot(&file)?;
+    ensure!(source == doc.path && data == doc.p, "接管前快照复核失败");
+    timeline::trim(&file, &doc.path, Kind::Takeover)
+}
+#[test]
+fn takeover_snapshot_keeps_unsaved_state_and_fails_closed() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("sample.aaproj");
+    std::fs::write(&path, include_bytes!("../../../../examples/stage.aaproj"))?;
+    let mut doc = Document::open(&path)?;
+    doc.p["name"] = json!("未保存");
+    assert!(takeover_snapshot(&path, &doc).is_err());
+    let dir = temp.path().join("snapshots");
+    takeover_snapshot(&dir, &doc)?;
+    let rows = scan(&dir)?;
+    assert!(rows.len() == 1 && rows[0].kind == Kind::Takeover);
+    assert_eq!(read_snapshot(&rows[0].file)?.1, doc.p);
+    assert_ne!(crate::editor::load(&path)?["name"], doc.p["name"]);
+    Ok(())
+}
+
 fn record_disk(dir: &Path, doc: &Document, label: &str) -> Result<()> {
     ensure!(doc.path.is_absolute(), "请先打开工程");
     let disk = crate::editor::load(&doc.path)?;

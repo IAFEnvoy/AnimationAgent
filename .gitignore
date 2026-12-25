@@ -20,6 +20,9 @@ crates/screenplay/assets/*
 !crates/screenplay/assets/app.rc
 !crates/screenplay/assets/logo.png
 vendor
+!/vendor/
+/vendor/*
+!/vendor/langchain_rs/
 research
 
 # Rust sources, not bundled project assets

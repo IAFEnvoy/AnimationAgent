@@ -120,7 +120,11 @@ pub(super) struct Status {
     http_note: String,
     pub(super) activity: Option<String>,
     pending: Option<(String, String, String)>,
+    task_id: String,
+    task_state: &'static str,
+    frame: Option<f32>,
     pub(super) takeover: bool,
+    auto_apply: bool,
     saved: bool,
     open: bool,
     last: Option<Instant>,
@@ -132,6 +136,32 @@ pub(super) struct Status {
     testing: usize,
 }
 impl Status {
+    #[cfg(test)]
+    pub(super) fn simulate_takeover(&mut self, path: &Path, ctx: e::Context) -> Result<()> {
+        self.path = path.to_owned();
+        self.server = Some(crate::mcp::http::Server::live(false, ctx)?);
+        self.takeover = true;
+        self.auto_apply = true;
+        Ok(())
+    }
+    pub(super) fn auto_commit(&self, path: &Path) -> bool {
+        self.takeover
+            && self.auto_apply
+            && self.path == path
+            && self.server.as_ref().is_some_and(|s| s.running())
+    }
+    pub(super) fn project_button(&mut self, ui: &mut Ui, doc: &Document) -> Result<()> {
+        let previous = self.takeover;
+        self.button(ui, &doc.path, false);
+        if !previous && self.takeover {
+            self.takeover = false;
+            recovery::before_takeover(doc).context("备份失败，未开启 MCP 完全接管")?;
+            self.takeover = true;
+            self.http_note = "已备份当前工程（含未保存编辑） · 恢复中心 → MCP 完全接管前".into();
+        }
+        Ok(())
+    }
+
     pub(super) fn button(&mut self, ui: &mut Ui, path: &Path, source: bool) {
         if !source && self.path != path {
             ui.ctx().request_repaint();
@@ -232,8 +262,19 @@ impl Status {
             if s.running() {
                 ui.label(format!("{} · {} 个会话", s.url, s.count()));
                 if !source {
-                    ui.checkbox(&mut self.takeover, "完全接管 · 自动启动内置 Agent");
-                    ui.add(e::Label::new(R::new("仅本次监听。本机程序可直接发起付费模型请求并发送场景数据。写入方案仍需确认。").small().color(if self.takeover {C::YELLOW}else{appearance::MUTED})).wrap());
+                    if ui
+                        .checkbox(
+                            &mut self.takeover,
+                            "完全接管 · 自动启动 Agent 并直接写入场景",
+                        )
+                        .changed()
+                    {
+                        self.auto_apply = false;
+                        if !self.takeover {
+                            self.http_note = "已关闭接管，未提交的方案仍需确认".into();
+                        }
+                    }
+                    ui.add(e::Label::new(R::new("开启时先备份工程到恢复中心。仅本次监听，本机程序可外发场景、产生费用并自动修改工程，不再弹出写入确认。").small().color(if self.takeover {C::YELLOW}else{appearance::MUTED})).wrap());
                 }
                 ui.horizontal(|ui| {
                     if ui.button("复制 HTTP 配置").clicked() {
@@ -254,6 +295,7 @@ impl Status {
             }
             if ui.button("关闭 HTTP 服务").clicked() {
                 self.pending = None;
+                self.task_id.clear();
                 self.takeover = false;
                 if self.saved
                     && let Err(err) = local_state::forget(path)
@@ -384,16 +426,56 @@ impl Studio {
             !task.is_empty() && task.chars().count() <= 4000,
             "任务需 1–4000 字"
         );
-        let status = if self.mcp_status.takeover {
-            self.start_mcp_agent(key.into(), &rev, task.into())?;
+        let task_id = crate::mcp::http::random()?;
+        let frame = if args["visual_review"] == true {
+            let ms = args
+                .get("time_ms")
+                .map_or(Some(0.), V::as_f64)
+                .context("time_ms 需要数字")? as f32;
+            ensure!(ms.is_finite() && ms >= 0., "无效时间");
+            Some(ms)
+        } else {
+            None
+        };
+        let status = if self.mcp_status.takeover && frame.is_none() {
+            self.start_mcp_agent(key.into(), &rev, task.into(), None)?;
             "started"
         } else {
             self.mcp_status.pending = Some((key.into(), rev, task.into()));
             "pending_confirmation"
         };
-        Ok(json!({"status":status,"scene":key}))
+        self.mcp_status.auto_apply = self.mcp_status.takeover;
+        self.mcp_status.task_id = task_id;
+        self.mcp_status.task_state = status;
+        self.mcp_status.frame = frame;
+        Ok(json!({"status":status,"scene":key,"task_id":self.mcp_status.task_id}))
     }
-    fn start_mcp_agent(&mut self, key: String, rev: &str, task: String) -> Result<()> {
+    pub(super) fn mcp_task(&mut self, args: &V, control: bool) -> Result<V> {
+        let id = &self.mcp_status.task_id;
+        ensure!(
+            !id.is_empty() && args["task_id"] == *id,
+            "未知或已过期的任务"
+        );
+        let mut result = if self.mcp_status.task_state == "started" {
+            self.chat.delegated(if control {
+                Some(args["action"].as_str().context("需要 action")?)
+            } else {
+                None
+            })?
+        } else {
+            ensure!(!control, "任务未启动");
+            json!({"status":self.mcp_status.task_state})
+        };
+        result["task_id"] = json!(id);
+        Ok(result)
+    }
+    fn start_mcp_agent(
+        &mut self,
+        key: String,
+        rev: &str,
+        mut task: String,
+        frame: Option<f32>,
+    ) -> Result<()> {
         ensure!(
             !self.doc.import_only
                 && self.can_run_commands()
@@ -405,7 +487,11 @@ impl Studio {
             version(scene(&self.doc.p, &key)?) == rev,
             "场景已改变，请重新读取"
         );
-        self.chat.external(&self.doc, key, task)?;
+        if frame.is_some() {
+            task.push_str("\n先复核附图中的构图、遮挡、裁切和角色位置，再执行任务。区分观察与推测，不声称看过修改后的画面。");
+        }
+        self.chat.external(&self.doc, key, task, frame)?;
+        self.chat.mark_delegated();
         self.inspector_hidden = false;
         self.workspace.request(PanelId::Agent);
         self.status = "MCP · Agent 已启动".into();
@@ -456,6 +542,7 @@ impl Studio {
                     Ok(s) => {
                         status.takeover = false;
                         status.pending = None;
+                        status.task_id.clear();
                         status.server = Some(s)
                     }
                     Err(e) => status.http_note = format!("启动失败：{e:#}"),
@@ -472,6 +559,12 @@ impl Studio {
                 .default_width(390.)
                 .show(ui.ctx(), |ui| {
                     ui.strong(format!("目标场景：{key}"));
+                    if let Some(ms) = self.mcp_status.frame {
+                        ui.colored_label(
+                            C::YELLOW,
+                            format!("视觉复核：将发送 {ms:.0} ms 处的舞台截图，需视觉模型。"),
+                        );
+                    }
                     e::ScrollArea::vertical().max_height(160.).show(ui, |ui| {
                         ui.add(e::Label::new(&task).wrap());
                     });
@@ -490,10 +583,16 @@ impl Studio {
                 });
             match decision {
                 None => self.mcp_status.pending = Some((key, rev, task)),
-                Some(false) => self.status = "已拒绝 MCP 任务".into(),
+                Some(false) => {
+                    self.mcp_status.task_state = "rejected";
+                    self.status = "已拒绝 MCP 任务".into()
+                }
                 Some(true) => {
-                    if let Err(err) = self.start_mcp_agent(key, &rev, task) {
+                    if let Err(err) = self.start_mcp_agent(key, &rev, task, self.mcp_status.frame) {
+                        self.mcp_status.task_state = "failed";
                         self.status = format!("MCP 任务未启动：{err}");
+                    } else {
+                        self.mcp_status.task_state = "started";
                     }
                 }
             }
@@ -504,6 +603,10 @@ impl Studio {
         use crate::mcp::http::{DesktopReply, RenderPermit};
         server.drain_editor(|name, args| {
             ensure!(!self.doc.p.is_null(), "工程已关闭");
+            if matches!(name, "get_agent_task" | "control_agent_task") {
+                let result = self.mcp_task(args, name == "control_agent_task")?;
+                return Ok(DesktopReply::Immediate(result));
+            }
             if name == "request_agent_task" {
                 let result = self.request_mcp_agent(args)?;
                 ui.ctx().request_repaint();

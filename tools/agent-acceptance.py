@@ -32,7 +32,7 @@ def configure(root, cfg):
     assert c.windll.crypt32.CryptProtectData(c.byref(src), None, None, None, None, 1, c.byref(dst))
     try:
         path = root / 'AnimationAgent/ai.bin'
-        path.parent.mkdir()
+        path.parent.mkdir(exist_ok=True)
         path.write_bytes(c.string_at(dst.ptr, dst.size))
     finally:
         c.windll.kernel32.LocalFree(c.c_void_p(dst.ptr))
@@ -86,7 +86,21 @@ def mock():
                 return {'tool_calls': [{'index': 0, 'id': 'call_1', 'type': 'function',
                                          'function': {'name': name, 'arguments': json.dumps(args)}}]}
 
-            if task == 'semantic-cache':
+            if task == 'qa01-camera':
+                action = dict(id='qa-pan',type='camera_move',category='duration',target='camera',
+                              slotIndex=0,slotSpan=1,params=dict(x=3374))
+                payload = dict(scene='short',revision=snapshot['revision'],
+                               commands=[dict(op='action',block='move',action=action)])
+                delta = call('apply_commands' if last['role']=='tool' else 'preview_commands',payload)
+                finish = 'tool_calls'
+            elif task == 'plan-gate':
+                assert 'update_plan' in tool_names
+                state['plan_requests'] += 1
+                if last['role'] != 'tool':
+                    delta, finish = call('update_plan', {'current':1,'steps':['检查构图','检查遮挡']}), 'tool_calls'
+                else:
+                    assert json.loads(last['content']) == {'ok': True}
+            elif task == 'semantic-cache':
                 assert 'apply_cached_commands' in tool_names and 'read_scene_detail' in tool_names
                 assert snapshot['projected'] and 'geometry-marker' not in str(req)
                 if not state.get('previewed'):
@@ -273,6 +287,30 @@ def interactive(scene, cfg, state):
     def job_for(task):
         return dict(before=scene, history=[], task=task)
 
+    # Park the actual DLL at the second round; no request may leave until resumed.
+    state['plan_requests'] = 0
+    parked, resume_gate = threading.Event(), threading.Event()
+    plans = []
+    def gate(tag, raw):
+        if tag == 1:
+            event = json.loads(raw)
+            if event['kind'] == 'plan':
+                plans.append(json.loads(event['text']))
+            if event['kind'] == 'round' and event['text'] == '2':
+                parked.set()
+                return 0 if resume_gate.wait(8) else 1
+        return 0
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        run = pool.submit(invoke, 4, [[job_for('plan-gate')], cfg], gate)
+        try:
+            assert parked.wait(6), state
+            time.sleep(.25)
+            assert state['plan_requests'] == 1 and not run.done()
+        finally:
+            resume_gate.set()
+        assert run.result(timeout=10) == 0 and state['plan_requests'] == 2
+        assert plans == [dict(current=1,steps=['检查构图','检查遮挡'])]
+    print('Agent: real DLL plan, paused before request 2, resumed once')
     saved = cfg.copy()
     cfg.update(limit=16000, summary_model='summary-mock', ai_compact=True)
     projected = dict(scene, setup=dict(scene['setup'],objects=[dict(id='actor',type='prop',aaVector='geometry-marker'*10000)]))

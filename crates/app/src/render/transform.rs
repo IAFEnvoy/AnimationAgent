@@ -112,9 +112,40 @@ pub struct Hit {
     pub transform: Aff,
     pub parent: Aff,
     #[serde(skip)]
+    pub(super) ellipse: bool,
+    #[serde(skip)]
+    pub(super) background: Option<HitBackground>,
+    #[serde(skip)]
     pub(super) alpha: Option<AlphaMap>,
     #[serde(skip)]
     pub(super) clips: Vec<Vec<(Aff, bool, Option<AlphaMap>)>>,
+}
+
+#[derive(Clone)]
+pub(super) struct HitBackground {
+    pub(super) inverse: Aff,
+    pub(super) size: [f32; 2],
+    pub(super) radius: f32,
+    pub(super) ellipse: bool,
+}
+
+impl HitBackground {
+    fn covers(&self, x: f32, y: f32) -> bool {
+        let point = self.inverse.xy(x, y);
+        if !inside_shape(point, self.ellipse) || self.size.iter().any(|&v| v <= 0.) {
+            return false;
+        }
+        // Match the outer edge of the rounded rectangle in scene.wgsl.
+        let [w, h] = self.size;
+        let r = self.radius.clamp(0., w.min(h) * 0.5);
+        let qx = (point[0].abs() - 0.5) * w + r;
+        let qy = (point[1].abs() - 0.5) * h + r;
+        qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.) - r < 0.5
+    }
+}
+
+fn inside_shape([x, y]: [f32; 2], ellipse: bool) -> bool {
+    x.abs() <= 0.5 && y.abs() <= 0.5 && (!ellipse || x * x + y * y < 0.25)
 }
 // Cache one bit per texel rather than retaining the RGBA source or reading GPU pixels on clicks.
 #[derive(Clone)]
@@ -151,8 +182,9 @@ impl AlphaMap {
 impl Hit {
     pub fn covers(&self, x: f32, y: f32) -> bool {
         let point = self.transform.inv().xy(x, y);
-        point.iter().all(|v| v.abs() <= 0.5)
-            && self.alpha.as_ref().is_none_or(|m| m.contains(point))
+        ((inside_shape(point, self.ellipse)
+            && self.alpha.as_ref().is_none_or(|m| m.contains(point)))
+            || self.background.as_ref().is_some_and(|b| b.covers(x, y)))
             && self.clips.iter().all(|group| {
                 group.iter().any(|(inv, ellipse, map)| {
                     let p = inv.xy(x, y);
@@ -172,10 +204,39 @@ fn pick_skips_transparent_pixels_and_intersects_mask_groups() {
         id: "a".into(),
         parent: t,
         transform: t,
+        ellipse: false,
+        background: None,
         alpha: AlphaMap::from_image(&image),
         clips: vec![vec![(t, true, None)], vec![(t, false, None)]],
     };
     assert!(!h.covers(-0.1, 0.));
     assert!(h.covers(0.2, 0.));
     assert!(!h.covers(0.45, 0.45));
+}
+
+#[test]
+fn pick_includes_padded_text_background_and_respects_rounding_and_masks() {
+    let t = Aff(1., 0., 0., 0., 1., 0.);
+    let mut hit = Hit {
+        id: "text".into(),
+        transform: t,
+        parent: t,
+        ellipse: false,
+        background: Some(HitBackground {
+            inverse: Aff(0.5, 0., 0., 0., 0.5, 0.),
+            size: [100., 100.],
+            radius: 25.,
+            ellipse: false,
+        }),
+        alpha: AlphaMap::from_image(&RgbaImage::new(1, 1)),
+        clips: vec![],
+    };
+    assert!(hit.covers(0., 0.));
+    assert!(hit.covers(0.75, 0.));
+    assert!(!hit.covers(0.95, 0.95));
+    hit.clips.push(vec![(t, false, None)]);
+    assert!(!hit.covers(0.75, 0.));
+    assert!(hit.covers(0., 0.));
+    hit.background = None;
+    assert!(!hit.covers(0., 0.));
 }

@@ -24,7 +24,7 @@ struct Session {
     ready: bool,
     version: String,
 }
-fn random() -> Result<String> {
+pub(crate) fn random() -> Result<String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| anyhow::anyhow!("无法生成随机令牌"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
@@ -126,7 +126,9 @@ impl Server {
             _ => bail!("需要 editor、source 或 agent"),
         };
         if kind == "editor" && ctx.is_some() {
-            catalog.push(tool("request_agent_task","Request a new visible Agent work session. Returns pending_confirmation by default, or started if the desktop user enabled takeover for this listener. Neither means completion or approval of edits. Read the scene again after acceptance.",json!({"scene":{"type":"string"},"revision":{"type":"string"},"task":{"type":"string","minLength":1,"maxLength":4000}}),&["scene","revision","task"]));
+            catalog.push(tool("request_agent_task","Request a new visible Agent work session. Returns pending_confirmation by default, or started if the desktop user enabled takeover for this listener. Takeover can automatically commit validated changes. Neither response means completion. Poll get_agent_task with task_id. visual_review sends a rendered frame with explicit local approval. Read the scene again after acceptance.",json!({"visual_review":{"type":"boolean"},"time_ms":{"type":"number","minimum":0},"scene":{"type":"string"},"revision":{"type":"string"},"task":{"type":"string","minLength":1,"maxLength":4000}}),&["scene","revision","task"]));
+            catalog.push(tool("get_agent_task","Poll latest desktop delegation by task_id. awaiting_confirmation requires local approval; applied means committed. No reasoning or local chat history.",json!({"task_id":{"type":"string"}}),&["task_id"]));
+            catalog.push(tool("control_agent_task","Pause at next model round, resume or stop the running delegation. Cannot approve changes or answer questions.",json!({"task_id":{"type":"string"},"action":{"type":"string","enum":["pause","resume","stop"]}}),&["task_id","action"]));
         }
         if kind == "source" {
             catalog[0]["description"] = json!(if ctx.is_some() {

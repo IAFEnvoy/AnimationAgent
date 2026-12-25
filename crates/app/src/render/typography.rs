@@ -2,6 +2,7 @@ use super::*;
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
 };
+use unicode_segmentation::UnicodeSegmentation;
 pub(super) struct Typography {
     pub(super) system: FontSystem,
     pub(super) cache: SwashCache,
@@ -28,18 +29,28 @@ pub(super) fn font_system() -> FontSystem {
     system
 }
 
-fn vertical_columns(content: &str, rows: usize, limit: usize) -> Vec<String> {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut columns = vec![String::new()];
+#[derive(Default)]
+struct VerticalColumn {
+    text: String,
+    highlight: Option<usize>,
+}
+
+fn vertical_columns(
+    content: &str,
+    rows: usize,
+    limit: usize,
+    highlight: Option<usize>,
+) -> Vec<VerticalColumn> {
+    let mut columns = vec![VerticalColumn::default()];
     let mut row = 0;
-    let mut glyphs = content.graphemes(true).peekable();
-    while let Some(g) = glyphs.next() {
+    let mut glyphs = content.grapheme_indices(true).peekable();
+    while let Some((start, g)) = glyphs.next() {
         let newline = matches!(g, "\r" | "\n" | "\r\n");
         if newline || row == rows {
             if columns.len() >= limit {
                 break;
             }
-            columns.push(String::new());
+            columns.push(VerticalColumn::default());
             row = 0;
             if newline {
                 continue;
@@ -47,34 +58,39 @@ fn vertical_columns(content: &str, rows: usize, limit: usize) -> Vec<String> {
         }
         let col = columns.last_mut().unwrap();
         if row > 0 {
-            col.push('\n');
+            col.text.push('\n');
         }
+        let mark = |col: &mut VerticalColumn, start, g: &str| {
+            if highlight.is_some_and(|i| (start..start + g.len()).contains(&i)) {
+                col.highlight = Some(col.text.len());
+            }
+        };
+        mark(col, start, g);
         if g.len() == 1
-            && glyphs
-                .peek()
-                .is_some_and(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
             && g.as_bytes()[0].is_ascii_digit()
+            && let Some((next, digit)) =
+                glyphs.next_if(|&(_, s)| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
         {
-            col.push_str(g);
-            col.push_str(glyphs.next().unwrap());
-            row += 1;
-            continue;
+            col.text.push_str(g);
+            mark(col, next, digit);
+            col.text.push_str(digit);
+        } else {
+            col.text.push_str(match g {
+                "（" => "︵",
+                "）" => "︶",
+                "「" => "﹁",
+                "」" => "﹂",
+                "『" => "﹃",
+                "』" => "﹄",
+                "【" => "︻",
+                "】" => "︼",
+                "《" => "︽",
+                "》" => "︾",
+                "…" => "︙",
+                "—" => "︱",
+                _ => g,
+            });
         }
-        col.push_str(match g {
-            "（" => "︵",
-            "）" => "︶",
-            "「" => "﹁",
-            "」" => "﹂",
-            "『" => "﹃",
-            "』" => "﹄",
-            "【" => "︻",
-            "】" => "︼",
-            "《" => "︽",
-            "》" => "︾",
-            "…" => "︙",
-            "—" => "︱",
-            _ => g,
-        });
         row += 1;
     }
     columns
@@ -174,7 +190,10 @@ impl Typography {
             } else {
                 ((h as f32 / step).floor() as usize).max(1)
             };
-            let columns = vertical_columns(content, rows, w.div_ceil(pitch) as usize);
+            let highlight = o["_highlight"]
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok());
+            let columns = vertical_columns(content, rows, w.div_ceil(pitch) as usize, highlight);
             let width = columns.len() as i64 * pitch as i64;
             let left = match st(o, "align") {
                 "left" => 0,
@@ -191,10 +210,11 @@ impl Typography {
             style["_column"] = json!(true);
             let mut image = RgbaImage::new(w, h);
             for (i, column) in columns.iter().rev().enumerate() {
-                if !column.is_empty() {
+                if !column.text.is_empty() {
+                    style["_highlight"] = json!(column.highlight);
                     image::imageops::overlay(
                         &mut image,
-                        &self.draw(&style, column),
+                        &self.draw(&style, &column.text),
                         left + i as i64 * pitch as i64,
                         0,
                     );
@@ -345,9 +365,9 @@ impl Typography {
                 && spans.is_none()
                 && let Some(i) = o["_highlight"].as_u64().map(|v| v as usize)
                 && let Some(tail) = content.get(i..)
-                && let Some(c) = tail.chars().next()
+                && let Some(cluster) = tail.graphemes(true).next()
             {
-                let len = c.len_utf8();
+                let len = cluster.len();
                 buf.set_rich_text(
                     &mut self.system,
                     [
@@ -502,21 +522,26 @@ fn audit_multilingual_text_shadow_and_wrap() {
 
 #[test]
 fn vertical_wrap_and_text_picking() {
-    assert_eq!(vertical_columns("第12集A", 3, 2), ["第\n12\n集", "A"]);
+    let columns = |text, rows, limit| {
+        vertical_columns(text, rows, limit, None)
+            .into_iter()
+            .map(|column| column.text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(columns("第12集A", 3, 2), ["第\n12\n集", "A"]);
     assert_eq!(
-        vertical_columns("（👩‍🚀e\u{301}）\r\nX", 2, 3),
+        columns("（👩‍🚀e\u{301}）\r\nX", 2, 3),
         ["︵\n👩‍🚀", "e\u{301}\n︶", "X"]
     );
-    assert_eq!(
-        vertical_columns("AB\n\nC", usize::MAX, 3),
-        ["A\nB", "", "C"]
-    );
+    assert_eq!(columns("AB\n\nC", usize::MAX, 3), ["A\nB", "", "C"]);
     let style = json!({"writingMode":"vertical","width":120,"height":64,"fontSize":24,"lineHeight":40,"letterSpacing":8,"color":"#ffffff","align":"right"});
     let img = text_image(&style, "ABA");
     let hit = Hit {
         id: "t".into(),
         transform: Aff(1., 0., 0., 0., 1., 0.),
         parent: Aff(1., 0., 0., 0., 1., 0.),
+        ellipse: false,
+        background: None,
         alpha: transform::AlphaMap::from_image(&img),
         clips: vec![],
     };
@@ -526,6 +551,58 @@ fn vertical_wrap_and_text_picking() {
             && x < start + 40
             && p[3] > 0
             && hit.covers((x as f32 + 0.5) / 120. - 0.5, (y as f32 + 0.5) / 64. - 0.5)));
+    }
+}
+
+#[test]
+fn vertical_highlight_tracks_graphemes_through_column_breaks() {
+    let text = "第12\r\n（e\u{301}）";
+    let highlights = |at| {
+        vertical_columns(text, 2, 3, Some(at))
+            .into_iter()
+            .map(|column| column.highlight)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(highlights(text.find('2').unwrap()), [Some(5), None, None]);
+    assert_eq!(
+        highlights(text.find('\u{301}').unwrap()),
+        [None, Some(4), None]
+    );
+    assert_eq!(highlights(text.find('）').unwrap()), [None, None, Some(0)]);
+    assert_eq!(highlights(text.find('\r').unwrap()), [None, None, None]);
+}
+
+#[test]
+fn vertical_text_wraps_right_to_left_in_bundled_fonts() {
+    let mut t = Typography {
+        system: font_system(),
+        cache: SwashCache::new(),
+    };
+    let mut style = json!({"writingMode":"vertical","width":120,"height":64,"fontSize":24,"lineHeight":40,"letterSpacing":8,"color":"#ffffff","align":"right"});
+    let text = "第12集";
+    style["_highlight"] = json!(text.find('集'));
+    for name in ["LXGW WenKai", "Ma Shan Zheng", "ZCOOL QingKe HuangYou"] {
+        style["fontFamily"] = json!(name);
+        let image = t.draw(&style, text);
+        let is_highlight = |p: &Rgba<u8>| p[3] > 0 && p[0] > p[2];
+        assert!(
+            image
+                .enumerate_pixels()
+                .any(|(x, _, p)| x >= 80 && p[3] > 0),
+            "{name}"
+        );
+        assert!(
+            image
+                .enumerate_pixels()
+                .any(|(x, _, p)| (40..80).contains(&x) && is_highlight(p)),
+            "{name}"
+        );
+        assert!(
+            image
+                .enumerate_pixels()
+                .all(|(x, _, p)| (40..80).contains(&x) || !is_highlight(p)),
+            "{name}"
+        );
     }
 }
 

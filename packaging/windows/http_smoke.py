@@ -76,7 +76,10 @@ async def exercise(root, kind, live):
                             stale = dict(job,revision=snap['revision'])
                             assert field(await session.call_tool('request_agent_task',stale),'is_error','isError')
                             pending = await call(session,'request_agent_task',**job)
-                            assert pending == dict(status='pending_confirmation',scene=scene)
+                            assert pending['status']=='pending_confirmation' and pending['scene']==scene
+                            ref=dict(task_id=pending['task_id'])
+                            assert (await call(session,'get_agent_task',**ref))['status']=='pending_confirmation'
+                            assert field(await session.call_tool('control_agent_task',dict(**ref,action='resume')),'is_error','isError')
                             assert field(await session.call_tool('request_agent_task',job),'is_error','isError')
                             assert await call(session,'read_scene',scene=scene) == current
                     elif kind == 'source':

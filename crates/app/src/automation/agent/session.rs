@@ -99,6 +99,7 @@ async fn run(
     cfg: Arc<Config>,
     client: reqwest::Client,
     events: UnboundedSender<Event>,
+    gates: UnboundedSender<(Event, tokio::sync::oneshot::Sender<()>)>,
     edit: bool,
     interactive: bool,
 ) -> Result<Reply> {
@@ -119,6 +120,7 @@ async fn run(
     let mut tools=mcp::agent_tools().into_iter().map(|t|json!({"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["inputSchema"]}})).collect::<Vec<_>>();
     if interactive {
         tools.push(questions::tool());
+        tools.push(json!({"type":"function","function":{"name":"update_plan","description":"复杂任务先列出简短执行步骤，可与读取工具并用。进入下一步时更新 current（从 1 开始），不要写推理过程，不得声称已写入。简单任务跳过。","parameters":{"type":"object","additionalProperties":false,"required":["steps","current"],"properties":{"steps":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"string","maxLength":60}},"current":{"type":"integer","minimum":1,"maximum":8}}}}}));
     }
     let view = scene_view::View::new(&before);
     view.configure(&mut tools);
@@ -162,6 +164,21 @@ async fn run(
         });
     }
     for round in start..=MAX_ROUNDS {
+        // A desktop worker may pause here, before another billable round.
+        if interactive {
+            let (permit, ready) = tokio::sync::oneshot::channel();
+            gates
+                .send((
+                    Event {
+                        index,
+                        kind: "round".into(),
+                        text: round.to_string(),
+                    },
+                    permit,
+                ))
+                .map_err(|_| anyhow::anyhow!("已停止"))?;
+            ready.await?;
+        }
         budget.manage(&mut history, false, send).await?;
         let mut messages = vec![system.clone()];
         messages.extend(history.iter().cloned());
@@ -244,7 +261,29 @@ async fn run(
             let name = f["name"].as_str().context("工具名缺失")?;
             let args: V = serde_json::from_str(f["arguments"].as_str().context("工具参数缺失")?)?;
             let mut change = None;
-            let output = if name == "ask_user" {
+            let output = if name == "update_plan" && interactive {
+                let steps = crate::timeline::arr(&args, "steps");
+                if (1..=8).contains(&steps.len())
+                    && steps.iter().all(|s| {
+                        s.as_str().is_some_and(|x| {
+                            !x.trim().is_empty()
+                                && x.chars().count() <= 60
+                                && !x.contains(['\n', '\r'])
+                        })
+                    })
+                    && args["current"]
+                        .as_u64()
+                        .is_some_and(|i| (1..=steps.len() as u64).contains(&i))
+                {
+                    send(
+                        "plan",
+                        &json!({"steps":steps,"current":args["current"]}).to_string(),
+                    );
+                    json!({"ok":true})
+                } else {
+                    json!({"error":"需要 1–8 个简短步骤及有效的当前序号"})
+                }
+            } else if name == "ask_user" {
                 ensure!(interactive, "此入口不支持等待用户回答");
                 ensure!(
                     calls.len() == 1 && round < MAX_ROUNDS,
@@ -330,6 +369,7 @@ pub(super) async fn batch(
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (gates, mut gates_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut tasks = JoinSet::new();
     let mut results = Vec::new();
     let mut ids = HashSet::new();
@@ -344,6 +384,7 @@ pub(super) async fn batch(
             cfg.clone(),
             client.clone(),
             tx.clone(),
+            gates.clone(),
             edit,
             interactive,
         );
@@ -355,6 +396,10 @@ pub(super) async fn batch(
     // Only this thread calls the C sink. Cancellation drops the entire JoinSet.
     while !tasks.is_empty() || !rx.is_empty() {
         tokio::select! {
+            Some((event,permit))=gates_rx.recv()=>{
+                sink(1,&serde_json::to_vec(&event)?)?;
+                let _=permit.send(());
+            },
             Some(event)=rx.recv()=>sink(1,&serde_json::to_vec(&event)?)?,
             Some(done)=tasks.join_next()=>match done? {
                 Ok(result)=>results.push(result),

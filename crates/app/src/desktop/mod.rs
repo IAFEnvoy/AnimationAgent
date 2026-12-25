@@ -527,7 +527,9 @@ impl Studio {
                 },
             );
             ui.with_layout(e::Layout::right_to_left(e::Align::Center), |ui| {
-                self.mcp_status.button(ui, &self.doc.path, false);
+                if let Err(err) = self.mcp_status.project_button(ui, &self.doc) {
+                    self.notices.error(&format!("{err:#}"));
+                }
                 self.models.queue_button(ui);
                 if show_stats && let Some(stats) = stats {
                     ui.weak(stats);
@@ -887,10 +889,10 @@ impl Studio {
             .frame(appearance::frame(appearance::CHROME, 12, 2))
             .show(ui, |ui| self.status_bar(ui));
         if !overlay_active
+            && !self.recovery.open
             && !self.tools.jump_open
             && self.can_run_commands()
-            && !self.safeguards.ime_block
-            && !ui.ctx().egui_wants_keyboard_input()
+            && !self.safeguards.blocks_shortcuts(ui.ctx())
         {
             self.range_keys(ui);
             self.command_shortcuts(ui)?;
@@ -901,10 +903,10 @@ impl Studio {
                 .inner;
         }
         if !overlay_active
+            && !self.recovery.open
             && !self.tools.jump_open
             && self.can_run_commands()
-            && !self.safeguards.ime_block
-            && !ui.ctx().egui_wants_keyboard_input()
+            && !self.safeguards.blocks_shortcuts(ui.ctx())
         {
             use commands::{Action, Command};
             let delete = self.keymap.hit(ui, Action::Cmd(Command::Remove));
@@ -986,10 +988,11 @@ impl Studio {
 }
 impl eframe::App for Studio {
     fn raw_input_hook(&mut self, ctx: &e::Context, input: &mut e::RawInput) {
-        self.safeguards.input(input);
         if self.smoke && stage_smoke::enabled() {
             stage_smoke::inject(ctx, input);
         }
+        self.safeguards
+            .input(input, ctx.egui_wants_keyboard_input());
     }
 
     fn clear_color(&self, _visuals: &e::Visuals) -> [f32; 4] {
@@ -1031,17 +1034,27 @@ impl eframe::App for Studio {
             );
         }
         if let Some(error) = &self.recovery.fault {
-            e::CentralPanel::default().show(ui, |ui| {
-                ui.heading("编辑器异常 · 已停止写回原工程");
-                ui.label("请在恢复中心生成副本后重启应用。");
-                ui.label(error);
-                if ui.button("复制详情").clicked() {
-                    ui.ctx().copy_text(error.clone());
-                }
-                if ui.button("恢复中心").clicked() {
-                    self.recovery.open = true;
-                }
-            });
+            let open_recovery = e::CentralPanel::default()
+                .show(ui, |ui| {
+                    ui.heading("编辑器异常 · 已停止写回原工程");
+                    ui.label("请在恢复中心生成副本后重启应用。");
+                    let open = ui
+                        .horizontal(|ui| {
+                            if ui.button("复制详情").clicked() {
+                                ui.ctx().copy_text(error.clone());
+                            }
+                            ui.button("恢复中心").clicked()
+                        })
+                        .inner;
+                    e::ScrollArea::both().show(ui, |ui| {
+                        ui.add(e::Label::new(error.as_str()).selectable(true));
+                    });
+                    open
+                })
+                .inner;
+            if open_recovery {
+                self.recovery.present();
+            }
             self.recovery.show(ui.ctx());
             return;
         }

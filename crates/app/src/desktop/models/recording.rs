@@ -103,7 +103,11 @@ fn estimate(src: &Source, chars: &[char]) -> Result<Vec<Mark>> {
         let timing = media::timing(&src.pcm, src.rate as f64, "");
         arr(&timing, "speechSegments")
             .iter()
-            .map(|s| (s["startMs"].as_u64().unwrap(), s["endMs"].as_u64().unwrap()))
+            .filter_map(|s| {
+                let start = s["startMs"].as_u64()?;
+                let end = s["endMs"].as_u64()?.min(src.ms);
+                (start < end).then_some((start, end))
+            })
             .collect()
     };
     let total: u64 = spans.iter().map(|(a, b)| b - a).sum();
@@ -115,6 +119,7 @@ fn estimate(src: &Source, chars: &[char]) -> Result<Vec<Mark>> {
     for (i, &c) in chars.iter().enumerate() {
         let a = total * i as u64 / n;
         let b = total * (i as u64 + 1) / n;
+        let previous_span = j;
         while a >= offset + spans[j].1 - spans[j].0 {
             offset += spans[j].1 - spans[j].0;
             j += 1;
@@ -122,7 +127,12 @@ fn estimate(src: &Source, chars: &[char]) -> Result<Vec<Mark>> {
         let (lo, hi) = spans[j];
         marks.push(Mark {
             text: c.to_string(),
-            start_ms: lo + a - offset,
+            // A mark clipped at the previous pause leaves this span's onset free.
+            start_ms: if j == previous_span {
+                lo + a - offset
+            } else {
+                lo
+            },
             end_ms: (lo + b - offset).min(hi),
         });
     }
@@ -198,7 +208,8 @@ fn split(src: &Source, text: &str) -> Result<(Vec<Line>, bool)> {
     };
     let mut it = marks.into_iter();
     let mut stop = false;
-    for c in text.trim().chars() {
+    let mut text = text.trim().chars().peekable();
+    while let Some(c) = text.next() {
         if crate::timeline::subtitles::separator(c) {
             stop = true;
             continue;
@@ -221,12 +232,13 @@ fn split(src: &Source, text: &str) -> Result<(Vec<Line>, bool)> {
             }
             line.marks.push(mark);
             stop = false;
-        } else if "。.!！?？；;\n".contains(c) {
-            stop = true;
+        } else if "。.!！?？；;".contains(c) {
+            let decimal = c == '.'
+                && line.text.ends_with(|c: char| c.is_ascii_digit())
+                && text.peek().is_some_and(char::is_ascii_digit);
+            stop |= !decimal;
         }
-        if c != '\n' && c != '\r' {
-            line.text.push(c);
-        }
+        line.text.push(c);
     }
     lines.push(line);
     validate(&lines, src.ms)?;
@@ -537,6 +549,18 @@ mod tests {
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0]["text"], "原文");
         assert_eq!(duration(&blocks[1]) + duration(&blocks[2]), 1000.);
+        assert_eq!(duration(&blocks[1]), 600.);
+        assert_eq!(blocks[2]["ttsConfig"]["aaCharacters"][0]["startMs"], 0);
+        assert_eq!(subtitles::highlight(&blocks[2], "好！", 0.), Some(0));
+        let first = &blocks[1]["ttsConfig"];
+        let timing = crate::render::resolve(reopened.root(), st(first, "audioPath"))?
+            .with_extension("timing.json");
+        let timing: V = serde_json::from_slice(&std::fs::read(timing)?)?;
+        assert_eq!(timing["audioDurationMs"], 600);
+        assert_eq!(timing["speechSegments"][0]["endMs"], 300);
+        let rest = arr(first, "aaLipKeys").last().unwrap();
+        assert_eq!(rest[1], "rest");
+        assert!(rest[0].as_u64().is_some_and(|ms| (300..=340).contains(&ms)));
         assert!(subtitles::srt(dir.path(), scene).contains("好好。"));
         doc.history(false)?;
         assert_eq!(arr(doc.scene(), "script").len(), 1);
@@ -597,6 +621,49 @@ mod tests {
             lines.iter().all(|l| l.marks.len() <= 32
                 && l.marks.iter().all(|m| m.end_ms <= 250 || m.start_ms >= 750))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_exact_marks_keep_decimals_and_split_at_sentence_end() -> Result<()> {
+        let text = "温度 3.14。OK！";
+        let marks: Vec<_> = "温度314OK"
+            .chars()
+            .enumerate()
+            .map(|(i, c)| json!({"text":c,"startMs":i*100,"endMs":i*100+80}))
+            .collect();
+        let src = Source {
+            ms: 1000,
+            marks: json!(marks),
+            ..Default::default()
+        };
+        let (lines, exact) = split(&src, text)?;
+        assert!(exact);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "温度 3.14。");
+        assert_eq!(lines[0].marks.last().unwrap().end_ms, 480);
+        assert_eq!(lines[1].text, "OK！");
+        assert_eq!(lines[1].marks[0].start_ms, 500);
+        Ok(())
+    }
+
+    #[test]
+    fn estimate_respects_shortened_clip_duration() -> Result<()> {
+        let mut pcm = vec![0.3; 32000];
+        pcm[6400..12800].fill(0.);
+        let src = Source {
+            pcm,
+            rate: 16000,
+            ms: 500,
+            ..Default::default()
+        };
+        let (lines, exact) = split(&src, "中国你好")?;
+        assert!(!exact);
+        let marks = &lines[0].marks;
+        assert_eq!(marks.len(), 4);
+        assert_eq!(marks[2].end_ms, 200);
+        assert_eq!(marks[3].start_ms, 400);
+        assert_eq!(marks[3].end_ms, 500);
         Ok(())
     }
 }

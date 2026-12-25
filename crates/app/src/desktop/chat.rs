@@ -2,6 +2,7 @@ use super::*;
 use agent::{Config, Event, Input, Reply};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+mod delegation;
 mod store;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -273,18 +274,31 @@ pub(super) struct Chat {
     proposal: Option<Proposal>,
     error: String,
     config_error: String,
+    delegation: delegation::Delegation,
 }
 impl Chat {
-    pub(super) fn external(&mut self, doc: &Document, scene: String, task: String) -> Result<()> {
+    pub(super) fn external(
+        &mut self,
+        doc: &Document,
+        scene: String,
+        task: String,
+        frame: Option<f32>,
+    ) -> Result<()> {
         ensure!(!self.busy() && !self.settings_open(), "Agent 正忙");
         let previous = self.active;
         self.sessions.push(Session {
             work: true,
             draft: format!("[MCP] {task}"),
+            attach_frame: frame.is_some(),
             ..Default::default()
         });
         self.active = self.sessions.len() - 1;
-        if let Err(err) = self.send(doc, &BTreeSet::from([scene]), 0., false) {
+        if let Err(err) = self.send(
+            doc,
+            &BTreeSet::from([scene]),
+            frame.unwrap_or_default(),
+            false,
+        ) {
             self.sessions.pop();
             self.active = previous;
             return Err(err);
@@ -348,7 +362,9 @@ impl Chat {
             self.proposal = Some(proposal);
             return Ok(());
         }
-        self.accept(proposal.replies, doc).map(|_| ())
+        self.accept(proposal.replies, doc)?;
+        self.end_delegation("completed");
+        Ok(())
     }
     fn confirm(&mut self, doc: &mut Document) -> Result<usize> {
         let proposal = self.proposal.take().context("没有待确认修改")?;
@@ -356,7 +372,9 @@ impl Chat {
             self.current().work && proposal.path == doc.path,
             "工程或编辑权限已改变"
         );
-        self.accept(proposal.replies, doc)
+        let count = self.accept(proposal.replies, doc)?;
+        self.end_delegation("applied");
+        Ok(count)
     }
     fn accept(&mut self, replies: Vec<Reply>, doc: &mut Document) -> Result<usize> {
         let s = self.current();
@@ -424,6 +442,14 @@ impl Chat {
         }
         turn.note = message;
         turn.failed = true;
+        let state = if turn.note.starts_with("已停止") {
+            "stopped"
+        } else if turn.note.starts_with("已放弃") {
+            "rejected"
+        } else {
+            "failed"
+        };
+        self.end_delegation(state);
         self.persist();
     }
     fn send(
@@ -549,6 +575,7 @@ impl Chat {
     ) {
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
+        let pause = self.delegation.new_gate();
         let mut cfg = self.cfg.clone();
         if !self.current().work {
             cfg.system.push_str("\n当前是只读对话模式。只回答问题或提供修改建议，禁止调用所有 apply_ 开头的写工具，不要声称已修改工程。");
@@ -576,6 +603,9 @@ impl Chat {
                         1 => {
                             let mut event: Event = serde_json::from_slice(data)?;
                             event.index = *indices.get(event.index).context("无效场景索引")?;
+                            if event.kind == "round" {
+                                delegation::wait_for_round(&pause, &tx)?;
+                            }
                             tx.send(Update::Delta(event))
                                 .map_err(|_| anyhow::anyhow!("已停止"))?;
                         }
@@ -735,6 +765,7 @@ impl Chat {
 impl Studio {
     pub(super) fn chat_tick(&mut self, ui: &Ui) {
         let chat = &mut self.chat;
+        let mut apply_now = false;
         while let Some(rx) = &chat.rx {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(35));
@@ -757,6 +788,11 @@ impl Studio {
                         row.retry_status.clear();
                     }
                     match ev.kind.as_str() {
+                        "plan" => {
+                            chat.delegation.plan =
+                                serde_json::from_str(&ev.text).unwrap_or_default()
+                        }
+                        "round" => chat.delegation.round = ev.text.parse().unwrap_or_default(),
                         "retry" => {
                             if ev.text.contains("秒后") {
                                 row.tool(ev.text.clone());
@@ -784,7 +820,13 @@ impl Studio {
                         continue;
                     }
                     if chat.proposal.is_some() {
-                        self.tray.send("Agent 修改方案已生成，等待确认。", false);
+                        apply_now = chat.delegation.active
+                            && self.mcp_status.auto_commit(&self.doc.path)
+                            && !self.doc.import_only
+                            && !self.source_editor.active();
+                        if !apply_now {
+                            self.tray.send("Agent 修改方案已生成，等待确认。", false);
+                        }
                         continue;
                     }
                     self.tray.send("Agent 已完成回复。", false);
@@ -795,44 +837,46 @@ impl Studio {
             }
         }
         if let Some(proposal) = &chat.proposal {
-            let mut decision = None;
-            e::Window::new("Agent 修改预览")
-                .collapsible(false)
-                .default_width(540.)
-                .show(ui.ctx(), |ui| {
-                    ui.label("尚未写入 · 质检按 9 个时间点采样，不代表最终渲染。长值将省略。");
-                    e::ScrollArea::vertical().max_height(300.).show(ui, |ui| {
-                        for preview in &proposal.previews {
-                            ui.strong(format!(
-                                "场景 {} · {} 条提示",
-                                preview["scene"], preview["quality"]["warnings"]
-                            ));
-                            for line in arr(preview, "changes") {
-                                ui.label(line.as_str().unwrap_or_default());
-                            }
-                            if preview["truncated"] == true {
-                                ui.label("仅显示前 64 项变更");
-                            }
-                            for issue in arr(&preview["quality"], "issues") {
-                                ui.label(format!(
-                                    "{} ms · {} · {}",
-                                    issue["time_ms"],
-                                    issue.get("object").unwrap_or(&issue["location"]),
-                                    st(issue, "message")
+            let mut decision = apply_now.then_some(true);
+            if !apply_now {
+                e::Window::new("Agent 修改预览")
+                    .collapsible(false)
+                    .default_width(540.)
+                    .show(ui.ctx(), |ui| {
+                        ui.label("尚未写入 · 质检按 9 个时间点采样，不代表最终渲染。长值将省略。");
+                        e::ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                            for preview in &proposal.previews {
+                                ui.strong(format!(
+                                    "场景 {} · {} 条提示",
+                                    preview["scene"], preview["quality"]["warnings"]
                                 ));
+                                for line in arr(preview, "changes") {
+                                    ui.label(line.as_str().unwrap_or_default());
+                                }
+                                if preview["truncated"] == true {
+                                    ui.label("仅显示前 64 项变更");
+                                }
+                                for issue in arr(&preview["quality"], "issues") {
+                                    ui.label(format!(
+                                        "{} ms · {} · {}",
+                                        issue["time_ms"],
+                                        issue.get("object").unwrap_or(&issue["location"]),
+                                        st(issue, "message")
+                                    ));
+                                }
+                                ui.separator();
                             }
-                            ui.separator();
-                        }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.button("放弃修改").clicked() {
+                                decision = Some(false);
+                            }
+                            if ui.button("确认应用全部修改").clicked() {
+                                decision = Some(true);
+                            }
+                        });
                     });
-                    ui.horizontal(|ui| {
-                        if ui.button("放弃修改").clicked() {
-                            decision = Some(false);
-                        }
-                        if ui.button("确认应用全部修改").clicked() {
-                            decision = Some(true);
-                        }
-                    });
-                });
+            }
             match decision {
                 Some(false) => chat.failed("已放弃修改，未写入工程".into()),
                 Some(true) => match chat.confirm(&mut self.doc) {
@@ -841,6 +885,9 @@ impl Studio {
                             view.stage.invalidate();
                         }
                         self.status = format!("已更新 {n} 个场景，可以撤销");
+                        if apply_now {
+                            self.tray.send("MCP 已自动应用 Agent 修改，可撤销。", false);
+                        }
                         chat.persist();
                     }
                     Err(err) => {
@@ -863,6 +910,7 @@ impl Studio {
         let chat = &mut self.chat;
         let busy = chat.busy();
         let locked = busy || chat.settings.is_some();
+        chat.progress_ui(ui);
         ui.spacing_mut().item_spacing = vec2(5., 5.);
         let width = ui.available_width();
         ui.add_enabled_ui(!locked, |ui| {
@@ -1553,15 +1601,94 @@ fn mcp_takeover_locks_edits_but_allows_layout() -> Result<()> {
     assert!(app.request_mcp_agent(&args).is_err());
     app.mcp_status = Default::default();
     app.mcp_status.takeover = true;
-    assert_eq!(app.request_mcp_agent(&args)?["status"], "started");
+    args["visual_review"] = json!(true);
+    let visual = app.request_mcp_agent(&args)?;
+    assert_eq!(visual["status"], "pending_confirmation");
+    assert!(app.mcp_task(&visual, true).is_err());
+    app.mcp_status = Default::default();
+    app.mcp_status.takeover = true;
+    args["visual_review"] = json!(false);
+    let mut job = app.request_mcp_agent(&args)?;
+    assert_eq!(job["status"], "started");
+    assert!(app.mcp_task(&visual, false).is_err());
+    assert_eq!(app.mcp_task(&job, false)?["status"], "running");
+    job["action"] = json!("pause");
+    assert!(matches!(
+        app.mcp_task(&job, true)?["status"].as_str(),
+        Some("pausing" | "paused")
+    ));
+    job["action"] = json!("resume");
+    assert_eq!(app.mcp_task(&job, true)?["status"], "running");
     assert!(app.chat.busy() && !app.can_run_commands());
     assert!(app.request_mcp_agent(&args).is_err());
     app.workspace.request(PanelId::Layers);
     assert_eq!(app.doc.p, before);
-    // Use the Stop button path rather than waiting for transport retries.
-    app.chat.failed("已停止，未提交本轮修改".into());
+    job["action"] = json!("stop");
+    assert_eq!(app.mcp_task(&job, true)?["status"], "stopped");
+    assert!(app.mcp_task(&job, true).is_err());
     drop(listener);
     assert!(app.can_run_commands());
     assert_eq!(app.doc.p, before);
+    Ok(())
+}
+
+#[test]
+fn takeover_commits_only_live_delegations_and_supports_undo() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("takeover.aaproj");
+    std::fs::write(&path, include_bytes!("../../../../examples/stage.aaproj"))?;
+    for (external, enabled) in [(false, true), (true, false), (true, true)] {
+        let mut app = Studio {
+            doc: Document::open(&path)?,
+            ..Default::default()
+        };
+        let ctx = e::Context::default();
+        let path = app.doc.path.clone();
+        app.chat.attach(&path);
+        app.mcp_status.simulate_takeover(&path, ctx.clone())?;
+        app.mcp_status.takeover = enabled;
+        let before = app.doc.scene().clone();
+        let mut after = before.clone();
+        after["title"] = json!("自动应用");
+        let session = app.chat.current();
+        session.work = true;
+        session.turns.push(Turn {
+            task: "改标题".into(),
+            note: String::new(),
+            failed: false,
+            replies: vec![Row {
+                id: id(&before)?.to_owned(),
+                ..Default::default()
+            }],
+        });
+        if external {
+            app.chat.mark_delegated();
+        }
+        let (tx, rx) = mpsc::channel();
+        app.chat.rx = Some(rx);
+        tx.send(Update::End(Proposal::prepare(
+            path.clone(),
+            vec![Reply {
+                history: vec![],
+                change: Some((before.clone(), after.clone())),
+            }],
+        )))
+        .unwrap();
+        ctx.run_ui(Default::default(), |ui| app.chat_tick(ui))
+            .drop_without_applying_deltas();
+        if enabled && external {
+            assert_eq!(app.chat.delegated(None)?["status"], "applied");
+            assert_eq!(Document::open(&path)?.scene(), &after);
+            app.doc.history(false)?;
+            assert_eq!(app.doc.scene(), &before);
+        } else {
+            assert!(
+                app.chat.proposal.is_some(),
+                "{}",
+                app.chat.current().turns.last().unwrap().note
+            );
+            assert_eq!(Document::open(&path)?.scene(), &before);
+        }
+    }
     Ok(())
 }

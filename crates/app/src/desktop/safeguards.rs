@@ -8,6 +8,7 @@ pub(super) struct Guard {
     attempt: Option<File>,
     composing: bool,
     pub(super) ime_block: bool,
+    shortcut_focus_block: bool,
     pub(super) safe: bool,
     last_check: Option<Instant>,
 }
@@ -56,17 +57,26 @@ impl Guard {
             let _ = file.set_len(0);
         }
     }
-    pub(super) fn input(&mut self, raw: &e::RawInput) {
+    pub(super) fn input(&mut self, raw: &e::RawInput, had_widget_focus: bool) {
         self.ime_block = self.composing;
+        self.shortcut_focus_block = had_widget_focus || !raw.focused;
         for event in &raw.events {
             match event {
                 e::Event::Ime(ime) => {
                     self.ime_block = true;
-                    self.composing =
-                        matches!(ime,e::ImeEvent::Preedit{text,..} if !text.is_empty());
+                    match ime {
+                        e::ImeEvent::Preedit { text, .. } => self.composing = !text.is_empty(),
+                        e::ImeEvent::DeleteSurrounding { .. } => {}
+                        _ => self.composing = false,
+                    }
                 }
-                e::Event::WindowFocused(false) | e::Event::PointerButton { pressed: true, .. } => {
-                    self.composing = false
+                e::Event::WindowFocused(false) => {
+                    self.composing = false;
+                    self.ime_block = true;
+                }
+                e::Event::PointerButton { pressed: true, .. } => {
+                    self.composing = false;
+                    self.shortcut_focus_block = true;
                 }
                 _ => {}
             }
@@ -75,6 +85,9 @@ impl Guard {
             self.composing = false;
             self.ime_block = true;
         }
+    }
+    pub(super) fn blocks_shortcuts(&self, ctx: &e::Context) -> bool {
+        self.ime_block || self.shortcut_focus_block || ctx.egui_wants_keyboard_input()
     }
     pub(super) fn check_window(&mut self, _ui: &Ui, _frame: &eframe::Frame) {
         if self
@@ -160,16 +173,50 @@ fn ime_commit_still_blocks_that_frame() {
         text: "ma".into(),
         active_range_chars: None,
     }));
-    g.input(&raw);
+    g.input(&raw, false);
+    assert!(g.ime_block);
+    raw.events = vec![e::Event::Ime(e::ImeEvent::DeleteSurrounding {
+        before_chars: 1,
+        after_chars: 0,
+    })];
+    g.input(&raw, false);
     assert!(g.ime_block);
     raw.events.clear();
-    g.input(&raw);
+    g.input(&raw, false);
     assert!(g.ime_block);
     raw.events
         .push(e::Event::Ime(e::ImeEvent::Commit("马".into())));
-    g.input(&raw);
+    g.input(&raw, false);
     assert!(g.ime_block);
     raw.events.clear();
-    g.input(&raw);
+    g.input(&raw, false);
     assert!(!g.ime_block);
+}
+#[test]
+fn focus_transitions_block_global_shortcuts_for_the_frame() {
+    let mut g = Guard::default();
+    let ctx = e::Context::default();
+    let mut raw = e::RawInput {
+        focused: true,
+        ..Default::default()
+    };
+    g.input(&raw, true);
+    assert!(g.blocks_shortcuts(&ctx));
+    raw.events.push(e::Event::PointerButton {
+        pos: e::Pos2::ZERO,
+        button: e::PointerButton::Primary,
+        pressed: true,
+        modifiers: e::Modifiers::NONE,
+    });
+    g.input(&raw, false);
+    assert!(g.blocks_shortcuts(&ctx));
+    raw.events = vec![
+        e::Event::WindowFocused(false),
+        e::Event::WindowFocused(true),
+    ];
+    g.input(&raw, false);
+    assert!(g.blocks_shortcuts(&ctx));
+    raw.events.clear();
+    g.input(&raw, false);
+    assert!(!g.blocks_shortcuts(&ctx));
 }

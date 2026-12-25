@@ -253,12 +253,14 @@ impl Startup {
         if !job.is_finished() {
             return Ok(false);
         }
-        let result = self
-            .worker
-            .take()
-            .unwrap()
-            .join()
-            .map_err(|_| anyhow::anyhow!("启动线程异常结束"))??;
+        let result = self.worker.take().unwrap().join().map_err(|panic| {
+            let detail = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("没有可显示的错误详情");
+            anyhow::anyhow!("启动线程异常结束：{detail}")
+        })??;
         match result {
             Loaded::Config(chat, inventory) => {
                 if let Some(check) = inventory {
@@ -409,6 +411,19 @@ mod tests {
                 .to_string(),
             "original"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_panic_reports_details_and_allows_retry() -> Result<()> {
+        let mut app = Studio::default();
+        let mut boot = Startup::new(None);
+        boot.launch(Phase::Configuration, || panic!("startup worker test"))?;
+        let error = drive(&mut boot, &mut app).unwrap_err();
+        assert!(error.to_string().contains("startup worker test"));
+        assert!(boot.worker.is_none() && !boot.configured && app.doc.p.is_null());
+        drive(&mut boot, &mut app)?;
+        assert!(boot.configured);
         Ok(())
     }
 }

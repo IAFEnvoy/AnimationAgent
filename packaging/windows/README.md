@@ -85,3 +85,13 @@ $draft = Read-Host '测试稿路径'
 - 审计覆盖 x64 PE 普通导入、应用模块集合、ORT 固定摘要及许可、内置媒体构建记录与 GPL 文本、第三方声明、字体与 OFL 配对、样例白名单、异常链接和部分非发行文件。普通导入按当前构建机 System32 检查，不能替代干净系统运行、动态加载测试、完整许可审阅和对应源码分发核验。自定义 `-FFmpeg` 需另审其来源、许可和依赖。
 - 正式输出附 `.files.json` 和 `.sha256`（安装器、清单各一行）。对最终产物分别运行 `smoke.ps1`；在执行前检查随附摘要，安装后按清单校验内容和额外文件。签名或更改安装器后应重新生成摘要；摘要本身不是签名。只读复核新装目录：`python -B packaging/windows/audit-release.py <目录> --edition Full --manifest <安装器.exe.files.json>`。不要把升级后保留个人文件的目录当作干净安装进行全量比对。
 - 安装前检查 x64 VC 运行库文件（缺少返回 2）；安装和卸载检查核心程序文件可写且未占用（失败返回 3）。不结束任何用户进程。静默卸载 `/S` 保留个人数据，显式 `/CLEARCACHE` 仅清两类规范命名的缓存，`/RESETLAYOUT` 仅重置 `workspaces-v1.json`。不递归删除用户目录。示例按内嵌原始摘要成对处理。PowerShell 不可用时保留无法验证的文件。`test-associations.ps1` 只编译临时测试夹具，使用独立注册表和模拟个人目录。
+
+## 手动云端构建和发布
+
+将 `.github/workflows/windows-release.yml` 和 `vendor/langchain_rs` 一起提交并推送到默认分支后，在 GitHub Actions → Windows installer and release → Run workflow 选择模式：
+
+- `build`（默认）：只生成完整版、精简版及各自的文件清单和 SHA-256。下载名为 installers 的 Actions 附件。
+- `draft`：仅 main 分支创建草稿，正式发布前需补充并验证 FFmpeg 对应源码的长期下载地址。
+- `publish`：仅 main 分支，sources 必须填写可直接下载的永久 HTTPS 地址，工作流会校验固定源码包并写入发布说明。需允许 GitHub Actions 写入 Contents。
+
+版本读取主程序 Cargo 元数据。目标为运行时的 commit，标签为 v 加版本号，不覆盖已有 Release。请先跑 build；草稿和已发布版本不重复新建。独立推理包仍由 Build offline runtime 工作流生成。

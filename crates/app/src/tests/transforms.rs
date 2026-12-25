@@ -23,6 +23,58 @@ fn reparent_preserves_world_coordinates() {
 }
 
 #[test]
+fn nested_structure_history_replays_temporary_groups_before_restoring() {
+    use crate::timeline::{evaluate, world_transform};
+    use std::path::Path;
+
+    let scene = json!({"setup":{"objects":[
+        {"id":"origin","type":"composite","x":-28,"rotation":0.63,"scaleX":2,"scaleY":0.4,"flipX":true},
+        {"id":"piece","type":"prop","parentId":"origin","x":19,"y":32,"rotation":0.2,"transformOriginX":5},
+        {"id":"other","type":"prop","parentId":"origin","x":-8,"y":7},
+        {"id":"destination","type":"composite","rotation":-0.5,"scaleX":1.6}
+    ]},"script":[
+        {"type":"action","duration":500,"actions":[
+            {"type":"set_scene_structure","params":{"operations":[
+                {"kind":"group","groupId":"temporary","memberIds":["piece","other"]},
+                {"kind":"group","groupId":"persistent","parentId":"temporary","memberIds":["piece"],"autoRestoreOnBlockEnd":false}
+            ]}}
+        ]},
+        {"type":"action","duration":500,"actions":[
+            {"type":"set_scene_structure","params":{"operations":[
+                {"kind":"reparent","objectIds":["persistent"],"parentId":"destination"},
+                {"kind":"reparent","objectIds":["destination"],"parentId":"persistent"},
+                {"kind":"ungroup","groupId":"persistent"},
+                {"kind":"reparent","objectIds":["other"],"parentId":"temporary"}
+            ]}}
+        ]}
+    ]});
+    let setup = scene["setup"]["objects"].as_array().unwrap();
+    for (time, piece_parent, other_parent, persistent_spawned) in [
+        (499., "persistent", "temporary", true),
+        (500., "destination", "origin", false),
+        (1200., "destination", "origin", false),
+        (100., "persistent", "temporary", true),
+    ] {
+        let frame = evaluate(Path::new("."), &V::Null, &scene, time, false);
+        let index = |id| frame.objects.iter().position(|o| o["id"] == id).unwrap();
+        assert_eq!(frame.objects[index("piece")]["parentId"], piece_parent);
+        assert_eq!(frame.objects[index("other")]["parentId"], other_parent);
+        assert_eq!(
+            frame.objects[index("persistent")]["spawned"],
+            persistent_spawned
+        );
+        assert_eq!(frame.objects[index("temporary")]["spawned"], time < 500.);
+        assert!(frame.objects[index("destination")]["parentId"].is_null());
+        for (original, id) in [(1, "piece"), (2, "other")] {
+            same_affine(
+                world_transform(setup, original),
+                world_transform(&frame.objects, index(id)),
+            );
+        }
+    }
+}
+
+#[test]
 fn ungroup_preserves_shear_flip_and_pivot() -> anyhow::Result<()> {
     use crate::{document::Document, render::Aff};
     let f = TestFile::new();

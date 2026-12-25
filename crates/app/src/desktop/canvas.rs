@@ -540,18 +540,10 @@ impl Studio {
         let pass = &self.edit.passthrough;
         let stack = |d: e::Vec2| {
             view.stage.hits().iter().rev().filter(move |hit| {
-                let local = hit.transform.inv().xy(d.x, d.y);
                 let Some(o) = objects.iter().find(|o| o["id"] == hit.id) else {
                     return false;
                 };
-                if pass.iter().any(|key| within(objects, o, key)) || !hit.covers(d.x, d.y) {
-                    return false;
-                }
-                if o["shape"] == "ellipse" {
-                    local[0] * local[0] + local[1] * local[1] <= 0.25
-                } else {
-                    local.iter().all(|v| v.abs() <= 0.5)
-                }
+                !pass.iter().any(|key| within(objects, o, key)) && hit.covers(d.x, d.y)
             })
         };
         let cycle = response.clicked() && ui.input(|i| i.modifiers.alt);

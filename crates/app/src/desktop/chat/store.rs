@@ -366,6 +366,23 @@ mod tests {
             "private prompt"
         );
         assert_eq!(next.current().turns[0].replies[0].answer, "二");
+        let mut second = Chat::default();
+        second.store.path = Some(location(tmp.path(), &other)?);
+        second.store.enabled = true;
+        second.sessions = vec![Session::default()];
+        second
+            .current()
+            .usage
+            .record(r#"{"input":2,"output":3,"total":5}"#);
+        second.persist();
+        let mut reopened = Chat::default();
+        reopened.store.path = second.store.path.clone();
+        reopened.restore()?;
+        assert_eq!(reopened.current().usage.total, 5);
+        assert!(reopened.current().histories.is_empty());
+        reopened.store.path = Some(path.clone());
+        reopened.restore()?;
+        assert_eq!(reopened.current().usage.total, 30);
         next.sessions.remove(1);
         next.active = 0;
         next.write_archive()?;

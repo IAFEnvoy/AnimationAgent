@@ -28,6 +28,46 @@ fn gpu_mask_and_seek() -> anyhow::Result<()> {
 }
 
 #[test]
+fn gpu_xfl_mask_union_tracks_temporary_detach_and_seek() -> anyhow::Result<()> {
+    use crate::render::Renderer;
+    use std::path::Path;
+
+    let mut renderer = Renderer::headless(64, 64)?;
+    let scene = json!({"setup":{"camera":{"x":32,"y":32,"width":64,"height":64},"objects":[
+        {"id":"bg","type":"prop","x":32,"y":32,"width":64,"height":64,"color":"#0000ff"},
+        {"id":"fg","type":"prop","x":32,"y":32,"width":64,"height":64,"color":"#ff0000","zIndex":1},
+        {"id":"layer","type":"composite","compositeMode":"entity"},
+        {"id":"left","type":"mask","parentId":"layer","aaMaskGroup":"layer","targetIds":["fg"],"x":16,"y":32,"width":32,"height":64},
+        {"id":"right","type":"mask","parentId":"layer","aaMaskGroup":"layer","targetIds":["fg"],"x":48,"y":32,"width":32,"height":64}
+    ]},"script":[
+        {"type":"action","duration":500,"actions":[]},
+        {"type":"action","duration":500,"actions":[{"type":"set_scene_structure","params":{"operations":[
+            {"kind":"group","groupId":"temporary","memberIds":["right"]}
+        ]}}]}
+    ]});
+    for (time, covered) in [
+        (499., true),
+        (500., false),
+        (1000., true),
+        (700., false),
+        (499., true),
+    ] {
+        renderer.draw_scene(Path::new("."), &V::Null, &scene, time, false);
+        let pixels = renderer.pixels()?;
+        let hit = renderer.hits.iter().find(|hit| hit.id == "fg").unwrap();
+        for x in [16, 48] {
+            let pixel = (32 * 64 + x) * 4;
+            assert_eq!(
+                &pixels[pixel..pixel + 3],
+                if covered { &[255, 0, 0] } else { &[0, 0, 255] },
+            );
+            assert_eq!(hit.covers(x as f32 / 64., 0.5), covered);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn gpu_multiply_blends_with_backdrop() -> anyhow::Result<()> {
     use crate::{render::Renderer, timeline::evaluate};
     let s = json!({"setup":{"camera":{"x":0,"y":0,"width":10,"height":10},"objects":[

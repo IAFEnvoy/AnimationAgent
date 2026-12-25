@@ -82,7 +82,7 @@
 | PR10 | 撤销、重做 | 已实现 | 验证撤销本地改动时保留其他场景的远端提交 | `composables/useUndoRedo.ts` | [document](../crates/app/src/project/document.rs) · [panels](../crates/app/src/desktop/panels.rs) |
 | PR11 | FAA工程文件导入与旧 screenplays 同步 | 已实现 | 支持 FAA工程文件（`.anime`）导入和旧表同步；双表并存优先旧表，转存 `.aaproj`，不提供旧版导出。 | `types/project.ts` | [editor](../crates/app/src/project/editor.rs) · [document](../crates/app/src/project/document.rs) · [tests/project](../crates/app/src/tests/project.rs) |
 | PR12 | v1左上角坐标转中心坐标 | 已实现 | 读取 1.x FAA 工程时转换道具、背景及定位/补间已给出的坐标；保留源文件，旧表优先，转存重开不重复偏移。 | `utils/coordinateMigration.ts` | [editor](../crates/app/src/project/editor.rs) · [document](../crates/app/src/project/document.rs) |
-| PR13 | 跨目录素材与扩展字段 | 部分实现 | 重定位已做，验证上游忽略剪切、静音和飞散扩展后的结果 | `utils/fileSystem.ts` | [document](../crates/app/src/project/document.rs) · [package](../crates/app/src/project/package.rs) · [tests/storage](../crates/app/src/tests/storage.rs) |
+| PR13 | 跨目录素材与扩展字段 | 部分实现 | 跨目录另存、素材移走后解包及扩展字段保留已回归。重定位已做，验证上游忽略剪切、静音和飞散扩展后的结果 | `utils/fileSystem.ts` | [document](../crates/app/src/project/document.rs) · [package](../crates/app/src/project/package.rs) · [tests/storage](../crates/app/src/tests/storage.rs) |
 | PR14 | 分集卡片与工程概览 | 已实现 | 分集卡片与场景数量摘要。 | `components/ProjectInfoCard.vue` | [panels](../crates/app/src/desktop/panels.rs) |
 
 <a id="as"></a>
@@ -119,7 +119,7 @@
 | --- | --- | --- | --- | --- | --- |
 | CH01 | 组合转人物与再次实例化 | 已实现 | 验证子层、渲染链与动画目标重映射 | `components/CompositeCharacterEditor.vue` | [library](../crates/app/src/desktop/library.rs) · [document](../crates/app/src/project/document.rs) · [tests/project](../crates/app/src/tests/project.rs) |
 | CH02 | 人物独立编辑与预览 | 已实现 | 独立模型草稿、性别、部件、时间点预览及封面。 | `components/CompositeCharacterEditor.vue` | [library](../crates/app/src/desktop/library.rs) · [assets](../crates/app/src/desktop/assets.rs) |
-| CH03 | 外部人物配置导入 | 部分实现 | 支持 ver2+ 树形配置和关联图片校验，新增 ver1 树和简化图层转换，待真实旧包复核。 | `utils/configImporter.ts` | [library](../crates/app/src/desktop/library.rs) · [document](../crates/app/src/project/document.rs) |
+| CH03 | 外部人物配置导入 | 部分实现 | 无版本扁平分件、裁边注册点、URI 和帧排序已回归。支持 ver2+ 树形配置和关联图片校验，新增 ver1 树和简化图层转换，待真实旧包复核。 | `utils/configImporter.ts` | [library](../crates/app/src/desktop/library.rs) · [document](../crates/app/src/project/document.rs) |
 | CH04 | 跨人物复制结构和动画 | 已实现 | 选择来源、映射预览、复制动画或重建骨架。 | `components/CompositeCharacterEditor.vue` | [library](../crates/app/src/desktop/library.rs) |
 | CH05 | 跨人物复制时的匹配与跳过报告 | 已实现 | 显示未匹配部件、跳过轨道与覆盖范围。 | `components/character-editor/dialogs/CharacterSyncPreviewDialog.vue` | [library](../crates/app/src/desktop/library.rs) · [document](../crates/app/src/project/document.rs) |
 | CH06 | 部件命名诊断 | 已实现 | 推荐名诊断、重名定位与别名修正。 | `components/character-editor/NamingCheckPanel.vue` | [motion](../crates/app/src/desktop/motion/mod.rs) |
@@ -141,7 +141,7 @@
 | SC01 | 图层选中、显隐和层级值 | 已实现 | 画布和图层列表双向选择并更新绘制顺序 | `components/SceneObjectList.vue` | [panels](../crates/app/src/desktop/panels.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | SC02 | 复制组合与删除引用 | 已实现 | 复制嵌套组后编辑副本不改变原组 | `components/SceneObjectList.vue` | [document](../crates/app/src/project/document.rs) · [tests/transforms](../crates/app/src/tests/transforms.rs) |
 | SC03 | 画布缩放、适配与平移 | 已实现 | 滚轮和按钮缩放，中键平移并复位 | `components/ZoomControls.vue` | [canvas](../crates/app/src/desktop/canvas.rs) |
-| SC04 | 对象拾取 | 部分实现 | 位图、矢量、文字透明像素、直接和组合遮罩参与拾取；支持右键列表与 Alt 单击循环。未按任意 GPU 滤镜的最终像素拾取。 | `composables/useScenePicking.ts` | [canvas](../crates/app/src/desktop/canvas.rs) |
+| SC04 | 对象拾取 | 部分实现 | 新增文字底色、内边距与圆角拾取。位图、矢量、文字透明像素、直接和组合遮罩参与拾取；支持右键列表与 Alt 单击循环。未按任意 GPU 滤镜的最终像素拾取。 | `composables/useScenePicking.ts` | [canvas](../crates/app/src/desktop/canvas.rs) |
 | SC05 | 穿透管理 | 已实现 | 编辑态穿透列表支持选中、恢复及沿用原隐藏操作，不改变成片。 | `components/PassThroughPanel.vue` | [canvas](../crates/app/src/desktop/canvas.rs) |
 | SC06 | 组合锁定与深入选择 | 已实现 | 锁定组合后点击成员选择整组，Shift 点击深入；仅本次编辑有效。 | `types/sceneObject.ts` | [canvas](../crates/app/src/desktop/canvas.rs) · [panels](../crates/app/src/desktop/panels.rs) |
 | SC07 | 拖动、角点缩放、旋转及微调 | 已实现 | 核对父级旋转缩放后的方向键位移和角度吸附 | `core/SimpleGizmo.ts` | [canvas](../crates/app/src/desktop/canvas.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
@@ -163,7 +163,7 @@
 | 编号 | 功能 | 状态 | 当前边界或验收目标 | 上游 src | 本地实现、测试或落点 |
 | --- | --- | --- | --- | --- | --- |
 | TX01 | 文本、字体、粗斜体与对齐 | 已实现 | 验证系统字体、字号、字形及对齐 | `components/ObjectPropertiesPanel.vue` | [object](../crates/app/src/desktop/inspector/object.rs) · [typography](../crates/app/src/render/typography.rs) |
-| TX02 | 换行、竖排、字距与行高 | 部分实现 | 按字素簇竖排，支持右起分列、显式/自动换列、字距和常用竖排标点。已启用 vert/vrt2 与双位数字合排，待上游多字体对照。 | `utils/textUtils.ts` | [typography](../crates/app/src/render/typography.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
+| TX02 | 换行、竖排、字距与行高 | 部分实现 | 竖排列高亮按字素原位置定位，三款内置字体已回归。按字素簇竖排，支持右起分列、显式/自动换列、字距和常用竖排标点。已启用 vert/vrt2 与双位数字合排，待上游多字体对照。 | `utils/textUtils.ts` | [typography](../crates/app/src/render/typography.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | TX03 | 渐变文字和圆角底色 | 已实现 | 多色标和角度，底色含内边距、圆角与透明度 | `components/ObjectPropertiesPanel.vue` | [typography](../crates/app/src/render/typography.rs) · [frame](../crates/app/src/render/frame.rs) |
 | TX04 | 描边与投影 | 已实现 | 投影距离和模糊可调整，仅模糊阴影覆盖，实测文字与描边边缘。 | `components/ObjectPropertiesPanel.vue` | [typography](../crates/app/src/render/typography.rs) · [object](../crates/app/src/desktop/inspector/object.rs) |
 | TX05 | 常用字号预设 | 已实现 | 对象和文字动作可直接选择 12–144 常用字号，也可连续调整。 | `utils/textStylePresets.ts` | [object](../crates/app/src/desktop/inspector/object.rs) |
@@ -176,7 +176,7 @@
 | TX12 | 画面特效绑定目标与偏移 | 已实现 | 按绑定对象最终世界坐标和偏移定位，扣除相机中心，覆盖嵌套与运镜。 | `types/sceneObject.ts` | [frame](../crates/app/src/render/frame.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | TX13 | 画面光斑混合与衰减 | 已实现 | 新增 ADD、SCREEN 混合管线，GPU 验证线性、二次、平滑衰减。 | `utils/screenEffectRenderer.ts` | [render/scene.wgsl](../crates/app/src/render/scene.wgsl) · [frame](../crates/app/src/render/frame.rs) |
 | TX14 | 矩形与椭圆遮罩 | 已实现 | 编辑尺寸和目标，验证移动、叠加交集与回跳 | `core/maskRenderer.ts` | [object](../crates/app/src/desktop/inspector/object.rs) · [frame](../crates/app/src/render/frame.rs) · [tests/render](../crates/app/src/tests/render.rs) |
-| TX15 | 遮罩目标管理 | 部分实现 | 布景和动作检查目标，运行时按当前层级重算有效性，跨隔离组暂时失效，回跳或同组后恢复；保留 XFL 遮罩层作用域，失效目标可查看原因。复杂历史仍需对照。 | `components/animation-workbench/MaskTargetsSection.vue` | [object](../crates/app/src/desktop/inspector/object.rs) · [script](../crates/app/src/desktop/inspector/script.rs) |
+| TX15 | 遮罩目标管理 | 部分实现 | 嵌套 XFL 轮廓按当前层级合并，正反向跳帧、像素与拾取已回归。布景和动作检查目标，运行时按当前层级重算有效性，跨隔离组暂时失效，回跳或同组后恢复；保留 XFL 遮罩层作用域，失效目标可查看原因。复杂历史仍需对照。 | `components/animation-workbench/MaskTargetsSection.vue` | [object](../crates/app/src/desktop/inspector/object.rs) · [script](../crates/app/src/desktop/inspector/script.rs) |
 | TX16 | 普通混合与正片叠底 | 已实现 | 核对半透明前景与彩色背景的混色 | `components/ExpressionEditorModal.vue` | [render](../crates/app/src/render/mod.rs) · [render/scene.wgsl](../crates/app/src/render/scene.wgsl) · [tests/render](../crates/app/src/tests/render.rs) |
 
 <a id="sb"></a>
@@ -208,7 +208,7 @@
 
 | 编号 | 功能 | 状态 | 当前边界或验收目标 | 上游 src | 本地实现、测试或落点 |
 | --- | --- | --- | --- | --- | --- |
-| AC01 | `set_scene_structure` | 部分实现 | 支持换父级、已有组合成组解组、动作内新建临时组合和防循环检查。复杂嵌套历史仍需对照。 | `utils/setSceneStructureAction.ts` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
+| AC01 | `set_scene_structure` | 部分实现 | 临时组合支持同段嵌套改组、世界变换保持及逆序还原。支持换父级、已有组合成组解组、动作内新建临时组合和防循环检查。复杂嵌套历史仍需对照。 | `utils/setSceneStructureAction.ts` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | AC02 | `set_transform` | 已实现 | 设置位移、旋转、缩放、透明度后立即生效 | `components/ActionInspector.vue` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | AC03 | `set_visual` | 已实现 | 可编辑显隐、水平镜像及 zIndex。 | `components/ActionInspector.vue` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
 | AC04 | `set_lifecycle` | 已实现 | 检查出生、消失和段末自动退场 | `types/screenplay.ts` | [script](../crates/app/src/desktop/inspector/script.rs) · [timeline](../crates/app/src/engine/timeline.rs) |
@@ -291,7 +291,7 @@
 | AU03 | TTS提供者注册与激活 | 已实现 | 模型中心可增删服务实例、选择默认服务并保存；真实供应商验证见 QA05。 | `utils/ttsClient.ts` | [模型中心](../crates/app/src/desktop/models.rs) · [服务配置](ai-api.md) |
 | AU04 | 无服务时的手动录音导入 | 已实现 | 读取时长、生成时间文件并可移除 | `components/screenplay/ScreenplayStream.vue` | [script](../crates/app/src/desktop/inspector/script.rs) · [media](../crates/app/src/engine/media.rs) |
 | AU05 | 无配音时长估算 | 已实现 | 有有效录音时长则直接采用，否则按字素、语速及标点停顿回退，忽略手动分隔符。 | `utils/ttsClient.ts` | [timeline](../crates/app/src/engine/timeline.rs) |
-| AU06 | 语音时间文件与口型同步 | 部分实现 | 已有停顿分析、逐字 API/JSON 和估算时间；仍需对照中文标注录音校验分句与口型（AI05、QA06）。 | `utils/ttsTiming.ts` | [逐字时间戳](ai-api.md#逐字时间戳) · [时间轴](../crates/app/src/engine/timeline.rs) |
+| AU06 | 语音时间文件与口型同步 | 部分实现 | 裁短片段、句间静息、混排小数点、保存重开已回归。已有停顿分析、逐字 API/JSON 和估算时间；仍需对照中文标注录音校验分句与口型（AI05、QA06）。 | `utils/ttsTiming.ts` | [逐字时间戳](ai-api.md#逐字时间戳) · [时间轴](../crates/app/src/engine/timeline.rs) |
 | AU07 | 配音、音效与配乐混音 | 已实现 | 检查同一时间点预览和导出三路声音 | `core/AudioController.ts` | [media](../crates/app/src/engine/media.rs) · [playback](../crates/app/src/desktop/playback.rs) |
 | AU08 | 音频暂停续播与重新播放 | 已实现 | 暂停后恢复原位置，重新播放从头开始 | `core/AudioController.ts` | [media](../crates/app/src/engine/media.rs) |
 | AU09 | 多轨配乐与场景段落范围 | 已实现 | 可选起止场景和剧本段、音量、循环及淡入淡出 | `components/screenplay/BGMManagerDialog.vue` | [assets](../crates/app/src/desktop/assets.rs) · [media](../crates/app/src/engine/media.rs) |
@@ -312,9 +312,9 @@
 | EX06 | 导出进度与耗时 | 已实现 | 阶段、场次、帧数和耗时；ETA 仅估算帧处理。 | `components/export/ExportProgressDialog.vue` | [media](../crates/app/src/engine/media.rs) · [desktop](../crates/app/src/desktop/mod.rs) |
 | EX07 | 取消导出 | 已实现 | 取消当前项并停止队列，回收编码器、清理临时文件，不覆盖目标。 | `components/export/ExportProgressDialog.vue` | [队列](../crates/app/src/desktop/export_tools.rs) · [编码](../crates/app/src/engine/media.rs) |
 | EX08 | 导出结果与重试 | 已实现 | 大小、帧数、耗时、效率与未完成项重试。 | `components/export/ExportResultDialog.vue` | [playback](../crates/app/src/desktop/playback.rs) |
-| EX09 | 快捷键与焦点保护 | 部分实现 | 输入焦点、跳帧框、组合键、IME 预编辑与提交帧保护已增强；完整键盘和 IME 人工矩阵待测。 | `composables/useInteraction.ts` | [desktop](../crates/app/src/desktop/mod.rs) · [canvas](../crates/app/src/desktop/canvas.rs) |
-| EX10 | 面板缩放、折叠与全屏 | 部分实现 | 视图菜单可临时独占舞台并恢复原布局；仍需实机重启与多 DPI 验证。 | `components/SetupEditor.vue` | [布局与测试](../crates/app/src/desktop/workspace.rs) · [播放器](../crates/app/src/desktop/transport.rs) |
-| EX11 | 错误提示与恢复 | 部分实现 | 面板 Result 错误可重开；主编辑流程 panic 后停止写回，恢复中心提供多版本快照、完整性检查、原路径提示与另存副本。连续启动未完成可选只加载内置特效。进程强杀、驱动崩溃只能依靠已落盘快照，不承诺原地恢复 GPU。 | `components/common/ErrorBoundary.vue` | [通知](../crates/app/src/desktop/notices.rs) · [错误页](../crates/app/src/desktop/startup_view.rs) |
+| EX09 | 快捷键与焦点保护 | 部分实现 | 切焦、失焦和恢复中心快捷键保护已补。输入焦点、跳帧框、组合键、IME 预编辑与提交帧保护已增强；完整键盘和 IME 人工矩阵待测。 | `composables/useInteraction.ts` | [desktop](../crates/app/src/desktop/mod.rs) · [canvas](../crates/app/src/desktop/canvas.rs) |
+| EX10 | 面板缩放、折叠与全屏 | 部分实现 | 缩小时保留停靠栏首选尺寸，浮窗按外框恢复。视图菜单可临时独占舞台并恢复原布局；仍需实机重启与多 DPI 验证。 | `components/SetupEditor.vue` | [布局与测试](../crates/app/src/desktop/workspace.rs) · [播放器](../crates/app/src/desktop/transport.rs) |
+| EX11 | 错误提示与恢复 | 部分实现 | 启动线程异常可查看详情并重试；异常页优先展示恢复入口。面板 Result 错误可重开；主编辑流程 panic 后停止写回，恢复中心提供多版本快照、完整性检查、原路径提示与另存副本。连续启动未完成可选只加载内置特效。进程强杀、驱动崩溃只能依靠已落盘快照，不承诺原地恢复 GPU。 | `components/common/ErrorBoundary.vue` | [通知](../crates/app/src/desktop/notices.rs) · [错误页](../crates/app/src/desktop/startup_view.rs) |
 | EX12 | 关于页面 | 已实现 | 帮助 → 关于可查看版本、直接引用与参考项目、许可及链接；安装版待复测（QA08）。 | `views/AboutPage.vue` | [关于窗口](../crates/app/src/desktop/menu.rs) |
 
 ## AnimationAgent 自有扩展

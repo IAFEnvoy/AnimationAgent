@@ -1,0 +1,101 @@
+name: Windows installer and release
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Build only, create a draft, or publish a new GitHub Release"
+        type: choice
+        options: [build, draft, publish]
+        default: build
+        required: true
+      sources:
+        description: "Permanent HTTPS URL of verified FFmpeg media-sources.zip (required to publish)"
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 100
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    env:
+      PYTHONUTF8: '1'
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate release source distribution
+        if: inputs.mode == 'publish'
+        env:
+          SOURCES: ${{ inputs.sources }}
+        shell: pwsh
+        run: |
+          if ($env:SOURCES -cnotmatch '^https://[^\s<>]+$') { throw 'Provide an HTTPS source URL' }
+          curl.exe -fsSL --proto '=https' --retry 2 -o media-sources.zip -- $env:SOURCES
+          if ($LASTEXITCODE -or (Get-FileHash media-sources.zip).Hash -ne 'c0a878a95aa1f61006111330594785d3e6f369b356466d81f5dd5f1a1eb35b2c') { throw 'Incorrect source archive' }
+          python packaging/windows/check-sources.py media-sources.zip
+      - name: Prepare Windows dependencies
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust setup failed' }
+          rustup override set stable
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE) { throw 'NSIS setup failed' }
+          }
+          $url='https://files.pythonhosted.org/packages/3e/3b/986ca67c274932ba9ac5332fb10de56f643dfd433c74e33f8ae8f847cf24/onnxruntime-1.28.0-cp312-cp312-win_amd64.whl'
+          curl.exe -fsSL --retry 3 -o ort.zip $url
+          if ($LASTEXITCODE -or (Get-FileHash ort.zip).Hash -ne 'c35064f9b3c43c81c5d5d282091401d0f1ff22796d93ccade4ea2ece5e137ab8') { throw 'Incorrect ORT wheel' }
+          Expand-Archive ort.zip ort
+      - name: Build and audit both editions
+        id: package
+        shell: pwsh
+        run: |
+          ./packaging/windows/build.ps1 -Variant Both -OrtRoot (Resolve-Path ort/onnxruntime).Path
+          $pkg = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq animation-agent
+          if ($pkg.version -notmatch '^\d+\.\d+\.\d+$') { throw 'Unexpected version' }
+          "version=$($pkg.version)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installers
+          path: target/dist/*-setup.exe*
+          if-no-files-found: error
+  release:
+    needs: build
+    if: inputs.mode != 'build' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.build.outputs.version }}
+      MODE: ${{ inputs.mode }}
+      SOURCES: ${{ inputs.sources }}
+    steps:
+      - name: Verify and create a new release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" -n installers -D dist
+          cd dist
+          files=()
+          for suffix in '' '-lite'; do
+            exe="AnimationAgent-$VERSION-windows-x64$suffix-setup.exe"
+            sha256sum -c "$exe.sha256"
+            files+=("$exe" "$exe.files.json" "$exe.sha256")
+          done
+          flags=()
+          if [[ "$MODE" == draft ]]; then
+            flags+=(--draft)
+            echo 'Before publishing: verify and add the permanent FFmpeg corresponding source URL.' > notes.md
+          else
+            printf 'FFmpeg corresponding source: <%s>\n' "$SOURCES" > notes.md
+          fi
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo 'Release already exists'; exit 1; fi
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "AnimationAgent $VERSION" --notes-file notes.md "${flags[@]}" "${files[@]}"

@@ -607,6 +607,84 @@ pub(crate) fn world_transform(objects: &[V], mut index: usize) -> crate::render:
     world
 }
 
+fn structure_parent_space(
+    objects: &[V],
+    lookup: &HashMap<String, usize>,
+    parent: &V,
+    child_id: &str,
+) -> Option<crate::render::Aff> {
+    use crate::render::Aff;
+    let Some(id) = parent.as_str().filter(|id| !id.is_empty()) else {
+        return Some(Aff(1., 0., 0., 0., 1., 0.));
+    };
+    let &index = lookup.get(id)?;
+    if objects[index]["type"] != "composite" || within(objects, &objects[index], child_id) {
+        return None;
+    }
+    let m = world_transform(objects, index);
+    ((m.0 * m.4 - m.1 * m.3).abs() >= 1e-12).then(|| m.inv())
+}
+
+fn structure_reparent(
+    objects: &mut [V],
+    lookup: &HashMap<String, usize>,
+    index: usize,
+    parent: &V,
+) -> bool {
+    let Some(space) = structure_parent_space(objects, lookup, parent, st(&objects[index], "id"))
+    else {
+        return false;
+    };
+    if st(&objects[index], "parentId") != parent.as_str().unwrap_or_default() {
+        space
+            .mul(world_transform(objects, index))
+            .apply_to(&mut objects[index]);
+    }
+    objects[index]["parentId"] = parent.clone();
+    true
+}
+
+struct TemporaryGroup {
+    index: usize,
+    created: bool,
+    parent_before: V,
+    parent_during: V,
+    spawned_before: V,
+    members: Vec<(usize, V)>,
+}
+
+impl TemporaryGroup {
+    fn restore(self, objects: &mut [V], lookup: &mut HashMap<String, usize>) {
+        let id = st(&objects[self.index], "id").to_owned();
+        for (index, parent) in self.members {
+            if objects[index]["parentId"] == id {
+                structure_reparent(objects, lookup, index, &parent);
+            }
+        }
+        if !self.created && objects[self.index]["spawned"] == false {
+            return;
+        }
+        if self.spawned_before == false {
+            // Later actions may have placed new children in the temporary group.
+            let parent = objects[self.index]["parentId"].clone();
+            for index in 0..objects.len() {
+                if objects[index]["parentId"] == id
+                    && !structure_reparent(objects, lookup, index, &parent)
+                {
+                    structure_reparent(objects, lookup, index, &V::Null);
+                }
+            }
+        }
+        if objects[self.index]["parentId"] == self.parent_during {
+            structure_reparent(objects, lookup, self.index, &self.parent_before);
+        }
+        objects[self.index]["spawned"] = self.spawned_before;
+        if self.created {
+            lookup.remove(&id);
+        }
+    }
+}
+
 pub fn speech_timing(root: &std::path::Path, b: &V) -> Option<std::rc::Rc<V>> {
     let url = st(&b["ttsConfig"], "audioPath");
     if url.is_empty() {
@@ -755,6 +833,7 @@ fn evaluate_inner(
                 }
             }
             let actions = arr(b, "actions");
+            let mut temporary_groups: Vec<TemporaryGroup> = Vec::new();
             for idx in execution_order(actions) {
                 let a = &actions[idx];
                 let (start, end) = action_times(b, a);
@@ -783,6 +862,7 @@ fn evaluate_inner(
                     "camera_follow" => {
                         if !sampling
                             && let Some(i) = follow_index(p, &objects, st(q, "followTarget"))
+                            && lookup.contains_key(st(&objects[i], "id"))
                         {
                             // Stay inside the last slot, before a possible jump in the next block.
                             // The object-only sample skips follows to avoid recursive evaluation.
@@ -828,46 +908,36 @@ fn evaluate_inner(
                     "set_scene_structure" => {
                         for op in arr(q, "operations") {
                             let group = st(op, "groupId");
+                            let mut temporary = None;
                             let (members, parent) = match st(op, "kind") {
                                 "group" => {
-                                    if local >= dur && op["autoRestoreOnBlockEnd"] != false {
-                                        continue;
-                                    }
                                     let parent = st(op, "parentId");
                                     if group.is_empty()
-                                        || group == parent
-                                        || (!parent.is_empty() && !lookup.contains_key(parent))
+                                        || structure_parent_space(
+                                            &objects,
+                                            &lookup,
+                                            &op["parentId"],
+                                            group,
+                                        )
+                                        .is_none()
                                     {
                                         continue;
                                     }
                                     if let Some(&idx) = lookup.get(parent) {
-                                        let m = world_transform(&objects, idx);
-                                        if within(&objects, &objects[idx], group)
-                                            || (m.0 * m.4 - m.1 * m.3).abs() < 1e-12
-                                            || arr(op, "memberIds").iter().any(|id| {
-                                                within(
-                                                    &objects,
-                                                    &objects[idx],
-                                                    id.as_str().unwrap_or(""),
-                                                )
-                                            })
-                                        {
+                                        if arr(op, "memberIds").iter().any(|id| {
+                                            within(
+                                                &objects,
+                                                &objects[idx],
+                                                id.as_str().unwrap_or(""),
+                                            )
+                                        }) {
                                             continue;
                                         }
                                     }
+                                    let created = !lookup.contains_key(group);
                                     let j = if let Some(&j) = lookup.get(group) {
                                         if objects[j]["type"] != "composite" {
                                             continue;
-                                        }
-                                        // Moving a live group must not move children already inside it.
-                                        if objects[j]["spawned"] != false
-                                            && st(&objects[j], "parentId") != parent
-                                        {
-                                            let world = world_transform(&objects, j);
-                                            let local = lookup.get(parent).map_or(world, |&idx| {
-                                                world_transform(&objects, idx).inv().mul(world)
-                                            });
-                                            local.apply_to(&mut objects[j]);
                                         }
                                         j
                                     } else {
@@ -876,13 +946,45 @@ fn evaluate_inner(
                                         }) {
                                             continue;
                                         }
-                                        let j = objects.len();
-                                        objects.push(json!({"id":group,"type":"composite","name":group,"compositeMode":"union","x":0,"y":0}));
+                                        let node = json!({"id":group,"type":"composite","name":group,"compositeMode":"union","x":0,"y":0,"spawned":false});
+                                        // Reuse retired slots so frame sampling keeps stable indices.
+                                        let j = if let Some(j) =
+                                            objects.iter().position(|o| o["id"] == group)
+                                        {
+                                            objects[j] = node;
+                                            j
+                                        } else {
+                                            let j = objects.len();
+                                            objects.push(node);
+                                            j
+                                        };
                                         lookup.insert(group.to_owned(), j);
                                         j
                                     };
+                                    if local >= dur && op["autoRestoreOnBlockEnd"] != false {
+                                        temporary = Some(TemporaryGroup {
+                                            index: j,
+                                            created,
+                                            parent_before: objects[j]["parentId"].clone(),
+                                            parent_during: op["parentId"].clone(),
+                                            spawned_before: objects[j]["spawned"].clone(),
+                                            members: Vec::new(),
+                                        });
+                                    } else if op["autoRestoreOnBlockEnd"] == false {
+                                        temporary_groups.retain(|group| group.index != j);
+                                    }
+                                    // A live group carries its existing children in world space.
+                                    if objects[j]["spawned"] != false {
+                                        structure_reparent(
+                                            &mut objects,
+                                            &lookup,
+                                            j,
+                                            &op["parentId"],
+                                        );
+                                    } else {
+                                        objects[j]["parentId"] = op["parentId"].clone();
+                                    }
                                     objects[j]["spawned"] = json!(true);
-                                    objects[j]["parentId"] = op["parentId"].clone();
                                     (arr(op, "memberIds").to_vec(), json!(group))
                                 }
                                 "ungroup" => {
@@ -919,23 +1021,13 @@ fn evaluate_inner(
                             }
                             for id in members {
                                 if let Some(&j) = lookup.get(id.as_str().unwrap_or("")) {
-                                    let current = world_transform(&objects, j);
-                                    let local = if let Some(&idx) =
-                                        lookup.get(parent.as_str().unwrap_or(""))
+                                    let before = objects[j]["parentId"].clone();
+                                    if structure_reparent(&mut objects, &lookup, j, &parent)
+                                        && before != parent
+                                        && let Some(group) = &mut temporary
                                     {
-                                        if within(&objects, &objects[idx], st(&objects[j], "id")) {
-                                            continue;
-                                        }
-                                        let m = world_transform(&objects, idx);
-                                        if (m.0 * m.4 - m.1 * m.3).abs() < 1e-12 {
-                                            continue;
-                                        }
-                                        m.inv().mul(current)
-                                    } else {
-                                        current
-                                    };
-                                    local.apply_to(&mut objects[j]);
-                                    objects[j]["parentId"] = parent.clone();
+                                        group.members.push((j, before));
+                                    }
                                 }
                             }
                             if op["kind"] == "ungroup"
@@ -943,6 +1035,7 @@ fn evaluate_inner(
                             {
                                 objects[lookup[group]]["spawned"] = json!(false);
                             }
+                            temporary_groups.extend(temporary);
                         }
                         for change in arr(q, "objects") {
                             if let Some(i) = lookup.get(st(change, "id")) {
@@ -991,6 +1084,10 @@ fn evaluate_inner(
                         }
                     }
                 }
+            }
+            // Later actions in the block must see all groups before the temporary links unwind.
+            for group in temporary_groups.into_iter().rev() {
+                group.restore(&mut objects, &mut lookup);
             }
             elapsed += dur;
         }

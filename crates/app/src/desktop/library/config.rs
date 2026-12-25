@@ -111,8 +111,12 @@ fn collect<'a>(node: &'a V, paths: &mut Vec<&'a str>) -> Result<()> {
 
 fn upgrade(v: &mut V) -> Result<()> {
     ensure!(v.is_object(), "旧版节点不是对象");
-    if v["layers"].is_array() && !v["children"].is_array() {
-        v["children"] = v["layers"].take();
+    if !v["children"].is_array()
+        && let Some(key) = ["parts", "layers"]
+            .into_iter()
+            .find(|key| v[*key].is_array())
+    {
+        v["children"] = v[key].take();
     }
     if let Some(children) = v["children"].as_array_mut() {
         for child in children {
@@ -138,11 +142,34 @@ fn upgrade(v: &mut V) -> Result<()> {
             f["keyframe"] = json!(i)
         }
     }
-    if v["instanceTransform"].is_null() {
-        let n = |key: &str, default: f64| v[key].as_f64().unwrap_or(default);
-        let (w, h) = (n("width", 0.), n("height", 0.));
+    if v["instanceTransform"]["registrationPoint"].is_null() {
+        let t = &v["instanceTransform"];
+        ensure!(t.is_null() || t.is_object(), "无效旧版分件变换");
+        let number = |key: &str| t[key].as_f64().or_else(|| v[key].as_f64());
+        let dimension = |key: &str| {
+            number(key)
+                .or_else(|| v["bounds"][key].as_f64())
+                .unwrap_or_default()
+        };
+        let (w, h) = (dimension("width"), dimension("height"));
         ensure!(w > 0. && h > 0., "旧版分件缺少宽高");
-        v["instanceTransform"] = json!({"width":w,"height":h,"scaleX":n("scaleX",1.),"scaleY":n("scaleY",1.),"rotation":n("rotation",0.),"registrationPoint":{"parentX":n("x",0.),"parentY":n("y",0.),"localX":w/2.,"localY":h/2.}});
+        let local = |axis: &str, size: f64| {
+            v["trimOffset"][axis]
+                .as_f64()
+                .map_or(size / 2., |offset| -offset)
+        };
+        v["instanceTransform"] = json!({
+            "width": w, "height": h,
+            "scaleX": number("scaleX").unwrap_or(1.),
+            "scaleY": number("scaleY").unwrap_or(1.),
+            "rotation": number("rotation").unwrap_or_default(),
+            "registrationPoint": {
+                "parentX": number("x").unwrap_or_default(),
+                "parentY": number("y").unwrap_or_default(),
+                "localX": local("x", w),
+                "localY": local("y", h)
+            }
+        });
     }
     Ok(())
 }
@@ -153,12 +180,22 @@ impl Import {
         let version: Option<Vec<u32>> = st(&nodes, "version")
             .strip_prefix("ver")
             .and_then(|v| v.split('.').map(|s| s.parse().ok()).collect());
-        let version = version
-            .filter(|v| v.len() == 3 && v[0] > 0)
-            .context("无法识别人物配置版本")?;
-        if version[0] == 1 {
+        let major = match version.as_deref() {
+            Some([major, _, _]) if *major > 0 => *major,
+            // Early flat exports can be recognized by their character and parts fields.
+            _ if nodes.get("version").is_none()
+                && nodes["character"].is_string()
+                && nodes["parts"].is_array() =>
+            {
+                1
+            }
+            _ => anyhow::bail!("无法识别人物配置版本"),
+        };
+        if major == 1 {
+            if !nodes["name"].is_string() && nodes["character"].is_string() {
+                nodes["name"] = nodes["character"].clone();
+            }
             upgrade(&mut nodes)?;
-            nodes["version"] = json!("ver2.0.0");
         }
         ensure!(nodes["type"] == "composite", "配置根必须是 composite");
         let mut required = vec![];
@@ -170,20 +207,22 @@ impl Import {
         let mut paths = BTreeMap::new();
         let mut missing = Vec::new();
         for raw in required {
+            let literal = raw.replace('\\', "/").to_lowercase();
             let key = normalized(raw);
             let mut candidates = files
                 .iter()
                 .filter(|(relative, _)| {
-                    key == *relative
+                    literal == *relative
+                        || key == *relative
                         || key
                             .strip_suffix(relative.as_str())
                             .is_some_and(|p| p.ends_with('/'))
                 })
                 .collect::<Vec<_>>();
-            candidates
-                .sort_unstable_by_key(|(name, _)| std::cmp::Reverse((key == *name, name.len())));
+            let rank = |name: &str| (literal == name, key == name, name.len());
+            candidates.sort_unstable_by_key(|(name, _)| std::cmp::Reverse(rank(name)));
             match candidates.as_slice() {
-                [first, second, ..] if first.0.len() == second.0.len() => {
+                [first, second, ..] if rank(&first.0) == rank(&second.0) => {
                     missing.push(format!("路径歧义：{raw}"))
                 }
                 [(_, path), ..] if image::image_dimensions(path).is_ok() => {
@@ -345,5 +384,63 @@ fn config_nested_frames_and_missing_resources() -> Result<()> {
             .to_string(),
     )?;
     assert!(Import::read(&path, dir.path())?.missing.is_empty());
+    Ok(())
+}
+
+#[test]
+fn legacy_flat_character_preserves_registration_and_frame_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("config.json");
+    let pixel = image::RgbaImage::new(1, 1);
+    for name in ["face happy.png", "face%20happy.png"] {
+        pixel.save(dir.path().join(name))?;
+    }
+    let mut config = json!({
+        "character": "旧人物",
+        "exportLevel": 2,
+        "parts": [
+            {
+                "name": "表情",
+                "instanceTransform": {"x":100,"y":50,"scaleX":-1,"rotation":90},
+                "bounds": {"width":40,"height":20},
+                "trimOffset": {"x":-6,"y":-3},
+                "frames": [
+                    {"path":"face%20happy.png","keyframe":0,"subIndex":1},
+                    {"path":"file:///D:/export/face%20happy.png","keyframe":0,"subIndex":0}
+                ]
+            },
+            {"name":"身体","width":40,"height":20,"path":"face%20happy.png"}
+        ]
+    });
+    for version in [None, Some("ver1.0.0")] {
+        if let Some(version) = version {
+            config["version"] = json!(version);
+        }
+        fs::write(&path, config.to_string())?;
+        let mut copies = 0;
+        let t = Import::read(&path, dir.path())?.template(|p| {
+            copies += 1;
+            Ok(p.file_name().unwrap().to_string_lossy().into_owned())
+        })?;
+        assert_eq!(copies, 2);
+        assert_eq!(t["name"], "旧人物");
+        let root = &t["objects"][0];
+        let face = &t["objects"][1];
+        let body = &t["objects"][2];
+        assert_eq!(root["renderChain"], json!([face["id"], body["id"]]));
+        assert_eq!(face["parentId"], root["id"]);
+        assert_eq!(face["x"], 57.);
+        assert_eq!(face["y"], 28.5);
+        assert_eq!(body["x"], -57.);
+        assert_eq!(face["scaleX"], -1.);
+        assert!((face["rotation"].as_f64().unwrap() - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        let frames = &face["materials"][0]["frames"];
+        assert_eq!(frames[0]["url"], "face happy.png");
+        assert_eq!(frames[1]["url"], "face%20happy.png");
+        assert_eq!(body["materials"][0]["url"], "face%20happy.png");
+    }
+    config["version"] = json!("unknown");
+    fs::write(&path, config.to_string())?;
+    assert!(Import::read(&path, dir.path()).is_err());
     Ok(())
 }

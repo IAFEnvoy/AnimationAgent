@@ -29,6 +29,39 @@ fn group(tabs: &[PanelId]) -> TabGroup {
         ..Default::default()
     }
 }
+
+fn show_resizable_panel<R>(
+    ui: &mut Ui,
+    id: impl e::AsIdSalt,
+    panel: e::Panel,
+    preferred: &mut f32,
+    axis: usize,
+    min: f32,
+    max: f32,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let max = max.min(MAX_DOCK_SIZE);
+    let min = min.min(max);
+    let target = preferred.clamp(min, max);
+    // Panel::show caches the displayed rectangle, including temporary viewport clamps.
+    // Seed that cache from the workspace preference so the panel can grow back in place.
+    let mut size = ui.available_size();
+    size[axis] = target;
+    let outer_rect = Rect::from_min_size(ui.available_rect_before_wrap().min, size);
+    let panel_id = ui.scope_id().with(id);
+    ui.data_mut(|data| data.insert_persisted(panel_id, e::panel::PanelState { outer_rect }));
+    let out = panel
+        .size_range(min..=max)
+        .resizable(true)
+        .show(ui, contents);
+    let displayed = out.response.rect.size()[axis];
+    // Bounded contents keep this difference attributable to a splitter resize.
+    // Ignore rounding to the display pixel grid.
+    if (displayed - target).abs() > 1. {
+        *preferred = displayed.clamp(min, max);
+    }
+    out.inner
+}
 impl Profile {
     fn new(kind: WorkspaceKind) -> Self {
         let mut layout = WorkspaceLayout::preset(kind);
@@ -499,12 +532,17 @@ impl Studio {
             && !self.doc.scene().is_null()
         {
             let max = (ui.available_height() - PLAYER_MIN_HEIGHT - reserve).max(0.);
-            let out = e::Panel::bottom(("timeline", id))
-                .default_size(self.workspace.profile().height)
-                .size_range(TIMELINE_MIN.min(max)..=max)
-                .resizable(true)
-                .frame(appearance::frame(appearance::CHROME, 12, 6))
-                .show(ui, |ui| {
+            let id = ("timeline", id);
+            let mut height = self.workspace.profile().height;
+            show_resizable_panel(
+                ui,
+                id,
+                e::Panel::bottom(id).frame(appearance::frame(appearance::CHROME, 12, 6)),
+                &mut height,
+                1,
+                TIMELINE_MIN,
+                max,
+                |ui| {
                     bounded_panel_content(ui, |ui| {
                         if motion_visible
                             && ui
@@ -525,9 +563,9 @@ impl Studio {
                             Ok(())
                         }
                     })
-                });
-            out.inner?;
-            self.workspace.current().height = out.response.rect.height();
+                },
+            )?;
+            self.workspace.current().height = height;
         }
         if self.workspace.profile().layout.tools_visible {
             self.tool_column(ui)?;
@@ -598,22 +636,18 @@ impl Studio {
             Right => INSPECTOR_MIN,
             _ => MIN_DOCK_SIZE,
         };
-        let size = self.workspace.profile().layout.dock(s).size;
-        let out = panel
-            .default_size(size)
-            .size_range(min.min(max)..=max)
-            .resizable(true)
-            .frame(appearance::frame(appearance::SURFACE, 8, 6))
-            .show(ui, |ui| {
-                bounded_panel_content(ui, |ui| self.draw_groups(ui, s))
-            });
-        out.inner?;
-        let rect = out.response.rect;
-        self.workspace.current().layout.dock_mut(s).size = if matches!(s, Left | Right) {
-            rect.width()
-        } else {
-            rect.height()
-        };
+        let mut size = self.workspace.profile().layout.dock(s).size;
+        show_resizable_panel(
+            ui,
+            id,
+            panel.frame(appearance::frame(appearance::SURFACE, 8, 6)),
+            &mut size,
+            if matches!(s, Left | Right) { 0 } else { 1 },
+            min,
+            max,
+            |ui| bounded_panel_content(ui, |ui| self.draw_groups(ui, s)),
+        )?;
+        self.workspace.current().layout.dock_mut(s).size = size;
         Ok(())
     }
     fn draw_groups(&mut self, ui: &mut Ui, s: DockSide) -> Result<()> {
@@ -1001,12 +1035,8 @@ impl Studio {
                     result?;
                 }
                 let rect = r.response.rect;
-                self.workspace.current().floating[index].rect = [
-                    rect.left(),
-                    rect.top(),
-                    rect.width() - 14.,
-                    rect.height() - 48.,
-                ];
+                self.workspace.current().floating[index].rect =
+                    [rect.left(), rect.top(), rect.width(), rect.height()];
             }
             if !open {
                 op = Some(Move::Close(p));
@@ -1141,6 +1171,47 @@ mod tests {
         assert!(Preferences::decode(&serde_json::to_vec(&json)?).is_err());
         assert!(Preferences::decode(b"broken").is_err());
         Ok(())
+    }
+    #[test]
+    fn dpi_clamp_preserves_and_restores_preferred_splitter_size() {
+        let ctx = e::Context::default();
+        let mut preferred = 320.;
+        for (pixels_per_point, width, max, expected) in [
+            (1., 1300., 500., 320.),
+            (1.5, 1000., 200., 200.),
+            (1.5, 1000., 200., 200.),
+            (1.25, 1200., 400., 320.),
+        ] {
+            let mut input = e::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 620.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&e::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(pixels_per_point);
+            ctx.run_ui(input, |ui| {
+                let available = ui.available_width();
+                show_resizable_panel(
+                    ui,
+                    "dpi-test-dock",
+                    e::Panel::right("dpi-test-dock"),
+                    &mut preferred,
+                    0,
+                    MIN_DOCK_SIZE,
+                    max,
+                    |ui| ui.take_available_space(),
+                );
+                let displayed = available - ui.available_width();
+                assert!(
+                    (displayed - expected).abs() <= 1.,
+                    "{displayed} vs {expected}"
+                );
+                assert_eq!(preferred, 320.);
+            })
+            .drop_without_applying_deltas();
+        }
     }
     #[test]
     fn presets_draw_at_minimum_size_and_keep_scene_state() -> Result<()> {
