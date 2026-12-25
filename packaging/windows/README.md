@@ -55,7 +55,7 @@ pwsh -NoProfile -File packaging/windows/smoke.ps1 -Installer target/dist/Animati
 - 默认产物未签名。不随包分发调试符号、密钥或构建缓存。正式对外分发前需核对所选 FFmpeg 构建及依赖的许可证和对应源码交付，脚本会附上构建信息、许可说明和 GPLv3 文本。
 
 ### 本地 AI 运行库
-构建机需准备 Windows x64 的 `onnxruntime==1.28.0` CPU wheel，默认从构建机 Python 环境定位，也可用 `-OrtRoot` 或 `AA_ORT_ROOT` 指向解压后的 onnxruntime 目录（含 capi/onnxruntime.dll、LICENSE、ThirdPartyNotices.txt）。构建校验 DLL 的 SHA256。终端用户不需要 Python。安装包只收录运行库、许可、infer.exe 和 models.json，不收录权重。不要把模型放在 examples 或 effects 目录。
+构建机需准备 Windows x64 的 `onnxruntime==1.28.0` CPU wheel（cp313-cp313-win_amd64），默认从构建机 Python 环境定位，也可用 `-OrtRoot` 或 `AA_ORT_ROOT` 指向解压后的 onnxruntime 目录（含 capi/onnxruntime.dll、LICENSE、ThirdPartyNotices.txt）。构建校验 DLL 的 SHA256。终端用户不需要 Python。安装包只收录运行库、许可、infer.exe 和 models.json，不收录权重。不要把模型放在 examples 或 effects 目录。
 
 ## SP06 双进程验收
 

@@ -47,10 +47,11 @@ jobs:
             choco install nsis -y --no-progress
             if ($LASTEXITCODE) { throw 'NSIS setup failed' }
           }
-          $url='https://files.pythonhosted.org/packages/3e/3b/986ca67c274932ba9ac5332fb10de56f643dfd433c74e33f8ae8f847cf24/onnxruntime-1.28.0-cp312-cp312-win_amd64.whl'
+          $url='https://files.pythonhosted.org/packages/56/f1/51225c202edba4dfc94e1ea03f3d78f1aaf307da75fd792c0ce1946b2514/onnxruntime-1.28.0-cp313-cp313-win_amd64.whl'
           curl.exe -fsSL --retry 3 -o ort.zip $url
-          if ($LASTEXITCODE -or (Get-FileHash ort.zip).Hash -ne 'c35064f9b3c43c81c5d5d282091401d0f1ff22796d93ccade4ea2ece5e137ab8') { throw 'Incorrect ORT wheel' }
+          if ($LASTEXITCODE -or (Get-FileHash ort.zip).Hash -ne '1a1a19175464665c9b8d50bc916f216cc0b569110045b7bbca8f9f290b186f58') { throw 'Incorrect ORT wheel' }
           Expand-Archive ort.zip ort
+          if ((Get-FileHash ort/onnxruntime/capi/onnxruntime.dll).Hash -ne 'E23E1D0CEF90BA2F10F48056FB8276B11C7FC714D1295AA4423C5ECD7A77A013') { throw 'Incorrect ORT DLL' }
       - name: Build and audit both editions
         id: package
         shell: pwsh
