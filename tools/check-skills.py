@@ -72,12 +72,17 @@ def check(root):
     require(len(batches) == 1 and batches[0]['steps'][0]['commands'][0]['id'] in batches[0]['scope']['blocks']
             and batches[0]['scope']['time_range']['end_ms'] > batches[0]['scope']['time_range']['start_ms'], 'batch scope')
     examples = [ex for ex in examples if 'steps' not in ex]
-    require(len(examples) == 3 and examples[0]['commands'][0]['op'] == 'title'
+    require(len(examples) == 5 and examples[0]['commands'][0]['op'] == 'title'
             and set(examples[1]) == {'scene', 'revision'}
-            and len({e['object'] for e in examples[2]['edits']}) == 2, 'MCP fenced examples')
+            and len({e['object'] for e in examples[2]['edits']}) == 2
+            and examples[3]['commands'][0]['op'] == 'action'
+            and examples[3]['commands'][0]['action']['type'] == 'tween_transform'
+            and examples[4]['commands'][0]['op'] == 'set_script'
+            and examples[4]['commands'][0]['blocks'][0]['actions'][0]['type'] == 'camera_move',
+            'MCP fenced examples')
     videos = [json.loads(x) for x in re.findall(r'`(\{"scene".*?\})`', mcp_doc)]
     require([v['op'] for v in videos] == ['edit', 'insert_scene'], 'video examples')
-    print('OK: skills, three templates and six JSON examples', flush=True)
+    print('OK: skills, three templates and eight JSON examples', flush=True)
     return examples, videos
 
 
